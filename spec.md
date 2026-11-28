@@ -169,8 +169,8 @@ account or registration system; roles come solely from CloudStack.
   "MCP · label" log, which the next MCP call recreates empty) from "Delete conversation" in the
   Run details menu, after a confirmation naming it. Its history, runs, compaction data,
   seen-markers and escalation requests are removed; the audit log keeps a record. Deletion is
-  refused while the conversation is running, queued, blocked/paused (not stopped) or has pending
-  escalation requests ("Stop the conversation first" / "Resolve its pending escalations first").
+  refused while the conversation is running, queued, awaiting reconciliation or has pending
+  escalation requests (a stopped or paused conversation can be deleted and is never resumed) ("Stop the conversation first" / "Resolve its pending escalations first").
   The UI then opens another remaining conversation or the new-conversation state; other browser
   sessions viewing it fall back the same way.
 - An already-submitted remote operation may finish after interruption. Preserve

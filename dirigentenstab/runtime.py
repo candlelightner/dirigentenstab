@@ -175,10 +175,9 @@ def deletion_block(store, conversation_id):
     if store.one("SELECT 1 FROM escalation_requests WHERE conversation_id=? AND status IN ('pending','applying')",
                  (conversation_id,)):
         return 'Resolve its pending escalations first'
-    run = store.one('SELECT status,checkpoint FROM chat_runs WHERE conversation_id=? ORDER BY created DESC LIMIT 1',
+    run = store.one('SELECT status FROM chat_runs WHERE conversation_id=? ORDER BY created DESC LIMIT 1',
                     (conversation_id,))
-    if run and (run['status'] in ('running', 'reconciliation') or run['status'] == 'interrupted'
-                and (store.open(run['checkpoint']) if run['checkpoint'] else {}).get('reason') != 'stopped'):
+    if run and run['status'] in ('running', 'reconciliation'):
         return 'Stop the conversation first'
 
 
@@ -347,6 +346,15 @@ class Runtime:
         async with self.locks.setdefault(conversation_id, asyncio.Lock()):
             if reason := deletion_block(self.service.store, conversation_id):
                 raise ValueError(reason)
+            run_ids = [row['id'] for row in self.service.store.all('SELECT id FROM chat_runs WHERE conversation_id=?',
+                                                                    (conversation_id,))]
+            if any(run_id in self.active for run_id in run_ids):
+                raise ValueError('Stop the conversation first')
+            for run_id in run_ids:  # a paused run must not be resumed or stopped later against missing rows
+                self.config_runs.pop(run_id, None)
+                self.stop_reasons.pop(run_id, None)
+                self.config_changed.discard(run_id)
+                self.queued.discard(run_id)
             with self.service.store.connect() as conn:
                 # Escalations reference both the conversation and its runs; compactions and seen-markers cascade.
                 for table in ('escalation_requests', 'chat_runs'):

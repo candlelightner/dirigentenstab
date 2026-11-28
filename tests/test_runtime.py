@@ -1765,8 +1765,11 @@ async def test_delete_conversation_removes_everything_it_owns_and_refuses_active
     service.store.execute("UPDATE chat_runs SET status='running' WHERE id=?", (run['id'],))
     with pytest.raises(ValueError, match='Stop the conversation first'):
         await manager.delete_conversation(owner, cid)
-    service.store.execute("UPDATE chat_runs SET status='completed' WHERE id=?", (run['id'],))
+    service.store.execute("UPDATE chat_runs SET status='interrupted' WHERE id=?", (run['id'],))
+    manager.config_runs[run['id']] = run  # a configuration-paused run awaiting resume
     await manager.delete_conversation(owner, cid)
+    assert run['id'] not in manager.config_runs
+    await manager.resume_agents(['parent'])
     for table, column in (('conversations', 'id'), ('chat_runs', 'conversation_id'), ('escalation_requests', 'conversation_id'),
                           ('conversation_compactions', 'conversation_id'), ('conversation_seen', 'conversation_id')):
         assert service.store.one(f'SELECT 1 FROM {table} WHERE {column}=?', (cid,)) is None
