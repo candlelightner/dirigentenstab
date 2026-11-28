@@ -13,13 +13,14 @@ spec.loader.exec_module(wd)
 NOW = 1_000_000.0
 
 
-def data(status='Up', resource='Enabled', api=True, vm='Running', agent_host=None, nfsd=(8, 8, 0)):
+def data(status='Up', resource='Enabled', api=True, vm='Running', agent_host=None, nfsd=(8, 8, 0), stale=(), jobs=0):
     return {'hosts': [{'name': 'homeserver', 'status': status, 'resource_state': resource, 'address': '10.253.80.1'}],
             'system_vms': [{'name': 's-1-VM', 'type': 'SecondaryStorageVm', 'state': vm}],
             'capacity': {'cpu_allocated_pct': 50.0, 'memory_allocated_pct': 40.0, 'local_storage_used_pct': None,
                          'cpu_threshold_pct': 85.0, 'memory_threshold_pct': 85.0},
             'agent_host': agent_host or f'{wd.ADDRESS}@static', 'api': api,
-            'nfsd': {'threads': nfsd[0], 'control_hung': False, 'running': nfsd[1], 'blocked': nfsd[2], 'not_responding': False}}
+            'nfsd': {'threads': nfsd[0], 'control_hung': False, 'running': nfsd[1], 'blocked': nfsd[2], 'not_responding': False},
+            'stale_jvm': {unit: unit in stale for unit in wd.STALE_JVM_UNITS}, 'running_jobs': jobs}
 
 
 @pytest.fixture(autouse=True)
@@ -47,13 +48,22 @@ def test_collect_parses_queries_and_shape(monkeypatch):
             return [['homeserver', 'Up', 'Enabled', '10.253.80.1']]
         if 'vm_instance' in sql:
             return [['v-2-VM', 'ConsoleProxy', 'Running']]
+        if 'async_job' in sql:
+            assert 'UTC_TIMESTAMP()' in sql
+            return [['2']]
+        if 'cluster_details' in sql:
+            return [['1', 'cpuOvercommitRatio', '2'], ['2', 'memoryOvercommitRatio', '1.0']]
         if 'op_host_capacity' in sql:
-            return [['1', '1', '40', '5', '100'], ['1', '0', '10', '0', '100'], ['1', '9', '30', '0', '60']]
+            return [['1', '1', '40', '5', '200'], ['1', '0', '10', '0', '100'], ['1', '9', '30', '0', '60']]
         return [['cluster.cpu.allocated.capacity.disablethreshold', '0.85'],
                 ['cluster.memory.allocated.capacity.disablethreshold', '0.9']]
-    result = wd.collect(query, lambda url: url.endswith(f'{wd.ADDRESS}:8080/client/'))
+    result = wd.collect(query, lambda url: url.endswith(f'{wd.ADDRESS}:8080/client/'),
+                        lambda unit: unit == 'cloudstack-agent')
+    # Raw CPU total 200 x overcommit ratio 2 -> 400 allocatable: (40 + 5) / 400 would be 11.2; ratio is applied to the raw total.
+    assert result['stale_jvm'] == {'cloudstack-agent': True, 'cloudstack-management': False}
+    assert result['running_jobs'] == 2
     assert result['api'] is True and result['agent_host'] == '10.0.0.203@static'
-    assert result['capacity'] == {'cpu_allocated_pct': 45.0, 'memory_allocated_pct': 10.0,
+    assert result['capacity'] == {'cpu_allocated_pct': 11.2, 'memory_allocated_pct': 10.0,
                                   'local_storage_used_pct': 50.0, 'cpu_threshold_pct': 85.0,
                                   'memory_threshold_pct': 90.0}
 
@@ -238,3 +248,53 @@ def test_nfsd_control_hung_reports_stuck_and_never_raises(paths, monkeypatch):
     assert status['healthy'] is False and status['secondary_nfs']['stuck'] is True
     assert any('nfsd control interface hung' in issue for issue in status['issues'])
     assert status['actions'] == [] and nfs_threads(paths) == 8
+
+
+def test_overcommit_ratio_multiplies_raw_total():
+    def query(sql):
+        if 'FROM host ' in sql or 'vm_instance' in sql or 'configuration' in sql:
+            return []
+        if 'async_job' in sql:
+            return [['0']]
+        if 'cluster_details' in sql:
+            return [['1', 'cpuOvercommitRatio', '2']]
+        return [['1', '1', '8500', '0', '13600'], ['1', '0', '1', '0', '10']]
+    capacity = wd.collect(query, lambda url: True, lambda unit: False)['capacity']
+    assert capacity['cpu_allocated_pct'] == 31.2 and capacity['memory_allocated_pct'] == 10.0
+
+
+def test_stale_agent_reports_and_restarts():
+    status, restarts = run(data(stale=('cloudstack-agent',)))
+    assert status['healthy'] is False
+    assert status['issues'] == ['cloudstack-agent runs replaced Java files (JDK upgraded under it); '
+                                'process spawning fails until restart']
+    assert restarts == ['cloudstack-agent']
+    assert status['actions'][-1]['action'] == 'restart-stale-jvm'
+
+
+def test_stale_management_deferred_while_jobs_running():
+    d = data(stale=('cloudstack-management',), jobs=3)
+    status, restarts = run(d)
+    assert restarts == [] and status['actions'] == [] and status['healthy'] is False
+    assert 'restart deferred: 3 CloudStack jobs running' in status['issues'][0]
+    _, restarts = run(data(stale=('cloudstack-management',)), now=NOW + 60)
+    assert restarts == ['cloudstack-management']
+
+
+def test_stale_restart_rate_limited_per_unit():
+    both = data(stale=wd.STALE_JVM_UNITS)
+    _, first = run(both)
+    _, early = run(both, now=NOW + 899)
+    _, late = run(both, now=NOW + 900)
+    assert first == list(wd.STALE_JVM_UNITS) and early == [] and late == list(wd.STALE_JVM_UNITS)
+    _, other = run(data(stale=('cloudstack-management',)), now=NOW + 1000)
+    assert other == []  # management stamped at NOW + 900
+    _, fresh = run(data(stale=('cloudstack-agent',)), now=NOW + 2000)
+    assert fresh == ['cloudstack-agent']
+
+
+def test_stale_agent_not_restarted_twice_with_not_up_path():
+    down = {'nfsd_blocked_runs': 0, 'hosts': {'homeserver': {'not_up_since': NOW - 300}}}
+    steps = wd.plan(data(status='Disconnected', stale=wd.STALE_JVM_UNITS), down, NOW)
+    assert steps == [('restart-cloudstack-agent', 'host(s) not Up for 3+ minutes: homeserver'),
+                     ('restart-stale-jvm', 'cloudstack-management runs replaced Java files')]

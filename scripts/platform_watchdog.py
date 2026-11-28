@@ -3,12 +3,14 @@
 
 Read-only data sources: the CloudStack DB (root MySQL socket auth), the management API landing page and
 agent.properties. The only changes it ever makes are fixing the agent's management address (with a
-backup), restarting cloudstack-agent, and raising the nfsd thread count (never above 64), all rate limited.
-It never restarts cloudstack-management or nfs-server, never unmounts, and never touches VMs, volumes or
-the database.
+backup), restarting cloudstack-agent, restarting cloudstack-agent/cloudstack-management only when their JVM
+runs deleted Java files (a JDK upgrade replaced them; the JVM can no longer spawn processes) and only while no
+CloudStack job is running, and raising the nfsd thread count (never above 64), all rate limited. It never
+restarts nfs-server, never unmounts, and never touches VMs, volumes or the database.
 
 CloudStack 4.23 capacity types (org.apache.cloudstack.api.ApiConstants / com.cloud.capacity.Capacity):
-0 memory, 1 cpu (both: allocated, summed per cluster over hosts; total already includes overprovisioning),
+0 memory, 1 cpu (both: allocated, summed per cluster over hosts; total is the RAW capacity, so it is multiplied
+by the cluster's cpu/memoryOvercommitRatio from cluster_details, default 1.0, as the allocator does),
 2 storage (used), 3 storage allocated, 6 secondary storage, 9 local storage (used, per local pool).
 """
 
@@ -40,6 +42,9 @@ NFSD_RAISE_INTERVAL = 900
 NFSD_STEP, NFSD_MAX = 16, 64
 NFSD_STUCK_RUNS = 2
 CAPACITY_MEMORY, CAPACITY_CPU, CAPACITY_LOCAL_STORAGE = 0, 1, 9
+STALE_JVM_UNITS = ('cloudstack-agent', 'cloudstack-management')
+JVM_DIRECTORY = '/usr/lib/jvm/'
+RECENT_JOB_MINUTES = 30
 SYSTEM_VM_TYPES = ('SecondaryStorageVm', 'ConsoleProxy', 'DomainRouter')
 
 
@@ -127,7 +132,21 @@ def nfsd_state():
             'not_responding': bool(last) and 'not responding' in last[-1]}
 
 
-def collect(query=mysql, reachable=http_ok):
+def stale_jvm(unit):
+    """True when the unit's running JVM maps deleted files under /usr/lib/jvm (the JDK was replaced under it)."""
+    shown = subprocess.run(['systemctl', 'show', '-p', 'MainPID', '--value', unit], capture_output=True, text=True,
+                           timeout=10)
+    pid = shown.stdout.strip()
+    if not pid.isdigit() or int(pid) == 0:
+        return False
+    try:
+        lines = Path(f'/proc/{pid}/maps').read_text().splitlines()
+    except OSError:
+        return False
+    return any(JVM_DIRECTORY in line and line.endswith(' (deleted)') for line in lines)
+
+
+def collect(query=mysql, reachable=http_ok, jvm_stale=stale_jvm):
     """Read the platform; raises on database failure so callers never act on missing data."""
     hosts = [{'name': n, 'status': s, 'resource_state': r, 'address': a} for n, s, r, a in query(
         "SELECT name, status, resource_state, private_ip_address FROM host "
@@ -136,13 +155,18 @@ def collect(query=mysql, reachable=http_ok):
         "SELECT name, type, state FROM vm_instance WHERE removed IS NULL AND type IN ("
         + ','.join(f"'{t}'" for t in SYSTEM_VM_TYPES) + ')')]
     # Per cluster: allocated (used + reserved) over total; the worst cluster is reported.
+    ratios = {}
+    for cluster, name, value in query("SELECT cluster_id, name, value FROM cluster_details "
+                                      "WHERE name IN ('cpuOvercommitRatio','memoryOvercommitRatio')"):
+        ratios[cluster, name] = float(value)
     totals = {}
-    for _cluster, kind, used, reserved, total in query(
+    for cluster, kind, used, reserved, total in query(
             'SELECT cluster_id, capacity_type, SUM(used_capacity), SUM(reserved_capacity), SUM(total_capacity) '
             f'FROM op_host_capacity WHERE capacity_type IN ({CAPACITY_MEMORY},{CAPACITY_CPU},'
             f'{CAPACITY_LOCAL_STORAGE}) GROUP BY cluster_id, capacity_type'):
-        value = pct(float(used) + float(reserved), float(total))
         kind = int(kind)
+        ratio = ratios.get((cluster, {CAPACITY_CPU: 'cpuOvercommitRatio', CAPACITY_MEMORY: 'memoryOvercommitRatio'}.get(kind)), 1.0)
+        value = pct(float(used) + float(reserved), float(total) * ratio)
         totals[kind] = max(totals.get(kind, 0.0), value)
     thresholds = dict(query(
         "SELECT name, value FROM configuration WHERE name IN "
@@ -160,8 +184,12 @@ def collect(query=mysql, reachable=http_ok):
         agent_host = match.group(1).strip() if match else None
     except OSError:
         agent_host = None
+    # async_job.created is stored in UTC.
+    jobs = int(query('SELECT COUNT(*) FROM async_job WHERE job_status=0 AND created > '
+                     f'UTC_TIMESTAMP() - INTERVAL {RECENT_JOB_MINUTES} MINUTE')[0][0])
     return {'hosts': hosts, 'system_vms': vms, 'capacity': capacity, 'agent_host': agent_host,
-            'api': reachable(f'http://{ADDRESS}:8080/client/'), 'nfsd': nfsd_state()}
+            'api': reachable(f'http://{ADDRESS}:8080/client/'), 'nfsd': nfsd_state(),
+            'stale_jvm': {unit: jvm_stale(unit) for unit in STALE_JVM_UNITS}, 'running_jobs': jobs}
 
 
 def evaluate(data, state, now):
@@ -203,7 +231,11 @@ def evaluate(data, state, now):
     elif stuck:
         issues.append(f"Secondary storage NFS stuck: {nfsd['blocked']}/{nfsd['running']} nfsd threads blocked"
                       + (' (kernel reports server not responding)' if nfsd['not_responding'] else ''))
-    healthy = (bool(hosts) and not stuck and all(h['status'] == 'Up' and h['resource_state'] == 'Enabled' for h in hosts)
+    stale = [unit for unit in STALE_JVM_UNITS if data['stale_jvm'][unit]]
+    for unit in stale:
+        issues.append(f'{unit} runs replaced Java files (JDK upgraded under it); process spawning fails until restart'
+                      + (f"; restart deferred: {data['running_jobs']} CloudStack jobs running" if data['running_jobs'] else ''))
+    healthy = (bool(hosts) and not stuck and not stale and all(h['status'] == 'Up' and h['resource_state'] == 'Enabled' for h in hosts)
                and data['api'] and all(v['state'] == 'Running' for v in data['system_vms']))
     status = {'version': 1, 'updated': now, 'healthy': healthy, 'hosts': hosts,
               'management_api': {'reachable': data['api']}, 'system_vms': data['system_vms'],
@@ -225,13 +257,17 @@ def plan(data, state, now):
     stuck = [h['name'] for h in data['hosts']
              if state['hosts'][h['name']]['not_up_since'] is not None
              and now - state['hosts'][h['name']]['not_up_since'] >= NOT_UP_SECONDS]
-    if not stuck:
-        return steps
-    if (data['agent_host'] is not None and data['agent_host'].partition('@')[0] != ADDRESS
-            and now - state.get('last_agent_host_fix', 0) >= AGENT_HOST_FIX_INTERVAL):
-        steps.append(('fix-agent-host', f"agent.properties host={data['agent_host']} -> {ADDRESS}@static"))
-    if now - state.get('last_agent_restart', 0) >= RESTART_INTERVAL:
-        steps.append(('restart-cloudstack-agent', 'host(s) not Up for 3+ minutes: ' + ', '.join(stuck)))
+    if stuck:
+        if (data['agent_host'] is not None and data['agent_host'].partition('@')[0] != ADDRESS
+                and now - state.get('last_agent_host_fix', 0) >= AGENT_HOST_FIX_INTERVAL):
+            steps.append(('fix-agent-host', f"agent.properties host={data['agent_host']} -> {ADDRESS}@static"))
+        if now - state.get('last_agent_restart', 0) >= RESTART_INTERVAL:
+            steps.append(('restart-cloudstack-agent', 'host(s) not Up for 3+ minutes: ' + ', '.join(stuck)))
+    restarting = any(name == 'restart-cloudstack-agent' for name, _ in steps)
+    for unit in STALE_JVM_UNITS:
+        if (data['stale_jvm'][unit] and not data['running_jobs'] and not (restarting and unit == 'cloudstack-agent')
+                and now - state.get(f'last_stale_restart:{unit}', 0) >= RESTART_INTERVAL):
+            steps.append(('restart-stale-jvm', f'{unit} runs replaced Java files'))
     return steps
 
 
@@ -260,13 +296,18 @@ def execute(steps, state, now, restart=systemctl_restart):
                 state['last_nfsd_raise'] = now  # set first: a failing write must not be retried every minute
                 write_threads(detail.rpartition(' -> ')[2])
                 result = f'{detail}; raised'
+            elif name == 'restart-stale-jvm':
+                unit = detail.partition(' ')[0]
+                state[f'last_stale_restart:{unit}'] = now  # set first: a failing restart must not be retried every minute
+                restart(unit)
+                result = f'{detail}; restarted'
             else:
                 restart('cloudstack-agent')
                 state['last_agent_restart'] = now
                 result = f'{detail}; restarted'
         except (OSError, subprocess.SubprocessError) as error:
             result = f'failed: {error}'
-            if name != 'fix-agent-host':
+            if name == 'restart-cloudstack-agent':
                 state['last_agent_restart'] = now  # a failing restart must not be retried every minute
         actions.append({'at': now, 'action': name, 'result': result})
         print(f'platform-watchdog: {name}: {result}', file=sys.stderr, flush=True)
