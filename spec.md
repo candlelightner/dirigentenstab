@@ -527,6 +527,11 @@ guest licensing service, or development-workload orchestration to V1.
   at `/platform`; `PLATFORM_STATUS_FILE` overrides the path. A missing file, invalid
   JSON, or a status older than 300 seconds is "unknown/stale" and never blocks work.
   Create the host directory before `docker compose up` (otherwise Docker creates it as root).
+- The watchdog also flags `cloudstack-agent`/`cloudstack-management` whose JVM runs
+  JDK files deleted by an upgrade (unhealthy; they cannot spawn processes, which
+  CloudStack reports as insufficient capacity) and restarts them, only while no
+  CloudStack job is running, at most once per 15 minutes per service. Reported
+  capacity applies the cluster CPU/memory overcommit ratios.
 - Agents have a read-only `platform_status` tool (status, summarized `issues`,
   `stale`; never `actions`). After a placement or start failure, and before
   retrying, they check it and wait or report instead of retrying when a host is not Up.

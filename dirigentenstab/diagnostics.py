@@ -21,7 +21,9 @@ ERROR_HINTS = (
     ({533}, ('insufficientservercapacity', 'unable to create a deployment'),
      'placement failed. Common causes: cluster CPU/RAM allocation above cluster.cpu|memory.allocated.capacity.disablethreshold (default 85%), '
      'host/storage tags not matching the offering, local vs shared primary storage mismatch, no free GPU/vGPU slot. '
-     'Check usage of running VMs in the domain, try a smaller or local-storage offering, or ask the owner.'),
+     'Check usage of running VMs in the domain, try a smaller or local-storage offering, or ask the owner. '
+     'CloudStack also reports host-side failures (virtual router DHCP/userdata apply failures, a broken host agent) as insufficient capacity: '
+     'if platform_status shows allocation below the thresholds or lists issues, report a platform fault to the owner instead of resizing or retrying.'),
     ({532, 535}, ('maximum number of resources of type',),
      'quota or resource limit of the account or domain{resource}. Check resource limits and usage, free resources or ask the owner.'),
     ({432}, ('does not exist or is not available', 'is not available for user'),
