@@ -225,3 +225,13 @@ async def test_mcp_hosts_placeholder_resolves_the_origin_hostname_and_is_empty_o
     e.service.settings.origin = 'https://100.64.0.1:3001'
     monkeypatch.setattr(mcp_export.socket, 'getaddrinfo', resolve)
     assert await e.service.expand_secrets('child', '[{{mcp_hosts}}]') == '[]'
+
+
+async def test_deleting_an_mcp_log_conversation_is_allowed_and_the_next_call_recreates_it(e):
+    token = await mcp_export.create_key(e.service, OWNER, 'child', 'laptop')
+    await call(e, token, 'search_api', {'query': 'x'})
+    first = e.store.one('SELECT id FROM conversations')['id']
+    await e.runtime.delete_conversation(OWNER, first)
+    assert e.store.one('SELECT COUNT(*) AS n FROM conversations')['n'] == 0
+    await call(e, token, 'search_api', {'query': 'x'})
+    assert e.store.one('SELECT id FROM conversations')['id'] != first

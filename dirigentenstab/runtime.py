@@ -170,6 +170,17 @@ async def test_provider(provider, model_id, store):
     return result
 
 
+def deletion_block(store, conversation_id):
+    """Why this conversation cannot be deleted now, or None."""
+    if store.one("SELECT 1 FROM escalation_requests WHERE conversation_id=? AND status IN ('pending','applying')",
+                 (conversation_id,)):
+        return 'Resolve its pending escalations first'
+    run = store.one('SELECT status FROM chat_runs WHERE conversation_id=? ORDER BY created DESC LIMIT 1',
+                    (conversation_id,))
+    if run and run['status'] in ('running', 'reconciliation'):
+        return 'Stop the conversation first'
+
+
 class Runtime:
     def __init__(self, service):
         self.service = service
@@ -328,6 +339,29 @@ class Runtime:
             "LEFT JOIN conversation_seen s ON s.conversation_id=c.id AND s.human_id=c.human_id "
             "WHERE c.human_id=? AND c.agent_id=? ORDER BY COALESCE(r.updated,c.created) DESC",
             (identity['userid'], agent_id))
+
+    async def delete_conversation(self, identity, conversation_id):
+        """Permanently delete one of the caller's idle conversations and everything stored only for it."""
+        await self.restore(identity, conversation_id)
+        async with self.locks.setdefault(conversation_id, asyncio.Lock()):
+            if reason := deletion_block(self.service.store, conversation_id):
+                raise ValueError(reason)
+            run_ids = [row['id'] for row in self.service.store.all('SELECT id FROM chat_runs WHERE conversation_id=?',
+                                                                    (conversation_id,))]
+            if any(run_id in self.active for run_id in run_ids):
+                raise ValueError('Stop the conversation first')
+            for run_id in run_ids:  # a paused run must not be resumed or stopped later against missing rows
+                self.config_runs.pop(run_id, None)
+                self.stop_reasons.pop(run_id, None)
+                self.config_changed.discard(run_id)
+                self.queued.discard(run_id)
+            with self.service.store.connect() as conn:
+                # Escalations reference both the conversation and its runs; compactions and seen-markers cascade.
+                for table in ('escalation_requests', 'chat_runs'):
+                    conn.execute(f'DELETE FROM {table} WHERE conversation_id=?', (conversation_id,))
+                conn.execute('DELETE FROM conversations WHERE id=?', (conversation_id,))
+            self.service.store.audit(identity['userid'], 'delete_conversation', conversation_id)
+        self.locks.pop(conversation_id, None)
 
     async def restore(self, identity, conversation_id):
         conversation = self.service.store.one('SELECT * FROM conversations WHERE id=? AND human_id=?',

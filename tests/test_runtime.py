@@ -1742,3 +1742,38 @@ async def test_gpu_predispatch_block_is_rejected_without_inspecting_a_phantom_re
     monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
     result = await runtime.Runtime(service).chat({'userid': 'human'}, 'parent', None, 'Prepare a GPU VM')
     assert result['status'] == 'completed'
+
+
+async def test_delete_conversation_removes_everything_it_owns_and_refuses_active_or_foreign(service, monkeypatch):
+    async def model(messages, info):
+        yield 'Done'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    owner = {'userid': 'human'}
+    done = await manager.chat(owner, 'parent', None, 'Delete me')
+    keep = await manager.chat(owner, 'parent', None, 'Keep me')
+    cid = done['conversation_id']
+    run = service.store.one('SELECT * FROM chat_runs WHERE conversation_id=?', (cid,))
+    request_id = await escalation_request_for_run(service, {'conversation_id': cid, 'operation_id': run['id']}, 'pending')
+    service.store.execute('INSERT INTO conversation_compactions VALUES(?,?,?,?,?)', (cid, 1, 'h', service.store.seal('s'), 1))
+    with pytest.raises(PermissionError):
+        await manager.delete_conversation({'userid': 'other-human'}, cid)
+    with pytest.raises(ValueError, match='Resolve its pending escalations first'):
+        await manager.delete_conversation(owner, cid)
+    service.store.execute("UPDATE escalation_requests SET status='approved' WHERE id=?", (request_id,))
+    service.store.execute("UPDATE chat_runs SET status='running' WHERE id=?", (run['id'],))
+    with pytest.raises(ValueError, match='Stop the conversation first'):
+        await manager.delete_conversation(owner, cid)
+    service.store.execute("UPDATE chat_runs SET status='interrupted' WHERE id=?", (run['id'],))
+    manager.config_runs[run['id']] = run  # a configuration-paused run awaiting resume
+    await manager.delete_conversation(owner, cid)
+    assert run['id'] not in manager.config_runs
+    await manager.resume_agents(['parent'])
+    for table, column in (('conversations', 'id'), ('chat_runs', 'conversation_id'), ('escalation_requests', 'conversation_id'),
+                          ('conversation_compactions', 'conversation_id'), ('conversation_seen', 'conversation_id')):
+        assert service.store.one(f'SELECT 1 FROM {table} WHERE {column}=?', (cid,)) is None
+    assert service.store.one('SELECT 1 FROM conversations WHERE id=?', (keep['conversation_id'],))
+    assert service.store.one("SELECT 1 FROM audit WHERE operation='delete_conversation' AND target=?", (cid,))
+    with pytest.raises(PermissionError):
+        await manager.restore(owner, cid)
