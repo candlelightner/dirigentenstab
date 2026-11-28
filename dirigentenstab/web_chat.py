@@ -8,6 +8,7 @@ from nicegui import ui
 from . import thinking
 from .images import ACCEPT, MAX_IMAGE_BYTES, MEDIA_TYPES, data_url, validate_images
 from .diagnostics import diagnose
+from .runtime import deletion_block
 from .web_sidebar import agent_label, mark_attention
 
 
@@ -181,6 +182,9 @@ def build_chat_view(ctx):
                     ctx.budget_label = ui.label('').classes('text-xs text-stone-600').props('role=status')
                     ctx.context_label = ui.label('').classes('text-xs text-stone-600').props('role=status').mark('context_usage')
                     ctx.compaction_status = ui.label('').classes('text-xs text-stone-600').props('role=status').mark('compaction_status')
+                    ctx.delete_hint = ui.label('').classes('text-xs text-stone-600').props('role=status')
+                    ctx.delete_button = ui.button('Delete conversation', icon='delete').props(
+                        'flat no-caps color=negative align=left').classes('w-full').mark('delete_conversation')
 
     with ui.card().classes('conversation') as ctx.conversation_card:
         with ui.scroll_area().classes('messages') as ctx.transcript_scroll:
@@ -220,6 +224,11 @@ def setup_chat(ctx):
         ctx.run_details_fallback.set_visibility(not bool(
             ctx.status_label.text or ctx.budget_label.text or ctx.context_label.text or ctx.compaction_status.text
         ))
+        blocked = state['conversation'] and deletion_block(service.store, state['conversation'])
+        ctx.delete_button.set_visibility(bool(state['conversation']))
+        ctx.delete_button.set_enabled(not blocked)
+        ctx.delete_hint.set_text(blocked or '')
+        ctx.delete_hint.set_visibility(bool(blocked))
     ctx.sync_run_details = sync_run_details
 
     def sync_composer():
@@ -599,6 +608,9 @@ def setup_chat(ctx):
                     if state['agent'] == agent_id and state['conversation'] == conversation_id:
                         await ctx.render_history(restored)
                         state['activity_token'] = activity_token
+            elif conversation_id and conversation_id not in {row['id'] for row in await runtime.conversations(current, agent_id)}:
+                await leave_deleted(renew=False)  # deleted from another browser session
+                return
             await histories(renew=False)
             markers = [(row['agent_id'], activity_marker(row)) for row in rows if row['id'] != conversation_id]
             attention = {agent: 'blocked' if (agent, 'blocked') in markers else 'unread'
@@ -609,7 +621,43 @@ def setup_chat(ctx):
             # Authentication redirects through actor; transient refresh failures retry next tick.
             return
 
-    async def new_conversation():
+    async def delete_conversation():
+        conversation_id = state['conversation']
+        if not conversation_id:
+            return
+        title = next((row['title'] for row in await runtime.conversations(await actor(), state['agent'])
+                      if row['id'] == conversation_id), 'this conversation')
+        with ui.dialog() as dialog, ui.card():
+            ui.label(f'Permanently delete "{title}" and its history? This cannot be undone.').classes('break-words')
+            with ui.row().classes('w-full justify-end'):
+                ui.button('Cancel', on_click=lambda: dialog.submit(False)).props('flat')
+                ui.button('Delete', color='negative', on_click=lambda: dialog.submit(True)).mark('confirm_delete')
+        confirmed = await dialog
+        dialog.delete()
+        if not confirmed:
+            return
+        ctx.run_details_menu.close()
+        try:
+            await runtime.delete_conversation(await actor(), conversation_id)
+        except (ValueError, PermissionError) as exc:
+            ui.notify(str(exc), type='negative')
+            return
+        state['drafts'].pop((state['agent'], conversation_id), None)
+        state['attachments'].pop((state['agent'], conversation_id), None)
+        if state['conversation'] == conversation_id:
+            await leave_deleted()
+
+    async def leave_deleted(renew=True):
+        """Switch to another remaining conversation of this agent, else the new-conversation state."""
+        await new_conversation(renew)
+        await histories(renew)
+        rows = await runtime.conversations(await actor(renew=renew), state['agent'])
+        logs = {row['id'] for row in service.store.all(
+            'SELECT id FROM conversations WHERE agent_id=? AND mcp_key_id IS NOT NULL', (state['agent'],))}
+        if remaining := next((row['id'] for row in rows if row['id'] not in logs), None):
+            ctx.history_select.set_value(remaining)
+
+    async def new_conversation(renew=True):
         nonlocal history_generation
         history_generation += 1
         remember_conversation(None)
@@ -623,7 +671,7 @@ def setup_chat(ctx):
         ctx.history_select.set_value(None)
         ctx.transcript.clear()
         tool_cards.clear()
-        await actor()
+        await actor(renew=renew)
 
     def show_context(context):
         estimate = context.get('estimated_tokens')
@@ -702,6 +750,7 @@ def setup_chat(ctx):
     ctx.history_select.on_value_change(lambda e: protect(lambda: choose_history(e)))
     ctx.new_conversation, ctx.send = new_conversation, send
     ctx.new_button.on_click(lambda: protect(new_conversation))
+    ctx.delete_button.on_click(lambda: protect(delete_conversation))
     ctx.send_button.on_click(lambda: protect(send))
     for combo in ('ctrl', 'meta'):
         ctx.prompt.on(f'keydown.{combo}.enter.prevent', lambda: protect(send))

@@ -165,6 +165,14 @@ account or registration system; roles come solely from CloudStack.
   titled `Image`.
 - Keep an explicit Stop control. It stops only the current conversation and
   preserves completed work. It does not stop the agent's other conversations.
+- The owner can permanently delete a conversation of their own (including a read-only
+  "MCP · label" log, which the next MCP call recreates empty) from "Delete conversation" in the
+  Run details menu, after a confirmation naming it. Its history, runs, compaction data,
+  seen-markers and escalation requests are removed; the audit log keeps a record. Deletion is
+  refused while the conversation is running, queued, blocked/paused (not stopped) or has pending
+  escalation requests ("Stop the conversation first" / "Resolve its pending escalations first").
+  The UI then opens another remaining conversation or the new-conversation state; other browser
+  sessions viewing it fall back the same way.
 - An already-submitted remote operation may finish after interruption. Preserve
   enough operation state for the agent to establish the outcome before proceeding.
 - After interruption, restart, or a lost response, the agent checks actual
@@ -510,7 +518,7 @@ guest licensing service, or development-workload orchestration to V1.
   with it. Do not add frameworks, service layers, or general-purpose orchestration
   abstractions just to implement this specification.
 - Preserve existing VM data, credentials, and conversation history when removing
-  unwanted features. Removing delegation must not delete prior conversations or
+  unwanted features (owner-initiated conversation deletion excepted). Removing delegation must not delete prior conversations or
   discard records of remote operations whose outcomes remain unresolved.
 - Keep the hierarchy, direct chat, central configuration, VM overview, and task
   status usable in the existing desktop and mobile GUI. Clean up UI/UX where

@@ -1919,6 +1919,59 @@ async def test_browser_sidebar_tree_geometry_selection_and_overflow(browser_app)
 
 
 @pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_delete_conversation_from_run_details_menu(browser_app, width, height):
+    url, state = browser_app
+    from dirigentenstab.store import Store
+
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    first, second = f'Keep conversation {width}', f'Delete conversation {width}'
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height})
+        page = await context.new_page()
+        await login(page, url)
+        await select_agent(page, 'Research Admin')
+        for title in (first, second):
+            await page.get_by_label('Message', exact=True).fill(title)
+            await page.get_by_role('button', name='Send', exact=True).click()
+            await page.locator('.q-message').get_by_text(title, exact=True).wait_for()
+            await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).last.wait_for()
+            if title == first:
+                await page.get_by_role('button', name='New conversation', exact=True).click()
+        menu_button = page.get_by_role('button', name='Run details', exact=True)
+        delete = page.get_by_role('button', name='Delete conversation', exact=True)
+        # An active conversation cannot be deleted.
+        store.execute("UPDATE chat_runs SET status='running' WHERE conversation_id=(SELECT id FROM conversations WHERE title LIKE ?)",
+                      (second + '%',))
+        await page.wait_for_timeout(1500)
+        await menu_button.click()
+        await page.get_by_text('Stop the conversation first', exact=True).wait_for()
+        await playwright.expect(delete).to_be_disabled()
+        await page.keyboard.press('Escape')
+        store.execute("UPDATE chat_runs SET status='completed' WHERE conversation_id=(SELECT id FROM conversations WHERE title LIKE ?)",
+                      (second + '%',))
+        await page.wait_for_timeout(1500)
+        await menu_button.click()
+        await playwright.expect(delete).to_be_enabled()
+        await delete.click()
+        dialog = page.get_by_role('dialog')
+        await dialog.get_by_text(second, exact=False).wait_for()
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await dialog.get_by_role('button', name='Delete', exact=True).click()
+        await dialog.wait_for(state='hidden')
+        # The other conversation is shown and the deleted one is gone from the selector and the database.
+        await page.locator('.q-message').get_by_text(first, exact=True).wait_for()
+        assert store.one('SELECT 1 FROM conversations WHERE title LIKE ?', (second + '%',)) is None
+        await page.get_by_label('Conversation', exact=True).click()
+        await page.get_by_role('option', name=conversation_name(first)).wait_for()
+        assert await page.get_by_role('option', name=conversation_name(second)).count() == 0
+        await page.keyboard.press('Escape')
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        assert await page.evaluate('(() => { const m = document.querySelector(".messages"); return m.scrollWidth <= m.clientWidth; })()')
+        await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
 async def test_browser_unread_and_blocked_markers_in_selector_and_sidebar(browser_app, width, height):
     url, state = browser_app
     from dirigentenstab.store import Store
