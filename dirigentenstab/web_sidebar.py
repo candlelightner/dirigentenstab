@@ -1,5 +1,6 @@
 import html
 import json
+import time
 
 from nicegui import ui
 
@@ -12,8 +13,14 @@ def agent_label(agent):
     return 'Main Agent' if agent.get('is_main') else agent['name']
 
 
-def hierarchy_nodes(data, mode='Agents', show_aliases=False, show_all_domains=False):
-    """Join authoritative CloudStack parents to managed-agent presentation metadata."""
+SORTS = ('Name', 'Recent activity', 'Attention first', 'VM state')
+
+
+def hierarchy_nodes(data, mode='Agents', show_aliases=False, show_all_domains=False, sort='Name', activity=None):
+    """Join authoritative CloudStack parents to managed-agent presentation metadata.
+
+    `activity` maps agent id to {'updated', 'attention'}; it only orders siblings and Global Admin stays on top.
+    """
     selected = set(mode) if isinstance(mode, (list, tuple, set)) else set(mode.split(' and '))
 
     def vm_label(vm):
@@ -69,10 +76,34 @@ def hierarchy_nodes(data, mode='Agents', show_aliases=False, show_all_domains=Fa
         global_nodes.append({'id': 'agent:' + agent['id'], 'label': agent_label(agent),
                              'icon': 'admin_panel_settings', 'children': children})
 
-    all_nodes = global_nodes + [
+    all_nodes = [
         child for node in roots for child in
         (node['children'] if node['id'].startswith('domain:') and node['id'].removeprefix('domain:') in native_roots else [node])
     ]
+
+    running = {'vm:' + vm['id'] for vm in data.get('vms', []) if str(vm.get('state')).lower() == 'running'}
+
+    def own(node):
+        seen = (activity or {}).get(node['id'].removeprefix('agent:'), {}) if node['id'].startswith('agent:') else {}
+        if sort == 'Recent activity':
+            return -(seen.get('updated') or 0)
+        if sort == 'Attention first':
+            return {'blocked': 0, 'unread': 1}.get(seen.get('attention'), 2)
+        if sort == 'VM state':
+            return 1 if node['id'].startswith('vm:') and node['id'] not in running else 0
+        return 0
+
+    def rank(node):  # a domain ranks with its best descendant; ties fall back to name order
+        return min([own(node)] + [rank(child) for child in node['children']])
+
+    def order(nodes):
+        for node in nodes:
+            order(node['children'])
+        nodes.sort(key=lambda node: (rank(node), node['label'].lower()))
+
+    order(global_nodes)
+    order(all_nodes)
+    all_nodes = global_nodes + all_nodes
 
     if 'Agents' not in selected:
         def prune_and_mark(node):
@@ -133,6 +164,16 @@ def build_sidebar(ctx):
                 ctx.sidebar_select.disable()
                 ui.space()
                 ui.button(icon='close', on_click=lambda: ctx.drawer.run_method('hide')).props('flat round aria-label="Close agent hierarchy"')
+                ctx.sort_button = ui.button(icon='sort').props('flat round aria-label="Sort hierarchy"').mark('sidebar_sort')
+                ctx.sort_button.disable()
+                ctx.sort = 'Name'
+                ctx.sort_checks = {}
+                with ctx.sort_button, ui.menu():
+                    for name in SORTS:
+                        with ui.menu_item(on_click=lambda name=name: ctx.set_sort(name)):
+                            with ui.row().classes('items-center no-wrap gap-2'):
+                                ctx.sort_checks[name] = ui.icon('check').classes('invisible' if name != 'Name' else '')
+                                ui.label(name)
                 ctx.refresh_button = ui.button(icon='refresh').props('flat round aria-label="Refresh hierarchy"')
             ctx.alias_switch = ui.switch('Show aliases', value=False).props('dense').classes(
                 'sidebar-show-aliases text-xs text-stone-600').mark('sidebar_show_aliases')
@@ -178,36 +219,88 @@ def build_sidebar(ctx):
 def setup_sidebar(ctx):
     actor, agents, identity, protect, service, state = ctx.actor, ctx.agents, ctx.identity, ctx.protect, ctx.service, ctx.state
 
+    saved = {'expanded': None}  # None until the owner first toggles a node: then today's default applies
+    clock = {'ok': time.monotonic(), 'failed': False}
+
+    def build_nodes(data):
+        activity = state.get('activity') or {}
+        nodes = hierarchy_nodes(data, mode=ctx.sidebar_select.value, show_aliases=ctx.alias_switch.value,
+                                show_all_domains=ctx.domains_switch.value, sort=ctx.sort, activity=activity)
+        mark_attention(nodes, {agent: row['attention'] for agent, row in activity.items() if row['attention']})
+        return nodes
+
+    def apply_expansion():
+        if ctx.search.value:
+            ctx.tree.expand()  # a filter shows every match; the saved set returns when it clears
+        elif saved['expanded'] is None:
+            ctx.tree.expand() if set(ctx.sidebar_select.value or []) & {'VMs', 'Workspaces', 'Skills'} else ctx.tree.collapse()
+        else:
+            ctx.tree.props['expanded'] = list(saved['expanded'])
+
+    def prune_expansion(data):
+        if saved['expanded'] is not None:
+            valid = {'agent:' + a['id'] for a in data.get('agents', [])} | {'domain:' + d['id'] for d in data.get('domains', [])}
+            saved['expanded'] = [key for key in saved['expanded'] if key in valid]
+
+    def save_sidebar():
+        value = {'view': ctx.sidebar_select.value, 'aliases': ctx.alias_switch.value,
+                 'all_domains': ctx.domains_switch.value, 'sort': ctx.sort}
+        if saved['expanded'] is not None:
+            value['expanded'] = saved['expanded']
+        ui.run_javascript(f'try {{ localStorage.setItem({sidebar_key}, ' + json.dumps(json.dumps(value)) + ') } catch (_) {}')
+
     def update_sidebar_view():
-        has_vms = bool({'VMs', 'Workspaces'} & set(ctx.sidebar_select.value or []))
-        ctx.alias_switch.set_visibility(has_vms)
+        ctx.alias_switch.set_visibility(bool({'VMs', 'Workspaces'} & set(ctx.sidebar_select.value or [])))
         ctx.new_skill_button.set_visibility('Skills' in (ctx.sidebar_select.value or []))
-        ui.run_javascript(f'try {{ localStorage.setItem({sidebar_key}, '
-                          + json.dumps(json.dumps({'view': ctx.sidebar_select.value, 'aliases': ctx.alias_switch.value,
-                                                                      'all_domains': ctx.domains_switch.value})) + ') } catch (_) {}')
-        ctx.tree.props['nodes'] = hierarchy_nodes(
-            state.get('data', {}), mode=ctx.sidebar_select.value, show_aliases=ctx.alias_switch.value,
-            show_all_domains=ctx.domains_switch.value
-        )
-        if has_vms or 'Skills' in (ctx.sidebar_select.value or []):
-            ctx.tree.expand()
+        save_sidebar()
+        show_tree()
+
+    def show_tree():
+        ctx.tree.props['nodes'] = build_nodes(state.get('data', {}))
+        apply_expansion()
         ctx.tree.update()
 
-    async def refresh():
-        current = await actor()
-        updated = await service.hierarchy(current)
+    def save_expanded(event):
+        if not ctx.search.value:  # a filter expands everything: not the owner's choice
+            saved['expanded'] = list(event.value)
+            save_sidebar()
+
+    def show_status():
+        age = int(time.monotonic() - clock['ok'])
+        ago = f'{age} s' if age < 60 else f'{age // 60} min'
+        ctx.status.set_text(f'CloudStack unreachable · last ok {ago} ago' if clock['failed']
+                            else f"{state.get('data', {}).get('status', 'CloudStack connected')} · updated {ago} ago")
+        ctx.status.classes(add='text-secondary' if clock['failed'] else 'text-stone-600',
+                           remove='text-stone-600' if clock['failed'] else 'text-secondary')
+
+    async def refresh(renew=True):
+        try:
+            updated = await service.hierarchy(await actor(renew))
+        except Exception:
+            clock['failed'] = True
+            show_status()
+            raise
         state['data'] = updated
         agents.clear()
         agents.update({row['id']: row for row in updated.get('agents', [])})
-        ctx.tree.props['nodes'] = hierarchy_nodes(
-            updated, mode=ctx.sidebar_select.value, show_aliases=ctx.alias_switch.value,
-            show_all_domains=ctx.domains_switch.value
-        )
-        if set(ctx.sidebar_select.value or []) & {'VMs', 'Workspaces', 'Skills'}:
-            ctx.tree.expand()
+        prune_expansion(updated)
+        ctx.tree.props['nodes'] = build_nodes(updated)
+        apply_expansion()
         ctx.tree.update()
-        ctx.status.set_text(str(updated.get('status', 'CloudStack connected')))
+        clock.update(ok=time.monotonic(), failed=False)
+        show_status()
     ctx.refresh = refresh
+
+    async def auto_refresh():
+        try:
+            if not await ui.run_javascript('document.hidden'):
+                await refresh(renew=False)  # background polling must not extend the session
+        except Exception:
+            pass  # the status line already shows an outage; the next tick retries
+
+    show_status()
+    ui.timer(5.0, show_status)
+    ui.timer(60.0, auto_refresh)
 
     async def select_node(event):
         value = event.value
@@ -271,10 +364,7 @@ def setup_sidebar(ctx):
 
     def filter_tree():
         ctx.tree.props['filter'] = ctx.search.value or ''
-        if ctx.search.value:
-            ctx.tree.expand()
-        else:
-            ctx.tree.collapse()
+        apply_expansion()
         ctx.tree.update()
 
     async def open_dialog(dialog_fn):
@@ -283,6 +373,7 @@ def setup_sidebar(ctx):
 
     ctx.search.on_value_change(filter_tree)
     ctx.tree.on_select(lambda e: protect(lambda: select_node(e)))
+    ctx.tree.on_expand(save_expanded)
     ctx.refresh_button.on_click(lambda: protect(ctx.refresh))
     last_view = list(ctx.sidebar_select.value or ['Agents'])
 
@@ -298,6 +389,16 @@ def setup_sidebar(ctx):
     ctx.sidebar_select.on_value_change(select_sidebar_view)
     ctx.alias_switch.on_value_change(lambda _: update_sidebar_view())
     ctx.domains_switch.on_value_change(lambda _: update_sidebar_view())
+
+    def show_sort(name):
+        ctx.sort = name
+        for key, check in ctx.sort_checks.items():
+            check.classes(remove='invisible') if key == name else check.classes(add='invisible')
+
+    def set_sort(name):
+        show_sort(name)
+        update_sidebar_view()
+    ctx.set_sort = set_sort
     sidebar_key = json.dumps('dirigentenstab.sidebar.' + str(identity.get('userid', '')))
 
     async def set_notifications(enabled):
@@ -317,21 +418,28 @@ def setup_sidebar(ctx):
 
     async def restore_sidebar():
         try:
-            saved = json.loads(await ui.run_javascript(
+            settings = json.loads(await ui.run_javascript(
                 f'try {{ return localStorage.getItem({sidebar_key}) }} catch (_) {{ return null }}') or '{}')
-            raw_view = saved.get('view')
+            raw_view = settings.get('view')
             view = ([x for x in raw_view if isinstance(x, str) and x in {'Agents', 'VMs', 'Workspaces', 'Skills'}]
                     if isinstance(raw_view, list) else [])
-            ctx.alias_switch.set_value(saved.get('aliases') is True)
-            ctx.domains_switch.set_value(saved.get('all_domains') is True)
+            if isinstance(settings.get('expanded'), list):
+                saved['expanded'] = [k for k in settings['expanded'] if isinstance(k, str)]
+                prune_expansion(state.get('data', {}))
+            ctx.alias_switch.set_value(settings.get('aliases') is True)
+            ctx.domains_switch.set_value(settings.get('all_domains') is True)
+            if settings.get('sort') in SORTS:
+                show_sort(settings['sort'])
             if view:
                 ctx.sidebar_select.set_value(view)
+            show_tree()  # restoring must not rewrite the saved entry
         except (ValueError, TypeError, AttributeError):
             pass  # Corrupt or foreign value: keep defaults.
         finally:
             ctx.sidebar_select.enable()
             ctx.alias_switch.enable()
             ctx.domains_switch.enable()
+            ctx.sort_button.enable()
 
     ui.timer(0.01, lambda: protect(restore_sidebar), once=True)
     ui.timer(0.01, lambda: protect(restore_notifications), once=True)

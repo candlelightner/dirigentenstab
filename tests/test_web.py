@@ -135,12 +135,12 @@ def test_hierarchy_nodes_modes_and_alias_display():
 
     nodes = hierarchy_nodes(data, mode=['Agents', 'VMs'], show_aliases=True)
     labels = [c['label'] for c in nodes[0]['children']]
-    assert labels == ['my-custom-vm', 'ds-vm-2222', 'ds-vm-3333']
+    assert labels == ['ds-vm-2222', 'ds-vm-3333', 'my-custom-vm']
 
     nodes = hierarchy_nodes(data, mode=['VMs'], show_aliases=True)
     assert len(nodes) == 1
     assert nodes[0]['selectable'] is False
-    assert [c['label'] for c in nodes[0]['children']] == ['my-custom-vm', 'ds-vm-2222', 'ds-vm-3333']
+    assert [c['label'] for c in nodes[0]['children']] == ['ds-vm-2222', 'ds-vm-3333', 'my-custom-vm']
 
 
 def test_history_excludes_system_instructions_and_keeps_tool_activity():
@@ -1099,7 +1099,7 @@ def test_sidebar_resources_remain_under_creators_and_keep_only_needed_ancestors(
     nodes = hierarchy_nodes(data, mode=mode)
     parent = nodes[0]
     assert parent['id'] == 'agent:parent'
-    expected = ['agent:child', 'agent:vm-owner', 'agent:empty'] if 'Agents' in mode else [
+    expected = ['agent:child', 'agent:empty', 'agent:vm-owner'] if 'Agents' in mode else [
         *(['agent:child'] if 'Skills' in mode else []), *(['agent:vm-owner'] if 'VMs' in mode else [])]
     assert [child['id'] for child in parent['children']] == expected
     children = {child['id']: child for child in parent['children']}
@@ -1284,7 +1284,7 @@ def test_workspaces_listed_separately_from_vms():
         return [(c['id'], c['label'], c['icon']) for c in hierarchy_nodes(data, mode=mode, **kw)[0]['children']]
     assert kids(['VMs']) == [('vm:vm', 'plain', 'dns')]
     assert kids(['Workspaces'], show_aliases=True) == [('vm:ws', 'Box', 'terminal')]
-    assert kids(['VMs', 'Workspaces']) == [('vm:vm', 'plain', 'dns'), ('vm:ws', 'box', 'terminal')]
+    assert kids(['VMs', 'Workspaces']) == [('vm:ws', 'box', 'terminal'), ('vm:vm', 'plain', 'dns')]
     assert kids(['Agents']) == []
 
 
@@ -1293,3 +1293,32 @@ def test_is_workspace_rule():
     assert is_workspace({'tags': [{'key': 'dirigentenstab-workspace', 'value': 'codex'}]})
     assert is_workspace({'hypervisor': 'External'})
     assert not is_workspace({'hypervisor': 'KVM', 'tags': [{'key': 'other', 'value': 'x'}]})
+
+
+def test_hierarchy_nodes_sort_modes_keep_global_admin_on_top():
+    data = {
+        'domains': [{'id': 'native', 'name': 'ROOT', 'level': 0},
+                    {'id': 'a', 'name': 'A', 'parentdomainid': 'native'},
+                    {'id': 'b', 'name': 'B', 'parentdomainid': 'native'},
+                    {'id': 'c', 'name': 'C', 'parentdomainid': 'native'}],
+        'agents': [{'id': 'zed', 'name': 'zed', 'domain_id': 'native', 'is_global': True},
+                   {'id': 'a1', 'name': 'Alpha', 'domain_id': 'a'},
+                   {'id': 'b1', 'name': 'Bravo', 'domain_id': 'b'},
+                   {'id': 'c1', 'name': 'Charlie', 'domain_id': 'c'}],
+        'vms': [{'id': 'v1', 'name': 'vm-a', 'owner_agent': 'a1', 'state': 'Stopped'},
+                {'id': 'v2', 'name': 'vm-b', 'owner_agent': 'a1', 'state': 'Running'},
+                {'id': 'v3', 'name': 'vm-c', 'owner_agent': 'a1'}],
+    }
+    activity = {'a1': {'updated': 5, 'attention': None}, 'b1': {'updated': 9, 'attention': 'unread'},
+                'c1': {'updated': 1, 'attention': 'blocked'}}
+
+    def labels(**kwargs):
+        return [node['label'] for node in hierarchy_nodes(data, **kwargs)]
+
+    assert labels() == ['Global Admin', 'Alpha', 'Bravo', 'Charlie']
+    assert labels(sort='Recent activity', activity=activity) == ['Global Admin', 'Bravo', 'Alpha', 'Charlie']
+    assert labels(sort='Attention first', activity=activity) == ['Global Admin', 'Charlie', 'Bravo', 'Alpha']
+    assert labels(sort='VM state', activity=activity) == ['Global Admin', 'Alpha', 'Bravo', 'Charlie']
+    assert labels(sort='Recent activity') == ['Global Admin', 'Alpha', 'Bravo', 'Charlie']  # no activity: name order
+    vms = hierarchy_nodes(data, mode=['Agents', 'VMs'], sort='VM state')[1]['children']
+    assert [node['label'] for node in vms] == ['vm-b', 'vm-a', 'vm-c']
