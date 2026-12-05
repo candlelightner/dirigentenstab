@@ -66,8 +66,8 @@ def build_resources(ctx):
         with ui.column().classes('w-full gap-0'):
             ui.label(f'{label} {text}').classes('text-xs')
             with ui.element('div').classes('relative w-full bg-stone-200 rounded').style('height:6px'):
-                ui.element('div').classes('rounded').style(
-                    f'height:6px;width:{min(pct, 100):.0f}%;background:{ATTENTION if over else "#78716c"}')
+                ui.element('div').classes('rounded' if over else 'rounded bg-stone-500').style(
+                    f'height:6px;width:{min(pct, 100):.0f}%' + (f';background:{ATTENTION}' if over else ''))
                 if threshold is not None:
                     ui.element('div').classes('absolute bg-stone-900').style(f'top:-2px;height:10px;width:2px;left:{threshold:.0f}%')
 

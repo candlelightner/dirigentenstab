@@ -255,6 +255,9 @@ account or registration system; roles come solely from CloudStack.
   poll; each event notifies once, also across tabs. Clicking it focuses the tab
   and opens that conversation or the escalation dialog. No service worker or
   external push service.
+- Theme: a System (default) / Light / Dark choice in Settings, stored per browser
+  in localStorage and applied before first paint (Quasar dark mode; System
+  follows the browser's color scheme). The terminal stays black.
 
 ## Agent configuration and external services
 

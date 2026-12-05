@@ -2778,4 +2778,41 @@ async def test_activity_dialog_lists_events_filters_loads_more_without_overflow(
         await dialog.get_by_label('CloudStack level').click()
         await page.get_by_role('option', name='ERROR', exact=True).click()
         await playwright.expect(dialog.get_by_text('VM.START')).to_have_count(1)
+
+
+CONTRAST_JS = """sel => { const lum = c => { const [r, g, b] = c.match(/[\\d.]+/g).slice(0, 3).map(Number).map(v => { v /= 255;
+        return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4 }); return .2126 * r + .7152 * g + .0722 * b };
+    const el = document.querySelector(sel); let bg = el;
+    while (bg && (getComputedStyle(bg).backgroundColor.match(/[\\d.]+/g) || [0, 0, 0, 0])[3] === '0') bg = bg.parentElement;
+    const [a, b] = [lum(getComputedStyle(el).color), lum(getComputedStyle(bg).backgroundColor)].sort((x, y) => y - x);
+    return (a + .05) / (b + .05) }"""
+
+
+async def test_browser_theme_choice_persists_and_dark_mode_is_readable(browser_app):
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 390, 'height': 844}, color_scheme='dark')
+        await login(page, url)
+        await page.get_by_label('Message', exact=True).fill('markdown stress')
+        await page.get_by_role('button', name='Send', exact=True).click()
+        await page.locator('.messages table').wait_for()
+        body = page.locator('body')
+        await playwright.expect(body).to_have_class(re.compile('body--dark'))  # System follows the browser
+        await open_sidebar(page)
+        await page.get_by_role('button', name='Settings', exact=True).click()
+        await page.get_by_role('button', name='Light', exact=True).click()
+        await playwright.expect(body).not_to_have_class(re.compile('body--dark'))
+        await page.get_by_role('button', name='Dark', exact=True).click()
+        await playwright.expect(body).to_have_class(re.compile('body--dark'))
+        await page.keyboard.press('Escape')
+        await page.emulate_media(color_scheme='light')
+        await page.reload()
+        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await playwright.expect(body).to_have_class(re.compile('body--dark'))  # Dark overrides the browser preference
+        await page.locator('.messages table').wait_for()
+        assert await page.evaluate('localStorage.getItem("dirigentenstab.theme")') == 'Dark'
+        for selector in ('.q-message-text', '.q-drawer .text-stone-600', '.agent-details-toggle'):
+            assert await page.evaluate(CONTRAST_JS, selector) >= 4.5, selector
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
         await browser.close()

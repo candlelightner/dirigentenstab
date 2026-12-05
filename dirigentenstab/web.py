@@ -32,6 +32,41 @@ __all__ = ['TerminalSession', 'XtermSSHSession', 'build_ui', 'conversation_activ
 
 SIGNET = Path(__file__).parent / 'static' / 'signet.svg'
 
+# Applies the saved theme (System/Light/Dark) to <body> before first paint; Quasar's Dark plugin takes over after load.
+THEME_HEAD = """<script>(() => { let t; try { t = localStorage.getItem('dirigentenstab.theme') } catch (_) {}
+  if (t === 'Dark' || (t !== 'Light' && matchMedia('(prefers-color-scheme: dark)').matches))
+    new MutationObserver((_, o) => { if (document.body) { document.body.classList.add('body--dark'); o.disconnect() } })
+      .observe(document.documentElement, {childList: true}) })()</script>"""
+
+# Dark overrides for the hardcoded stone/white classes and inline colors; the terminal stays black.
+DARK_CSS = r"""@layer quasar_importants {
+    body.body--dark{--q-primary:#8DB5A0!important;--q-accent:#8DB5A0!important;background:#1c1d19!important;color:#e7e5e4!important}
+    body.body--dark .q-btn.bg-primary{color:#1c1d19!important}
+    body.body--dark .text-primary{color:#8DB5A0!important}
+    body.body--dark .bg-primary{background:#8DB5A0!important}
+    body.body--dark .bg-white,body.body--dark .q-header,body.body--dark .q-menu{background:#25261f!important;color:#e7e5e4!important}
+    body.body--dark .bg-stone-50,body.body--dark .q-drawer{background:#20211c!important}
+    body.body--dark .bg-stone-200{background:#44403c!important}
+    body.body--dark .bg-stone-900{background:#e7e5e4!important}
+    body.body--dark .hover\:bg-stone-100:hover{background:#34352e!important}
+    body.body--dark .bg-orange-100{background:#4a2e1f!important}
+    body.body--dark .text-orange-900{color:#fdba74!important}
+    body.body--dark .text-stone-500,body.body--dark .text-stone-600,body.body--dark .msg-actions,
+    body.body--dark .msg-actions .q-btn,body.body--dark .escalation-requests{color:#b5b0aa!important}
+    body.body--dark .text-stone-800{color:#e7e5e4!important}
+    body.body--dark .q-menu form button{color:inherit!important}
+    body.body--dark .text-red-600{color:#f87171!important}
+    body.body--dark .border-b{border-color:#44403c!important}
+    body.body--dark .q-message-text-content{color:#e7e5e4!important}
+    body.body--dark .text-negative{color:#f87171!important}
+    body.body--dark .q-message-text{background:#2e2f28!important;color:#e7e5e4!important}
+    body.body--dark .markdown td,body.body--dark .markdown th{color:#e7e5e4!important}
+    body.body--dark .markdown pre{background:#1c1d19!important}
+    body.body--dark .code-copy{background:#44403c!important;color:#e7e5e4!important}
+    body.body--dark .q-tree__node-header.q-tree__node--selected{background:#34463d!important}
+}
+"""
+
 
 def build_ui(service, auth, runtime=None):
     runtime = runtime or Runtime(service)
@@ -49,12 +84,15 @@ def build_ui(service, auth, runtime=None):
         return HTMLResponse('''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · Dirigentenstab</title>
 <link rel="icon" href="/signet.svg" type="image/svg+xml">
-<style>body{font:16px system-ui,sans-serif;background:#f5f5f4;color:#292524;margin:0;display:grid;
+''' + THEME_HEAD + '''<style>body{font:16px system-ui,sans-serif;background:#f5f5f4;color:#292524;margin:0;display:grid;
 min-height:100vh;place-items:center}main{background:white;border:1px solid #e7e5e4;border-radius:12px;
 padding:2rem;max-width:26rem;margin:1rem}h1{font-size:1.8rem;margin-top:0}form,label{display:flex;
 flex-direction:column;gap:.5rem}form{gap:1.2rem}input,button{font:inherit;padding:.8rem;border:1px solid
 #a8a29e;border-radius:6px}button{background:#324B3F;color:white;cursor:pointer}small{display:block;
-margin-top:1.5rem;color:#78716c}[role=alert]{color:#b91c1c}</style></head><body><main>
+margin-top:1.5rem;color:#78716c}[role=alert]{color:#b91c1c}
+body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25261f;border-color:#44403c}
+.body--dark input{background:#1c1d19;color:#e7e5e4;border-color:#78716c}.body--dark button{background:#8DB5A0;color:#1c1d19}
+.body--dark small{color:#b5b0aa}.body--dark [role=alert]{color:#f87171}</style></head><body><main>
 <h1><img src="/signet.svg" alt="" style="height:1.2em;vertical-align:-.25em;margin-right:.4rem">Dirigentenstab</h1><p>Sign in with your CloudStack account.</p>''' + error + '''
 <form action="/auth/login" method="post">
 <label>Username<input name="username" autocomplete="username" required maxlength="255"></label>
@@ -82,6 +120,7 @@ margin-top:1.5rem;color:#78716c}[role=alert]{color:#b91c1c}</style></head><body>
             ui.navigate.to('/login')
             return
 
+        ui.add_head_html(THEME_HEAD)
         ui.colors(primary='#324B3F', secondary='#BB7D65', accent='#324B3F')
 
         async def actor(renew=True):
@@ -154,6 +193,7 @@ margin-top:1.5rem;color:#78716c}[role=alert]{color:#b91c1c}</style></head><body>
                 ctx.escalation_badge.set_visibility(False)
             ctx.escalation_button.set_visibility(identity.get('type') == 1)
 
+        ui.add_css(DARK_CSS)
         ui.add_css("""
             html,body{overscroll-behavior:none;overflow:hidden}
             .nicegui-content{padding:0;height:calc(var(--viewport-height,100dvh) - 65px);min-height:0}
