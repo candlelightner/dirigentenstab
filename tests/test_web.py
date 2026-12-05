@@ -1,11 +1,20 @@
 import asyncio
+import re
+from contextlib import asynccontextmanager
 
 import pytest
 from nicegui import ui
-from nicegui.testing.user_simulation import user_simulation
+from nicegui.testing.user_simulation import user_simulation as nicegui_user_simulation
 
 from dirigentenstab import web_chat
 from dirigentenstab.web import build_ui, hierarchy_nodes, history_parts
+
+
+@asynccontextmanager
+async def user_simulation():
+    async with nicegui_user_simulation() as user:
+        user.javascript_rules[re.compile(r'dsDraft\.open\(')] = lambda _: ''  # no stored draft in the simulated browser
+        yield user
 
 
 class AgentCapabilities:
@@ -1187,6 +1196,7 @@ async def test_vm_heading_uses_display_name_and_details_list_name_and_id():
         user.http_client.cookies.set('ds_session', 'session')
         await user.open('/')
         heading = next(iter(user.find('agent_details_toggle').elements))
+        await user.should_see('Virtual machines')  # initial agent render finished
         user.find('hierarchy').trigger('update:selected', 'vm:vm-uuid-1')
         await asyncio.sleep(0.3)
         assert heading.text == 'VM: build box' and heading.enabled
