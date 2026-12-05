@@ -32,8 +32,8 @@ def test_host_usage_parsing():
 
 
 def test_history_series_and_sparkline():
-    stats = [{'timestamp': 't2', 'cpuused': '50%', 'memorykbs': 100, 'memoryintfreekbs': 25, 'networkkbsread': 3, 'networkkbswrite': 1},
-             {'timestamp': 't1', 'cpuused': '10%', 'memorykbs': 100, 'memoryintfreekbs': 75}]
+    stats = [{'timestamp': '2026-12-05T18:00:00+0100', 'cpuused': '50%', 'memorykbs': 100, 'memoryintfreekbs': 25, 'networkkbsread': 3, 'networkkbswrite': 1},
+             {'timestamp': '2026-12-05T17:30:00+0000', 'cpuused': '10%', 'memorykbs': 100, 'memoryintfreekbs': 75}]
     series = history_series({'virtualmachine': [{'stats': stats}]})
     assert series['cpu'] == [10.0, 50.0] and series['memory'] == [25.0, 75.0] and 'network' not in series
     assert history_series({'virtualmachine': [{'stats': stats[:1]}]}) == {} and history_series({}) == {}
@@ -41,8 +41,8 @@ def test_history_series_and_sparkline():
     assert sparkline_points([5]) == '' and sparkline_points([0, 0]).count(',') == 2
 
 
-def test_history_window_is_six_hours_utc():
-    assert history_window(86400 * 2) == {'startdate': '1970-01-02 18:00:00', 'enddate': '1970-01-03 00:00:00'}
+def test_history_window_is_six_hours_utc_with_offset():
+    assert history_window(86400 * 2) == {'startdate': '1970-01-02T18:00:00+0000'}
 
 
 async def test_ttl_caches_and_swallows_failures():

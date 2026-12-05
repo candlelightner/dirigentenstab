@@ -34,7 +34,7 @@ def history_series(response):
     stats = []
     for vm in (response or {}).get('virtualmachine') or []:
         stats += vm.get('stats') or []
-    stats.sort(key=lambda s: str(s.get('timestamp', '')))
+    stats.sort(key=lambda s: stamp(s.get('timestamp')))
     cpu, memory, network = [], [], []
     for stat in stats:
         if (value := percent(stat.get('cpuused'))) is not None:
@@ -58,9 +58,16 @@ def sparkline_points(values, width=120, height=24, top=None):
 
 
 def history_window(now=None):
-    end = datetime.fromtimestamp(now or time.time(), timezone.utc)
-    fmt = '%Y-%m-%d %H:%M:%S'
-    return {'startdate': (end - timedelta(hours=HISTORY_HOURS)).strftime(fmt), 'enddate': end.strftime(fmt)}
+    """startdate with an explicit UTC offset (a bare timestamp is read in the server's zone); no enddate means up to now."""
+    start = datetime.fromtimestamp(now or time.time(), timezone.utc) - timedelta(hours=HISTORY_HOURS)
+    return {'startdate': start.strftime('%Y-%m-%dT%H:%M:%S+0000')}
+
+
+def stamp(value):
+    try:
+        return datetime.strptime(str(value), '%Y-%m-%dT%H:%M:%S%z').timestamp()
+    except ValueError:
+        return 0.0
 
 
 class Ttl:
