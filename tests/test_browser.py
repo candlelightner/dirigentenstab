@@ -1041,6 +1041,12 @@ async def test_browser_compaction_configuration_and_context_meter_persist(browse
         await page.get_by_role('button', name='Run details', exact=True).click()
         await meter.wait_for()
         assert '57,344 usable tokens' in await meter.inner_text()
+        details = page.locator('.run-details')
+        await details.get_by_text(re.compile(r'Completed · [\d.]+s · [\d,]+ in / [\d,]+ out')).wait_for()
+        await details.get_by_text(re.compile(r'^Model .* · [\d.]+s · [\d,]+ in / [\d,]+ out')).first.wait_for()
+        await details.get_by_text(re.compile(r'^\w+ · [\d.]+s$')).first.wait_for()
+        assert await page.locator('.conversation .q-expansion-item .q-icon', has_text='check_circle').count() >= 1
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
         await page.screenshot(path=str(state / 'compaction-context-mobile.png'), full_page=True)
         checkpoint = store.open(run['checkpoint'])
         checkpoint['context'].update(estimated_tokens='[redacted]', usable_tokens='[redacted]')

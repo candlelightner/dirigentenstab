@@ -173,6 +173,13 @@ account or registration system; roles come solely from CloudStack.
   escalation requests (a stopped or paused conversation can be deleted and is never resumed) ("Stop the conversation first" / "Resolve its pending escalations first").
   The UI then opens another remaining conversation or the new-conversation state; other browser
   sessions viewing it fall back the same way.
+- The Run details menu also shows a compact trace built from the run's recorded events: the latest
+  run's status, duration, total input/output tokens and pause or stop reason, then one row per model
+  request (model, duration, tokens, error type) and per tool call (name, duration, error category),
+  each with an ok/error icon; earlier runs of the conversation are listed under "Previous runs". Tool
+  activity cards in the chat show the same duration and ok/error icon. Operation error logs go to
+  stdout with timestamp, level and logger name; agent-correctable configuration errors log the
+  redacted description at WARNING without frames, other failures log at ERROR with payload-free frames.
 - An already-submitted remote operation may finish after interruption. Preserve
   enough operation state for the agent to establish the outcome before proceeding.
 - After interruption, restart, or a lost response, the agent checks actual

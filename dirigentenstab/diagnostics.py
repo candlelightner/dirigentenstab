@@ -138,6 +138,9 @@ def diagnose(exc, *, operation_id=None, agent_id=None, tool=None, reconciliation
     # Exception messages, locals and source lines can contain prompts, HTTP bodies and secrets.
     frames = '\n'.join(f'  {frame.filename}:{frame.lineno} in {frame.name}'
                        for frame in traceback.extract_tb(exc.__traceback__))
-    logger.error('operation=%s agent=%s tool=%s category=%s exception=%s status=%s\nTraceback (payloads omitted):\n%s',
-                 operation_id, agent_id, tool, category, type(exc).__name__, getattr(exc, 'status_code', None), frames)
+    logger.log(logging.WARNING if category == 'configuration' else logging.ERROR,
+               'operation=%s agent=%s tool=%s category=%s exception=%s status=%s description=%s\n%s',
+               operation_id, agent_id, tool, category, type(exc).__name__, getattr(exc, 'status_code', None),
+               description if category == 'configuration' else description.split(' Details:')[0],
+               '' if category == 'configuration' else 'Traceback (payloads omitted):\n' + frames)
     return OperationError(category, description, operation_id, reconciliation=reconciliation)

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from types import SimpleNamespace
 import os
 from pathlib import Path
@@ -268,6 +269,7 @@ def main():
     from .auth import Auth, attach
     from .service import Service
 
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
     settings = Settings.load()
     use_spool_dir(os.path.join(os.path.dirname(settings.database), '.dirigentenstab-upload-spool'))
     service = Service(Store(settings.database, settings.key_file), settings)

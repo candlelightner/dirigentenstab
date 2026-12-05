@@ -30,6 +30,32 @@ def tool_label(event):
         ' · ' + event['summary'] if event.get('summary') else '')
 
 
+def tool_icon(event):
+    return 'error_outline' if event.get('failed') else 'check_circle' if event['type'] == 'tool_result' else 'terminal'
+
+
+def trace_rows(run):
+    """(failed, text) per model request and finished tool call of a run, in recorded order."""
+    rows = []
+    for e in run.get('events', []):
+        if e['type'] == 'model_request':
+            tokens = f" · {e.get('input_tokens', 0):,} in / {e.get('output_tokens', 0):,} out" if 'input_tokens' in e else ''
+            rows.append((bool(e.get('error')), f"Model {e.get('model', '')} · {e['duration']}s{tokens}" + (
+                f" · {e['error']}" if e.get('error') else '')))
+        elif e['type'] == 'tool_result':
+            rows.append((bool(e.get('failed')), f"{e['name']} · {e.get('duration', 0)}s" + (
+                f" · {e['category']}" if e.get('category') else '')))
+    return rows
+
+
+def trace_header(run):
+    end = next((e for e in run.get('events', []) if e['type'] == 'run_end'), None)
+    if not end:
+        return (run['status'].capitalize())
+    return (f"{end['status'].capitalize()} · {end['duration']}s · {end['input_tokens']:,} in / {end['output_tokens']:,} out"
+            + (f" · {end['reason']}" if end.get('reason') else ''))
+
+
 def pause_reason(*sources):
     for source in sources:
         if not source:
@@ -51,7 +77,8 @@ URLSAFE_TO_STANDARD = str.maketrans('-_', '+/')  # saved binary payloads are URL
 
 def history_parts(history):
     """Keep chronological messages and correlated tools, including pre-v0.1.3 histories."""
-    saved = {(e['type'], e.get('call_id')): e for run in history.get('runs', []) for e in run['events']}
+    saved = {(e['type'], e.get('call_id')): e for run in history.get('runs', []) for e in run['events']
+             if e['type'] in {'tool_call', 'tool_result'}}
     emitted = set()
     for message in history.get('messages', []):
         for part in message.get('parts', []):
@@ -182,6 +209,7 @@ def build_chat_view(ctx):
                     ctx.budget_label = ui.label('').classes('text-xs text-stone-600').props('role=status')
                     ctx.context_label = ui.label('').classes('text-xs text-stone-600').props('role=status').mark('context_usage')
                     ctx.compaction_status = ui.label('').classes('text-xs text-stone-600').props('role=status').mark('compaction_status')
+                    ctx.trace = ui.column().classes('w-full gap-1 max-h-72 overflow-auto').mark('run_trace')
                     ctx.delete_hint = ui.label('').classes('text-xs text-stone-600').props('role=status')
                     ctx.delete_button = ui.button('Delete conversation', icon='delete').props(
                         'flat no-caps color=negative align=left').classes('w-full').mark('delete_conversation')
@@ -223,6 +251,7 @@ def setup_chat(ctx):
         ctx.compaction_status.set_visibility(bool(ctx.compaction_status.text))
         ctx.run_details_fallback.set_visibility(not bool(
             ctx.status_label.text or ctx.budget_label.text or ctx.context_label.text or ctx.compaction_status.text
+            or ctx.trace.default_slot.children
         ))
         blocked = state['conversation'] and deletion_block(service.store, state['conversation'])
         ctx.delete_button.set_visibility(bool(state['conversation']))
@@ -289,7 +318,7 @@ def setup_chat(ctx):
         card = tool_cards.get(key)
         if card is None:
             with ctx.transcript:
-                card = ui.expansion(tool_label(event), icon='terminal').classes(
+                card = ui.expansion(tool_label(event), icon=tool_icon(event)).classes(
                     'w-full min-w-0 bg-stone-50 rounded')
             tool_cards[key] = card
         else:
@@ -297,6 +326,7 @@ def setup_chat(ctx):
             if previous and event['type'] == 'tool_result':
                 event = event | {'content': {'request': previous, 'result': event.get('content')}}
             card.set_text(tool_label(event))
+            card.props(f'icon={tool_icon(event)}')
             card.clear()
         if event['type'] == 'tool_call':
             card._props['call_content'] = event.get('content')
@@ -342,6 +372,22 @@ def setup_chat(ctx):
         ctx.budget_label.set_text('')
         ctx.context_label.set_text('')
         ctx.compaction_status.set_text('')
+        ctx.trace.clear()
+
+    def show_trace(runs):
+        def run_rows(run):
+            ui.label(trace_header(run)).classes('text-xs font-medium')
+            for failed, text in trace_rows(run):
+                with ui.row().classes('items-center gap-1 no-wrap'):
+                    ui.icon('error_outline' if failed else 'check_circle', color='negative' if failed else 'positive').classes('text-sm')
+                    ui.label(text).classes('text-xs min-w-0 break-words')
+        with ctx.trace:
+            run_rows(runs[-1])
+            if runs[:-1]:
+                with ui.expansion('Previous runs').props('dense').classes('w-full text-xs'):
+                    for run in reversed(runs[:-1]):
+                        ui.label(time.strftime('%d %b %H:%M', time.localtime(run['created']))).classes('text-xs text-stone-500')
+                        run_rows(run)
 
     async def histories(renew=True):
         current = await actor(renew=renew)
@@ -528,6 +574,7 @@ def setup_chat(ctx):
                 show_budget(run['budget'])
                 if run['budget'].get('compactions'):
                     ctx.compaction_status.set_text('Context compacted.')
+            show_trace(restored['runs'])
         elif state['imported']:
             ctx.status_label.set_text('Imported history is read-only. Sending starts a new conversation.')
         sync_composer()
