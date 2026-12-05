@@ -203,7 +203,10 @@ def build_sidebar(ctx):
                         ctx.autoscroll = ui.switch('Chat autoscroll',
                             value=not ctx.autoscroll_setting or ctx.autoscroll_setting['value'] != 'false',
                             on_change=lambda: protect(ctx.save_autoscroll)).mark('chat_autoscroll')
-                        ctx.theme = ui.toggle(['System', 'Light', 'Dark'], value='System').props('dense no-caps').mark('theme_choice')
+                        with ui.row().classes('items-center no-wrap gap-2 px-3 py-1'):
+                            ui.icon('contrast').classes('text-xl')
+                            ui.label('Theme')
+                            ctx.theme = ui.toggle(['System', 'Light', 'Dark'], value='System').props('dense no-caps').mark('theme_choice')
                         ctx.notifications = ui.switch('Desktop notifications', on_change=lambda e: protect(lambda: ctx.set_notifications(e.value))).mark('desktop_notifications')
                         if identity.get('type') == 1:
                             ctx.providers_button = ui.button('Model providers', icon='settings').props('flat no-caps align=left').classes('w-full')

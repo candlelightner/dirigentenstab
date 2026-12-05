@@ -57,6 +57,8 @@ DARK_CSS = r"""@layer quasar_importants {
     body.body--dark .q-menu form button{color:inherit!important}
     body.body--dark .text-red-600{color:#f87171!important}
     body.body--dark .border-b{border-color:#44403c!important}
+    body.body--dark .q-message-text-content{color:#e7e5e4!important}
+    body.body--dark .text-negative{color:#f87171!important}
     body.body--dark .q-message-text{background:#2e2f28!important;color:#e7e5e4!important}
     body.body--dark .markdown td,body.body--dark .markdown th{color:#e7e5e4!important}
     body.body--dark .markdown pre{background:#1c1d19!important}
