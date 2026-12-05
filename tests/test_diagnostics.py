@@ -94,3 +94,18 @@ def test_permission_refusals_show_their_cause_but_session_failures_stay_generic(
     assert error.category == 'authorization'
     for message in ('CloudStack session no longer authorized', 'CloudStack role changed; log in again'):
         assert 'Access denied or session expired' in str(diagnose(PermissionError(message), operation_id='op'))
+
+
+def test_configuration_error_log_has_description_and_no_traceback(caplog):
+    diagnose(ValueError('Bad zone selection token=private-payload'), operation_id='op', agent_id='agent', tool='execute_api')
+    record = caplog.records[-1]
+    assert record.levelname == 'WARNING' and 'Bad zone selection' in record.getMessage()
+    assert 'private-payload' not in caplog.text and 'Traceback' not in caplog.text
+
+
+def test_logging_setup_keeps_url_logging_libraries_quiet():
+    import logging
+    from dirigentenstab.web import configure_logging
+    configure_logging()
+    for name in ('httpx', 'httpcore', 'openai', 'asyncssh', 'mcp', 'pydantic_ai'):
+        assert not logging.getLogger(name).isEnabledFor(logging.INFO)

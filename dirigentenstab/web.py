@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from types import SimpleNamespace
 import os
 from pathlib import Path
@@ -264,10 +265,18 @@ margin-top:1.5rem;color:#78716c}[role=alert]{color:#b91c1c}</style></head><body>
     return runtime
 
 
+def configure_logging():
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
+    # These log full request URLs at INFO, which carry CloudStack apiKey/signature and provider keys.
+    for name in ('httpx', 'httpcore', 'openai', 'asyncssh', 'mcp', 'pydantic_ai'):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
 def main():
     from .auth import Auth, attach
     from .service import Service
 
+    configure_logging()
     settings = Settings.load()
     use_spool_dir(os.path.join(os.path.dirname(settings.database), '.dirigentenstab-upload-spool'))
     service = Service(Store(settings.database, settings.key_file), settings)

@@ -276,8 +276,14 @@ async def test_provider_failure_keeps_completed_tools_and_correlation(service, m
     assert any(p['part_kind'] == 'tool-return' for m in restored['messages'] for p in m['parts'])
     run = restored['runs'][-1]
     assert run['status'] == 'failed' and run['category'] == 'model-provider'
-    assert [e['type'] for e in run['events']] == ['tool_call', 'tool_result']
-    assert run['events'][0]['call_id'] == run['events'][1]['call_id'] == 'call-1'
+    events = run['events']
+    assert [e['type'] for e in events] == ['model_request', 'tool_call', 'tool_result', 'model_request', 'run_end']
+    assert events[1]['call_id'] == events[2]['call_id'] == 'call-1'
+    assert events[0]['started'] > 0 and events[0]['duration'] >= 0 and events[0]['model'] and 'error' not in events[0]
+    assert {'input_tokens', 'output_tokens'} <= events[0].keys()
+    assert events[1]['started'] > 0 and events[2]['duration'] >= 0 and events[2]['failed'] is False
+    assert events[3]['error'] == 'ModelHTTPError'
+    assert events[4]['status'] == 'failed' and events[4]['duration'] >= 0 and 'input_tokens' in events[4]
     assert error.value.operation_id == run['id']
     assert 'Traceback' in caplog.text and run['id'] in caplog.text
     assert 'SUPERSECRET private conversation' in str(error.value) and 'SUPERSECRET' not in caplog.text
@@ -497,7 +503,7 @@ async def test_mcp_sdk_filters_tools_and_keeps_results_untrusted_redacted_and_du
     assert list(state['mutations'].values())[0]['status'] == 'complete'
     restored = await manager.restore({'userid': 'human'}, result['conversation_id'])
     assert 'SUPERSECRET' not in str(restored) and 'external_mcp' in str(restored)
-    assert any(event['name'] == 'mcp_12345678_tavily_search' for event in restored['runs'][0]['events'])
+    assert any(event.get('name') == 'mcp_12345678_tavily_search' for event in restored['runs'][0]['events'])
 
 
 async def test_mcp_wildcard_defaults_expose_discovered_tools(service, mcp_remote, monkeypatch):

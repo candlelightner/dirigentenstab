@@ -12,7 +12,7 @@ from contextvars import ContextVar
 import httpx
 import openai
 from pydantic_ai import Agent, RunContext, capture_run_messages
-from pydantic_ai.capabilities import ProcessHistory
+from pydantic_ai.capabilities import Hooks, ProcessHistory
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -376,7 +376,7 @@ class Runtime:
         return {name: conversation[name] for name in ('id', 'agent_id', 'title', 'imported')} | {
             'mcp': bool(conversation['mcp_key_id']),
             'messages': self.service.redact(self.service.store.open(conversation['messages'])),
-            'runs': [{k: row[k] for k in ('id', 'status', 'tool', 'category')} | {
+            'runs': [{k: row[k] for k in ('id', 'status', 'tool', 'category', 'created')} | {
                 'budget': self._progress(self.service.store.open(row['checkpoint'])) if row['checkpoint'] else None,
                 'events': self.service.redact(self.service.store.open(row['events']))}
                 for row in self.service.store.all('SELECT * FROM chat_runs WHERE conversation_id=? ORDER BY created',
@@ -631,6 +631,26 @@ class Runtime:
         else:
             model, model_settings, context, instructions = await self._model(identity, record, budget, emit, conversation_id)
 
+        hooks = Hooks()
+
+        @hooks.on.model_request
+        async def trace_request(ctx, *, request_context, handler):
+            started, began = time.time(), time.monotonic()
+            event = {'type': 'model_request', 'call_id': str(uuid.uuid4()), 'model': request_context.model.model_name,
+                     'started': round(started, 3)}
+            try:
+                response = await handler(request_context)
+            except Exception as exc:
+                event['error'] = type(exc).__name__
+                raise
+            else:
+                event |= {'input_tokens': response.usage.input_tokens, 'output_tokens': response.usage.output_tokens}
+                return response
+            finally:
+                if budget.get('events') is not None:
+                    budget['events'].append(event | {'duration': round(time.monotonic() - began, 2),
+                                                     'operation_id': budget.get('operation_id')})
+
         async def check_dispatch(messages):
             if budget.get('operation_id') in self.config_changed:
                 self.config_changed.discard(budget['operation_id'])
@@ -743,7 +763,7 @@ class Runtime:
                               "SELECT COUNT(*) AS count FROM chat_runs WHERE agent_id=? AND status='running'", (agent_id,))['count'])
                           + '\nSaved execution state: ' + json.dumps(budget.get('state', {}).get('mutations', {}))
                           + '\nExecution recovery: ' + json.dumps(budget.get('state', {}).get('recovery'))),
-            retries=1, model_settings=model_settings, capabilities=[ProcessHistory(check_dispatch)],
+            retries=1, model_settings=model_settings, capabilities=[ProcessHistory(check_dispatch)] + ([] if export else [hooks]),
             toolsets=[] if export else [RemoteTools(self.service, identity, agent_id, binding, invoke)
                                         for binding in await MCP(self.service).bindings(identity, agent_id)],
         )
@@ -921,7 +941,7 @@ class Runtime:
                                                                agent_id=agent_id, tool='execution_state'))}
             if state:
                 budget['save']()
-            result = {'actions': state.get('mutations', {}), 'tool_activity': budget.get('events', [])}
+            result = {'actions': state.get('mutations', {}), 'tool_activity': [e for e in budget.get('events', []) if e['type'] in {'tool_call', 'tool_result'}]}
             if export:  # No model turn delivers decisions to an external harness; it reads them here.
                 result['escalation_requests'] = [
                     {key: row[key] for key in ('id', 'command', 'description', 'status', 'result', 'created', 'updated')}
@@ -1149,16 +1169,18 @@ class Runtime:
     def _call_event(self, name, call_id, arguments):
         args = self.service.redact(arguments)
         target = next((str(args[k])[:80] for k in ('command', 'name', 'vm_id', 'agent_id') if args.get(k)), '')
-        return {'type': 'tool_call', 'name': name, 'call_id': call_id, 'target': target, 'content': args}
+        return {'type': 'tool_call', 'name': name, 'call_id': call_id, 'target': target, 'content': args,
+                'started': round(time.time(), 3)}
 
-    def _result_event(self, name, call_id, target, result, duration, retry=False):
+    def _result_event(self, name, call_id, target, result, duration, retry=False, started=None):
         content = self.service.redact(result)
         count = len(content) if isinstance(content, list) else next(
             (len(v) for v in content.values() if isinstance(v, list)), None) if isinstance(content, dict) else None
         summary = (f'{count} results' if count is not None else
                    'Operation failed' if isinstance(content, dict) and bool(content.get('error')) else 'Finished')
         return {'type': 'tool_result', 'name': name, 'call_id': call_id, 'target': target, 'summary': summary,
-                'duration': round(duration, 2),
+                'duration': round(duration, 2), 'started': started,
+                'category': content.get('category') if isinstance(content, dict) and content.get('error') else None,
                 'failed': retry or isinstance(content, dict) and bool(content.get('error')),
                 'content': str(content)[:16384] if not isinstance(content, dict)
                 else content if len(json.dumps(content, default=str)) <= 16384
@@ -1176,7 +1198,8 @@ class Runtime:
         messages, captured = history, []
         events_log = self.service.store.open(run['events'])
         budget = {'usage': RunUsage(), 'state': state, 'operation_id': operation_id, 'events': events_log}
-        started, targets = {}, {}
+        started, targets, call_started = {}, {}, {}
+        run_began = time.monotonic()
         accounted_requests = accounted_tools = 0
         last_checkpoint = 0
         active_tool = None
@@ -1233,13 +1256,14 @@ class Runtime:
                     partial_text = ''
                     started[event.part.tool_call_id] = time.monotonic()
                     call = self._call_event(event.part.tool_name, event.part.tool_call_id, event.part.args_as_dict())
+                    call_started[event.part.tool_call_id] = call['started']
                     targets[event.part.tool_call_id] = call['target']
                     await emit(call)
                 elif isinstance(event, FunctionToolResultEvent) and event.part is not None:
                     await emit(self._result_event(
                         event.part.tool_name, event.part.tool_call_id, targets.get(event.part.tool_call_id, ''),
                         event.part.content, time.monotonic() - started.get(event.part.tool_call_id, time.monotonic()),
-                        retry=event.part.part_kind == 'retry-prompt'))
+                        retry=event.part.part_kind == 'retry-prompt', started=call_started.get(event.part.tool_call_id)))
 
         budget['save'] = checkpoint
         status = 'failed'
@@ -1288,6 +1312,11 @@ class Runtime:
             raise error from None
         finally:
             try:
+                usage = budget['usage']
+                events_log[:] = [e for e in events_log if e['type'] != 'run_end'] + [{
+                    'type': 'run_end', 'call_id': 'run_end', 'operation_id': operation_id, 'status': status,
+                    'duration': round(time.monotonic() - run_began, 2), 'input_tokens': usage.input_tokens,
+                    'output_tokens': usage.output_tokens, 'reason': state.get('pause_reason') or state.get('reason')}]
                 checkpoint()
                 self.service.store.execute('UPDATE chat_runs SET status=?,updated=? WHERE id=?',
                                            (status, time.time(), operation_id))
