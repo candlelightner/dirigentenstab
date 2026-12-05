@@ -34,7 +34,8 @@ def hierarchy_nodes(data, mode='Agents', show_aliases=False, show_all_domains=Fa
         kind = 'Workspaces' if vm.get('workspace') else 'VMs'
         if kind in selected and vm.get('owner_agent'):
             resources_by_agent.setdefault(vm['owner_agent'], []).append({
-                'id': 'vm:' + vm['id'], 'label': vm_label(vm), 'icon': 'terminal' if vm.get('workspace') else 'dns', 'children': []})
+                'id': 'vm:' + vm['id'], 'label': vm_label(vm), 'icon': 'terminal' if vm.get('workspace') else 'dns',
+                'state': str(vm.get('state') or ''), 'children': []})
     if 'Skills' in selected:
         for skill in data.get('skills', []):
             resources_by_agent.setdefault(skill['creator_agent_id'], []).append({
@@ -191,6 +192,9 @@ def build_sidebar(ctx):
                 ctx.tree.add_slot('default-header', '''<div class="row items-center no-wrap" style="min-width:0" :title="props.node.label">
                     <q-icon :name="props.node.icon" size="sm" class="q-mr-sm" />
                     <span class="ellipsis">{{ props.node.label }}</span>
+                    <span v-if="props.node.state" role="img" :aria-label="'VM ' + props.node.state" :title="props.node.state"
+                    class="q-ml-sm" :style="{flex:'none',width:'8px',height:'8px',borderRadius:'50%',background:
+                    props.node.state.toLowerCase() === 'running' ? '#324B3F' : props.node.state.toLowerCase() === 'stopped' ? '#a8a29e' : '#BB7D65'}"></span>
                     <q-badge v-if="props.node.attention" rounded color="secondary" class="q-ml-sm" role="img"
                     :aria-label="props.node.attention === 'blocked' ? 'Blocked or paused conversation' : 'Unread conversation output'" /></div>''')
             build_resources(ctx)

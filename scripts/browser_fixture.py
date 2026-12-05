@@ -136,6 +136,12 @@ ws.onmessage = e => document.getElementById('status').textContent = e.data;
                                              'displayname': 'Research Worker',
                                              'state': 'Running'},
                                             {'id': SHELL_HOST, 'name': 'agent-shell-host', 'state': 'Running'}]}
+            elif command == 'listHostsMetrics':
+                value = {'host': [{'id': 'fixture-host', 'name': 'kvm1', 'cpuused': '12.5%', 'memoryused': 8 * 2**30, 'memorytotal': 32 * 2**30}]}
+            elif command == 'listVirtualMachinesUsageHistory':
+                value = {'virtualmachine': [{'id': params.get('id'), 'stats': [
+                    {'timestamp': f'2026-11-01T{i:02d}:00:00+0000', 'cpuused': f'{10 + i * 5}%', 'memorykbs': 1048576,
+                     'memoryintfreekbs': 524288 - i * 20000, 'networkkbsread': 100 * i, 'networkkbswrite': 50 * i} for i in range(6)]}]}
             elif command == 'listEvents':
                 events = [{'id': f'event-{i}', 'type': 'VM.START', 'level': 'ERROR' if i == 2 else 'INFO',
                            'description': 'Starting VM research-vm ' + 'long-description-word ' * 12,

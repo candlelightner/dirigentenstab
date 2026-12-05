@@ -3,6 +3,8 @@ import time
 
 from nicegui import ui
 
+from .metrics import Ttl, host_usage
+
 ATTENTION = '#BB7D65'
 DOMAIN_LIMITS = [('VMs', 'vm', ''), ('vCPU', 'cpu', ''), ('RAM', 'memory', 'MB'), ('Primary storage', 'primarystorage', 'GB')]
 
@@ -72,6 +74,7 @@ def build_resources(ctx):
                     ui.element('div').classes('absolute bg-stone-900').style(f'top:-2px;height:10px;width:2px;left:{threshold:.0f}%')
 
     shown = {}
+    cache = Ttl()
 
     def render(force=False):
         status = ctx.service.platform_status() if platform else None
@@ -84,7 +87,7 @@ def build_resources(ctx):
         agent = ctx.agents.get(state.get('agent'))
         domain = next((d for d in state.get('data', {}).get('domains', []) if agent and d['id'] == agent['domain_id']), None)
         # Rebuild only when something shown changed; relative times change at most once a minute.
-        signature = json.dumps([{k: v for k, v in (status or {}).items() if k != 'updated'}, int(time.time() // 60),
+        signature = json.dumps([{k: v for k, v in (status or {}).items() if k != 'updated'}, int(time.time() // 60), shown.get('hosts'),
                                 domain and [domain['name'], domain_usage(domain)]], sort_keys=True, default=str)
         if not force and shown.get('signature') == signature:
             return
@@ -107,6 +110,10 @@ def build_resources(ctx):
             ui.label(f"Platform status stale ({ago(now - status['updated'])})").classes('text-xs text-stone-500')
         for label, pct, threshold in capacity_bars(status):
             bar(label, pct, threshold, f'{pct:.0f}%' + (f' (limit {threshold:.0f}%)' if threshold else ''))
+        for name, cpu, used, total in shown.get('hosts') or []:
+            ui.label(f'{name} CPU ' + (f'{cpu:.0f}%' if cpu is not None else '?') + (
+                f' · memory {used / 2**30:.1f}' + (f' of {total / 2**30:.1f}' if total else '') + ' GB' if used is not None else '')
+                     ).classes('text-xs').mark('host_usage')
         for host in status.get('hosts') or []:
             up = host.get('status') == 'Up'
             ui.label(f"{'●' if up else '○'} {host.get('name')} {host.get('status')}"
@@ -126,14 +133,25 @@ def build_resources(ctx):
     with ui.expansion('Resources', value=False).props('dense dense-toggle').classes('w-full').mark('resources_panel') as panel:
         body = ui.column().classes('w-full gap-1')
 
+    async def tick():
+        if platform and panel.value:  # a collapsed panel makes no CloudStack call; the cache allows one per minute
+            async def fetch():
+                return await ctx.service.human_call(await ctx.actor(False), 'listHostsMetrics')  # polling must not extend the session
+            shown['hosts'] = host_usage(await cache.get('hosts', fetch))
+        render()
+
+    async def changed(e):
+        ui.run_javascript(f'try {{ localStorage.setItem({key}, {json.dumps("open" if e.value else "closed")}) }} catch (_) {{}}')
+        await tick()
+        render(True)
+
     async def restore():
         try:
             panel.set_value(await ui.run_javascript(f'try {{ return localStorage.getItem({key}) === "open" }} catch (_) {{ return false }}') is True)
         finally:
             render(True)
-            panel.on_value_change(lambda e: (render(True), ui.run_javascript(
-                f'try {{ localStorage.setItem({key}, {json.dumps("open" if e.value else "closed")}) }} catch (_) {{}}')))
+            panel.on_value_change(changed)
     ctx.refresh_resources = lambda: render(True)
     ui.timer(0.01, restore, once=True)
-    ui.timer(5.0, render)
+    ui.timer(5.0, tick)
     render()

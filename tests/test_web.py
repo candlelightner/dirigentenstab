@@ -1110,7 +1110,7 @@ def test_sidebar_resources_remain_under_creators_and_keep_only_needed_ancestors(
         assert 'GPU setup' not in str(nodes)
     if 'VMs' in mode:
         assert children['agent:vm-owner']['children'] == [
-            {'id': 'vm:vm', 'label': 'Worker', 'icon': 'dns', 'children': []}]
+            {'id': 'vm:vm', 'label': 'Worker', 'icon': 'dns', 'state': '', 'children': []}]
     else:
         assert 'Worker' not in str(nodes)
     for node in [parent, *parent['children']]:
