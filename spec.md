@@ -214,7 +214,14 @@ account or registration system; roles come solely from CloudStack.
   or unread-output marker, and the sidebar tree dots agents with unread or
   blocked/paused conversations. Opening a conversation marks it seen (tracked per
   human). A run waiting for one of the 4 global run slots shows as Queued.
-  External notifications are not required for V1.
+  The page title carries the unread count, e.g. `(2) Dirigentenstab`. An opt-in
+  "Desktop notifications" switch in Settings (stored per browser in
+  localStorage, asks for Notification permission when turned on) shows a Web
+  Notification, only while the tab is hidden, when a run completes, fails, or
+  pauses, or when the pending escalation count grows. It reuses the 1 s activity
+  poll; each event notifies once, also across tabs. Clicking it focuses the tab
+  and opens that conversation or the escalation dialog. No service worker or
+  external push service.
 
 ## Agent configuration and external services
 
