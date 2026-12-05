@@ -560,6 +560,12 @@ guest licensing service, or development-workload orchestration to V1.
 - The owner sees a compact warning banner with the `issues` while a fresh status is
   unhealthy, or a subtle "Platform status unavailable" note when stale, refreshed
   every few seconds.
+- `/healthz` stays an unauthenticated liveness check. With `METRICS_TOKEN` set (off
+  by default), `/readyz` (JSON: database writable, CloudStack API reachable, platform
+  status fresh, per-provider last success/error from run history; 503 when the
+  database or API fails) and `/metrics` (Prometheus text) answer to
+  `Authorization: Bearer <token>` only; without a token they do not exist. Neither
+  exposes secrets.
 
 ## Explicitly outside V1
 

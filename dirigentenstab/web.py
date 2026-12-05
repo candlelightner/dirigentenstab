@@ -274,6 +274,7 @@ def configure_logging():
 
 
 def main():
+    from . import health
     from .auth import Auth, attach
     from .service import Service
 
@@ -283,6 +284,7 @@ def main():
     service = Service(Store(settings.database, settings.key_file), settings)
     auth = Auth(service)
     attach(app, auth, settings)
+    health.attach(app, service.store, settings, os.getenv('METRICS_TOKEN', ''))
     app.on_startup(build_ui(service, auth).start)
     app.on_startup(lambda: setattr(service, 'reconciler', asyncio.create_task(service.reconcile_periodically())))
 

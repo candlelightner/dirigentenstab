@@ -73,6 +73,10 @@ Set the owner’s public key once in **Platform settings → Owner SSH public ke
 
 With the optional GPU controller installed, `managed=true` also selects its GPU lifecycle workflow. An authorized agent can prepare permitted profiles from its unused owned pool and deploy using its own CloudStack identity. Existing ancestor policies, native quotas, device ownership and attachment checks apply; policy changes and pool ownership grants remain human platform-administrator actions. Use `managed=true` for GPU start/stop and offering changes to retain controller recovery and release-on-stop behavior.
 
+## Health and metrics
+
+`/healthz` is the unauthenticated, cheap liveness check used by compose and deploy verification. Set `METRICS_TOKEN` in `.env` (for example `openssl rand -hex 32`) to enable two more endpoints, both requiring `Authorization: Bearer <token>` and answering 404 while the token is unset: `/readyz` returns JSON checks (database writable, CloudStack API reachable with a cached 3 s probe, platform `status.json` fresh/healthy, per-provider last success/error from run history) and answers 503 when the database or CloudStack API fails; `/metrics` serves Prometheus text (build version, active runs, runs by status, pending escalations, provider errors, cluster CPU/memory allocation from `status.json`).
+
 ## Security boundaries
 
 - Human passwords remain with CloudStack. Application sessions are server-side, expiring and revocable; cookies use HttpOnly, Secure and SameSite Strict.
