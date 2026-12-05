@@ -356,6 +356,14 @@ Each of those is refused for a domain administrator and for every agent identity
 - The sidebar's existing view selector includes Skills. Selecting a skill opens
   a minimal editor; names and descriptions are listed without loading full text.
 
+## Quick switcher
+
+- The sidebar remains the primary navigation. A header search button and Ctrl/Cmd+K
+  (not while the terminal has focus) open a dialog with one input and a filtered list of
+  the agents, the current agent's conversations, VMs/workspaces and skills already loaded
+  in the page. Arrow keys and Enter select through the same handlers as the sidebar and
+  conversation selector; Esc closes it.
+
 ## Context compaction
 
 Retain current configurable automatic compaction behavior, including:
