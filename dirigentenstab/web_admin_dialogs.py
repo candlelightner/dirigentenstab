@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import binascii
 import json
@@ -9,6 +10,7 @@ from nicegui import ui
 from .runtime import provider_models, test_provider
 from .diagnostics import diagnose
 from .gpu import describe_plan
+from .health import load_provider_usage, usage_rows
 from .service import SHELL_HOME_GIB
 from .web_mcp_export import keys_panel
 from .web_sidebar import agent_label
@@ -262,10 +264,12 @@ def setup_admin_dialogs(ctx):
         if current.get('type') != 1:
             raise PermissionError('Root administrator required')
         providers = {p['id']: p for p in await service.providers(current)}
+        usage = await asyncio.to_thread(load_provider_usage, service.store)
         with ui.dialog() as dialog, ui.card().classes('w-full max-w-xl gap-3'):
             ui.label('Model providers').classes('text-xl font-semibold')
             existing = ui.select({'': 'New provider', **{key: p['name'] for key, p in providers.items()}},
                                  value='', label='Provider').classes('w-full')
+            health_rows = ui.label('').classes('whitespace-pre-wrap text-xs text-stone-600').props('aria-label="Provider health"')
             name = ui.input('Name').classes('w-full')
             protocol = ui.select({'chat': 'OpenAI-compatible Chat Completions', 'responses': 'OpenAI Responses'},
                                  value='chat', label='Protocol').classes('w-full')
@@ -303,6 +307,7 @@ def setup_admin_dialogs(ctx):
                 model.set_value(provider.get('default_model', ''))
                 key.set_value('')
                 test_status.set_text('')
+                health_rows.set_text('\n'.join(usage_rows(usage.get(event.value))) if event.value else '')
                 model_options.set_options([])
                 header_box.clear()
                 header_rows.clear()

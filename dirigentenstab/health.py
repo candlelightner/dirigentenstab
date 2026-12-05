@@ -1,6 +1,8 @@
 """Token-protected deep readiness (`/readyz`) and Prometheus `/metrics`; both are off unless METRICS_TOKEN is set."""
 import hmac
+import statistics
 import time
+from collections import Counter
 from importlib.metadata import PackageNotFoundError, version
 
 import httpx
@@ -15,6 +17,66 @@ RUN_STATUSES = ('running', 'completed', 'failed', 'interrupted', 'reconciliation
 
 def label(value):
     return str(value).replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
+WINDOWS = {'24 h': 86400, '7 d': 7 * 86400}
+
+
+def provider_usage(runs, now):
+    """Per provider and window: model requests, errors, failed-run categories, latency and tokens from run events.
+
+    `runs` are dicts with provider_id (the agent's current one), status, category, updated and decrypted events.
+    A request counts for its event's provider_id; older events without one fall back to the run's."""
+    out = {}
+
+    def window(provider_id, name):
+        return out.setdefault(provider_id, {}).setdefault(name, {
+            'requests': 0, 'errors': 0, 'latency': [], 'input': 0, 'output': 0, 'categories': Counter()})
+
+    for run in runs:
+        for name, span in WINDOWS.items():
+            if run['status'] == 'failed' and run['category'] and now - run['updated'] <= span:
+                window(run['provider_id'], name)['categories'][run['category']] += 1
+            for e in run['events']:
+                if e['type'] != 'model_request' or now - e['started'] > span:
+                    continue
+                stats = window(e.get('provider_id') or run['provider_id'], name)
+                stats['requests'] += 1
+                stats['errors'] += bool(e.get('error'))
+                stats['latency'].append(e['duration'])
+                stats['input'] += e.get('input_tokens', 0)
+                stats['output'] += e.get('output_tokens', 0)
+    for windows in out.values():
+        for stats in windows.values():
+            lat = sorted(stats.pop('latency'))
+            stats['median'] = statistics.median(lat) if lat else None
+            stats['p95'] = lat[min(len(lat) - 1, int(0.95 * len(lat)))] if lat else None
+    return out
+
+
+def usage_rows(stats):
+    """One small text line per window; empty windows say so."""
+    rows = []
+    for name in WINDOWS:
+        s = (stats or {}).get(name)
+        if not s or not (s['requests'] or s['categories']):
+            rows.append(f'{name}: no model requests')
+            continue
+        line = f"{name}: {s['requests']} requests"
+        if s['requests']:
+            line += (f" · {s['errors']} errors ({s['errors'] / s['requests']:.1%}) · latency {s['median']:.1f}s median / "
+                     f"{s['p95']:.1f}s p95 · {s['input']:,} in / {s['output']:,} out")
+        if s['categories']:
+            line += ' · failed runs: ' + ', '.join(f'{c} {n}' for c, n in sorted(s['categories'].items()))
+        rows.append(line)
+    return rows
+
+
+def load_provider_usage(store, now=None):
+    """Decrypt events of runs updated within 7 d (blocking; call in a thread)."""
+    now = now or time.time()
+    rows = store.all('SELECT a.provider_id, r.status, r.category, r.updated, r.events FROM chat_runs r '
+                     'JOIN agents a ON a.id=r.agent_id WHERE r.updated>=? AND a.provider_id IS NOT NULL',
+                     (now - WINDOWS['7 d'],))
+    return provider_usage([{**r, 'events': store.open(r['events'])} for r in rows], now)
 
 
 class Health:
