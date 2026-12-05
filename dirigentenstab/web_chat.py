@@ -388,6 +388,11 @@ def setup_chat(ctx):
         dialog.on('hide', dialog.delete)
         dialog.open()
 
+    def edit(text):
+        # Fill the composer; the input event lets the draft saver store it like typed text.
+        ctx.prompt.set_value(text)
+        ui.run_javascript('const t = document.querySelector(".composer textarea"); if (t) { t.focus(); t.dispatchEvent(new Event("input", {bubbles: true})); }')
+
     def message(kind, content, stamp=None):
         with ctx.transcript:
             if kind == 'notice':
@@ -418,8 +423,7 @@ def setup_chat(ctx):
                             'click', js_handler='(e) => navigator.clipboard.writeText(e.currentTarget.dataset.raw)')
                         element.copy._props['data-raw'] = content
                         if kind == 'human':
-                            element.edit = ui.button(icon='edit', color=None, on_click=lambda: ctx.prompt.set_value(
-                                element.copy._props['data-raw']) or ctx.prompt.run_method('focus')).props(
+                            element.edit = ui.button(icon='edit', color=None, on_click=lambda: edit(element.copy._props['data-raw'])).props(
                                 'flat dense round size=xs aria-label="Edit message"')
                         else:
                             element.retry = ui.button(icon='refresh', color=None, on_click=lambda: protect(

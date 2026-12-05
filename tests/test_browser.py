@@ -2520,6 +2520,7 @@ async def test_browser_message_actions_copy_retry_edit_and_code_copy(browser_app
         assert '## Infrastructure report' in await page.evaluate('navigator.clipboard.readText()')
         await page.get_by_role('button', name='Edit message', exact=True).click()
         await playwright.expect(message).to_have_value('markdown stress')
+        await page.wait_for_function("Object.keys(localStorage).some(k => k.startsWith('dirigentenstab.draft.'))")
         await message.fill('')
         await page.get_by_role('button', name='Retry reply', exact=True).click()
         await playwright.expect(humans).to_have_count(2)
