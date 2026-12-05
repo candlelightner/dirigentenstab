@@ -2529,4 +2529,40 @@ async def test_browser_message_actions_copy_retry_edit_and_code_copy(browser_app
         await playwright.expect(page.get_by_role('button', name='Edit message', exact=True)).to_have_count(1)
         assert await page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert await page.locator('.messages .q-scrollarea__container').evaluate('el => el.scrollWidth <= el.clientWidth')
+
+
+async def test_browser_resources_panel_persists_state_and_shows_domain_usage(browser_app):
+    url, state = browser_app
+    now = time.time()
+    (state / 'platform-status.json').write_text(json.dumps({
+        'version': 1, 'updated': now, 'healthy': True, 'hosts': [{'name': 'kvm1', 'status': 'Up', 'since': now - 7200}],
+        'system_vms': [{'type': 'ConsoleProxy', 'state': 'Running'}], 'issues': [],
+        'capacity': {'cpu_allocated_pct': 90, 'memory_allocated_pct': 43.1, 'local_storage_used_pct': 14.8,
+                     'cpu_threshold_pct': 85, 'memory_threshold_pct': 85},
+        'actions': [{'at': now - 2 * 86400, 'action': 'restart-cloudstack-agent', 'result': 'restarted'}]}))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        for width, height in [(1440, 900), (390, 844)]:
+            page = await (await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height})).new_page()
+            await login(page, url)
+            await ensure_navigation_open(page)
+            panel = page.locator('[data-marker="resources_panel"], .q-expansion-item').first
+            await playwright.expect(panel).to_contain_text('CPU 90% · RAM 43% · Disk 15%')
+            await panel.get_by_text('Resources', exact=True).click()
+            await playwright.expect(panel).to_contain_text('kvm1 Up since 2 h')
+            await playwright.expect(panel).to_contain_text('restart-cloudstack-agent · 2 d ago')
+            await select_agent(page, 'Research Admin')
+            await ensure_navigation_open(page)
+            await playwright.expect(panel).to_contain_text('VMs 2 of 10')
+            await playwright.expect(panel).to_contain_text('vCPU 4')
+            assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+            await page.reload()
+            await page.wait_for_function('window.socket?.connected && window.did_handshake')
+            await ensure_navigation_open(page)
+            await playwright.expect(panel.get_by_text('kvm1 Up since', exact=False)).to_be_visible()
+            await panel.get_by_text('Resources', exact=True).click()
+            await page.reload()
+            await page.wait_for_function('window.socket?.connected && window.did_handshake')
+            await ensure_navigation_open(page)
+            await playwright.expect(panel).to_contain_text('CPU 90% · RAM 43% · Disk 15%')
         await browser.close()

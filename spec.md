@@ -581,6 +581,17 @@ guest licensing service, or development-workload orchestration to V1.
   database or API fails) and `/metrics` (Prometheus text) answer to
   `Authorization: Bearer <token>` only; without a token they do not exist. Neither
   exposes secrets.
+- A collapsible "Resources" section sits at the bottom of the sidebar, above Settings.
+  Its open/closed state is remembered per browser; collapsed it shows a one-line
+  summary such as `CPU 31% · RAM 43% · Disk 15%`. For the owner (root administrator)
+  it renders the same `status.json` feed with no extra CloudStack calls: CPU, memory
+  and local-storage bars (a marker at the CPU/memory allocation threshold, attention
+  color at or above it), host state with "since", system VM states, secondary NFS
+  stuck, `issues`, the last three watchdog `actions` with relative time, and a
+  stale note. For the selected agent's CloudStack domain, anyone who can see it also
+  gets usage against limits (VMs, vCPU, RAM, primary storage) from the `listDomains`
+  record `hierarchy()` already fetched; an `Unlimited` or -1 limit shows a plain
+  count without a bar. The hub stores nothing for either part.
 
 ## Explicitly outside V1
 

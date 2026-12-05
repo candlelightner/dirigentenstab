@@ -1,0 +1,122 @@
+import json
+import time
+
+from nicegui import ui
+
+ATTENTION = '#BB7D65'
+DOMAIN_LIMITS = [('VMs', 'vm', ''), ('vCPU', 'cpu', ''), ('RAM', 'memory', 'MB'), ('Primary storage', 'primarystorage', 'GB')]
+
+
+def ago(seconds):
+    seconds = max(0, int(seconds))
+    for unit, size in (('d', 86400), ('h', 3600), ('min', 60)):
+        if seconds >= size:
+            return f'{seconds // size} {unit} ago'
+    return 'just now'
+
+
+def duration(seconds):
+    return ago(seconds).removesuffix(' ago').replace('just now', '<1 min')
+
+
+def number(value):
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def size(value, unit):
+    return f'{value / 1024:.1f} GB' if unit == 'MB' else f'{value} {unit}'.strip()
+
+
+def domain_usage(domain):
+    """(label, used text, limit text or None, percent or None) per resource; Unlimited/-1/missing limit gives no bar."""
+    rows = []
+    for label, key, unit in DOMAIN_LIMITS:
+        used, limit = number(domain.get(key + 'total')), number(domain.get(key + 'limit'))
+        if used is None:
+            continue
+        capped = limit is not None and limit >= 0
+        rows.append((label, size(used, unit), size(limit, unit) if capped else None, min(100, 100 * used / limit) if capped and limit else None))
+    return rows
+
+
+def capacity_bars(status):
+    """(label, percent, threshold or None); threshold only where the watchdog reports one."""
+    capacity = (status or {}).get('capacity') or {}
+    bars = [('CPU', capacity.get('cpu_allocated_pct'), capacity.get('cpu_threshold_pct')),
+            ('RAM', capacity.get('memory_allocated_pct'), capacity.get('memory_threshold_pct')),
+            ('Disk', capacity.get('local_storage_used_pct'), None)]
+    return [(label, float(pct), threshold) for label, pct, threshold in bars if isinstance(pct, (int, float))]
+
+
+def summary_line(status):
+    bars = capacity_bars(status)
+    return ' · '.join(f'{label} {pct:.0f}%' for label, pct, _ in bars) if bars else ''
+
+
+def build_resources(ctx):
+    """Collapsible Resources section; ctx.refresh_resources() re-renders it from the status feed and selected domain."""
+    state, platform = ctx.state, ctx.identity.get('type') == 1
+    key = json.dumps('dirigentenstab.resources.' + str(ctx.identity.get('userid', '')))
+
+    def bar(label, pct, threshold, text):
+        over = threshold is not None and pct >= threshold
+        with ui.column().classes('w-full gap-0'):
+            ui.label(f'{label} {text}').classes('text-xs')
+            with ui.element('div').classes('relative w-full bg-stone-200 rounded').style('height:6px'):
+                ui.element('div').classes('rounded').style(
+                    f'height:6px;width:{min(pct, 100):.0f}%;background:{ATTENTION if over else "#78716c"}')
+                if threshold is not None:
+                    ui.element('div').classes('absolute bg-stone-900').style(f'top:-2px;height:10px;width:2px;left:{threshold:.0f}%')
+
+    def render():
+        status = ctx.service.platform_status() if platform else None
+        panel.props(f'caption="{summary_line(status) if status and not status["stale"] and not panel.value else ""}"')
+        body.clear()
+        domain = next((d for d in state.get('data', {}).get('domains', [])
+                       if (agent := ctx.agents.get(state.get('agent'))) and d['id'] == agent['domain_id']), None)
+        with body:
+            if status:
+                platform_section(status)
+            if domain:
+                ui.label(f"Domain {domain['name']}").classes('text-xs font-semibold mt-1')
+                for label, used, limit, pct in domain_usage(domain):
+                    bar(label, pct, None, f'{used} of {limit}') if limit else ui.label(f'{label} {used}').classes('text-xs')
+
+    def platform_section(status):
+        now = time.time()
+        if status['stale']:
+            ui.label(f"Platform status stale ({ago(now - status['updated'])})").classes('text-xs text-stone-500')
+        for label, pct, threshold in capacity_bars(status):
+            bar(label, pct, threshold, f'{pct:.0f}%' + (f' (limit {threshold:.0f}%)' if threshold else ''))
+        for host in status.get('hosts') or []:
+            up = host.get('status') == 'Up'
+            ui.label(f"{'●' if up else '○'} {host.get('name')} {host.get('status')}"
+                     + (f" since {duration(now - host['since'])}" if isinstance(host.get('since'), (int, float)) else '')).classes(
+                'text-xs').style(f'color:{"inherit" if up else ATTENTION}')
+        vms = status.get('system_vms') or []
+        if vms:
+            ui.label('System VMs: ' + ', '.join(f"{v.get('type')} {v.get('state')}" for v in vms)).classes('text-xs break-words')
+        if (status.get('secondary_nfs') or {}).get('stuck'):
+            ui.label('Secondary NFS stuck').classes('text-xs').style(f'color:{ATTENTION}')
+        for issue in (status.get('issues') or [])[:5]:
+            ui.label(str(issue)).classes('text-xs').style(f'color:{ATTENTION}')
+        for action in (status.get('actions') or [])[-3:][::-1]:
+            ui.label(f"{action.get('action')} · {ago(now - action['at'])}").classes('text-xs text-stone-600 break-words').tooltip(
+                str(action.get('result', '')))
+
+    with ui.expansion('Resources', value=False).props('dense dense-toggle').classes('w-full').mark('resources_panel') as panel:
+        body = ui.column().classes('w-full gap-1')
+
+    async def restore():
+        try:
+            panel.set_value(await ui.run_javascript(f'try {{ return localStorage.getItem({key}) === "open" }} catch (_) {{ return false }}') is True)
+        finally:
+            panel.on_value_change(lambda e: (render(), ui.run_javascript(
+                f'try {{ localStorage.setItem({key}, {json.dumps("open" if e.value else "closed")}) }} catch (_) {{}}')))
+    ctx.refresh_resources = render
+    ui.timer(0.01, restore, once=True)
+    ui.timer(5.0, render)
+    render()
