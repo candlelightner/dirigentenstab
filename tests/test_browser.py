@@ -2685,6 +2685,7 @@ async def test_browser_resources_panel_persists_state_and_shows_domain_usage(bro
             await playwright.expect(panel).to_contain_text('CPU 90% · RAM 43% · Disk 15%')
             await panel.get_by_text('Resources', exact=True).click()
             await playwright.expect(panel).to_contain_text('kvm1 Up since 2 h')
+            await playwright.expect(panel).to_contain_text('kvm1 CPU 12% · memory 8.0 of 32.0 GB')
             await playwright.expect(panel).to_contain_text('restart-cloudstack-agent · 2 d ago')
             await select_agent(page, 'Research Admin')
             await ensure_navigation_open(page)
@@ -2849,5 +2850,27 @@ async def test_browser_theme_choice_persists_and_dark_mode_is_readable(browser_a
         assert await page.evaluate('localStorage.getItem("dirigentenstab.theme")') == 'Dark'
         for selector in ('.q-message-text', '.q-drawer .text-stone-600', '.agent-details-toggle'):
             assert await page.evaluate(CONTRAST_JS, selector) >= 4.5, selector
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_vm_state_dot_and_usage_sparklines(browser_app, width, height):
+    url, state = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await (await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height})).new_page()
+        await login(page, url)
+        await page.evaluate(
+            'localStorage.setItem("dirigentenstab.sidebar.00000000-0000-0000-0000-000000000003", '
+            'JSON.stringify({view: ["Agents", "VMs"], aliases: false}))')
+        await page.goto(url + '/?vm=00000000-0000-0000-0000-000000000004&mode=ssh')
+        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await ensure_navigation_open(page)
+        await playwright.expect(page.locator('.q-drawer [aria-label="VM Running"]').first).to_be_visible()
+        await page.keyboard.press('Escape')
+        await page.get_by_role('button', name='Agent details', exact=True).click()
+        for label in ('CPU', 'Memory', 'Network'):
+            await playwright.expect(page.locator(f'svg[aria-label="{label} last 6 hours"] polyline')).to_have_attribute('points', re.compile(r'^[\d.]+,[\d.]+ '))
         assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
         await browser.close()

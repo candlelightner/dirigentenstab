@@ -8,6 +8,7 @@ from nicegui import ui
 
 from .files import MAX_UPLOAD, UPLOAD_LIMIT_TEXT, store_paste, store_upload
 from .images import ACCEPT, MAX_IMAGE_BYTES
+from .metrics import HISTORY_HOURS, Ttl, history_series, history_window, sparkline_points
 from .web_sidebar import agent_label
 
 
@@ -382,6 +383,28 @@ def setup_vm(ctx):
             ctx.sync_url()
     ctx.refresh_shell_toggle = refresh_shell_toggle
 
+    usage_cache = Ttl()
+
+    async def show_usage(vm_id, holder):
+        """CPU/memory/network sparklines from CloudStack's usage history; hidden when the API is missing, forbidden or empty."""
+        async def fetch():
+            return await ctx.service.human_call(await ctx.actor(False), 'listVirtualMachinesUsageHistory', {'id': vm_id, **history_window()})
+        series = history_series(await usage_cache.get(vm_id, fetch))
+        if state.get('current_vm') != vm_id:
+            return
+        holder.clear()
+        with holder:
+            for key, label, top in (('cpu', 'CPU', 100), ('memory', 'Memory', 100), ('network', 'Network', None)):
+                if key in series:
+                    last = series[key][-1]
+                    with ui.row().classes('w-full items-center gap-2 no-wrap').mark('vm_sparkline_' + key):
+                        ui.label(label).classes('text-xs text-stone-600').style('width:4.5rem')
+                        ui.html(f'<svg viewBox="0 0 120 24" width="120" height="24" role="img" aria-label="{label} last {HISTORY_HOURS} hours">'
+                                f'<polyline fill="none" stroke="#324B3F" stroke-width="1.5" points="{sparkline_points(series[key], top=top)}"/></svg>')
+                        ui.label(f'{last:.0f} %' if top else f'{last:.0f} KB').classes('text-xs')
+            if series:
+                ui.label(f'Last {HISTORY_HOURS} h, from CloudStack').classes('text-xs text-stone-500')
+
     async def show_vm(vm_id):
         leave_agent_terminal()
         ctx.terminal_mode.set_visibility(True)
@@ -403,6 +426,9 @@ def setup_vm(ctx):
                                ('Owner agent', owner and agent_label(owner))):
                 if value:
                     ui.label(f'{key}: {value}').classes('text-sm text-stone-600 break-words')
+            usage = ui.column().classes('w-full gap-1')
+            ui.timer(0.01, lambda: show_usage(vm_id, usage), once=True)
+            ui.timer(60.0, lambda: show_usage(vm_id, usage))
         ctx.conversation_controls.set_visibility(False)
         ctx.conversation_card.set_visibility(False)
         ctx.terminal_pane.set_visibility(True)

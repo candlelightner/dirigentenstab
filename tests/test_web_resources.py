@@ -1,5 +1,6 @@
 import time
 
+from dirigentenstab.metrics import Ttl, history_series, history_window, host_usage, sparkline_points
 from dirigentenstab.web_resources import ago, capacity_bars, domain_usage, summary_line
 
 STATUS = {'capacity': {'cpu_allocated_pct': 31.2, 'memory_allocated_pct': 43.1, 'local_storage_used_pct': 14.8,
@@ -23,3 +24,33 @@ def test_domain_usage_limits_and_unlimited():
     assert rows == [('VMs', '2', '10', 20.0), ('vCPU', '4', None, None), ('RAM', '2.0 GB', None, None),
                     ('Primary storage', '5 GB', '0 GB', None)]
     assert domain_usage({}) == []
+
+
+def test_host_usage_parsing():
+    rows = host_usage({'host': [{'name': 'kvm1', 'cpuused': '12.5%', 'memoryused': '1024', 'memorytotal': 2048}, {'name': 'x'}]})
+    assert rows == [('kvm1', 12.5, 1024.0, 2048.0)] and host_usage(None) == [] and host_usage({'host': [{'cpuused': 'n/a'}]}) == []
+
+
+def test_history_series_and_sparkline():
+    stats = [{'timestamp': '2026-12-05T19:00:00+0100', 'cpuused': '50%', 'memorykbs': 100, 'memoryintfreekbs': 25, 'networkkbsread': 3, 'networkkbswrite': 1},
+             {'timestamp': '2026-12-05T17:30:00+0000', 'cpuused': '10%', 'memorykbs': 100, 'memoryintfreekbs': 75}]
+    series = history_series({'virtualmachine': [{'stats': stats}]})
+    assert series['cpu'] == [10.0, 50.0] and series['memory'] == [25.0, 75.0] and 'network' not in series
+    assert history_series({'virtualmachine': [{'stats': stats[:1]}]}) == {} and history_series({}) == {}
+    assert sparkline_points([0, 100], width=10, height=11, top=100) == '0.0,10.0 10.0,1.0'
+    assert sparkline_points([5]) == '' and sparkline_points([0, 0]).count(',') == 2
+
+
+def test_history_window_is_six_hours_utc_with_offset():
+    assert history_window(86400 * 2) == {'startdate': '1970-01-02T18:00:00+0000'}
+
+
+async def test_ttl_caches_and_swallows_failures():
+    calls = []
+
+    async def fetch():
+        calls.append(1)
+        raise PermissionError
+
+    cache = Ttl()
+    assert await cache.get('k', fetch) is None and await cache.get('k', fetch) is None and len(calls) == 1

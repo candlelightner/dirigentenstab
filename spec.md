@@ -449,6 +449,13 @@ current compaction settings.
 - The sidebar view selector separates `VMs` from `Workspaces`: a VM is a workspace when
   CloudStack tags it `dirigentenstab-workspace` (any value) or its hypervisor is `External`.
   Workspaces appear only under `Workspaces`, with a terminal icon, and open the same VM view.
+  Each VM leaf carries a small state dot from the `listVirtualMachines` state already in
+  the hierarchy data (Running moss, Stopped grey, anything else terracotta; no extra call).
+  The VM view's details dropdown shows CPU, memory and network sparklines (inline SVG
+  polylines, last 6 hours) from CloudStack `listVirtualMachinesUsageHistory` for the signed-in
+  human, fetched when the view opens and refreshed at most once per 60 s; the section is
+  hidden when the API is missing, forbidden or returns fewer than two points. The hub keeps
+  no time series, only a 60 s in-memory cache.
 - Agent shells give every agent a per-agent terminal, switched with a **Chat | Terminal** toggle in
   the agent view (`?agent=<id>&view=terminal` restores it). The toggle appears only when an
   agent shell host resolves. The host is a managed VM whose `vm_access.owner_agent` is Global
@@ -641,7 +648,10 @@ guest licensing service, or development-workload orchestration to V1.
   stale note. For the selected agent's CloudStack domain, anyone who can see it also
   gets usage against limits (VMs, vCPU, RAM, primary storage) from the `listDomains`
   record `hierarchy()` already fetched; an `Unlimited` or -1 limit shows a plain
-  count without a bar. The hub stores nothing for either part.
+  count without a bar. The hub stores nothing for either part. While the panel is
+  expanded, the owner also sees real usage per host (CPU %, memory used of total) from
+  CloudStack `listHostsMetrics`, called through the owner's session at most once per
+  60 s per page and never while collapsed; a failed or missing API hides the lines.
 
 ## Explicitly outside V1
 
