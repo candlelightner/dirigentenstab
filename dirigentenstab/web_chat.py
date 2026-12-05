@@ -784,6 +784,8 @@ def setup_chat(ctx):
             markers = [(row['agent_id'], activity_marker(row)) for row in rows if row['id'] != conversation_id]
             attention = {agent: 'blocked' if (agent, 'blocked') in markers else 'unread'
                          for agent, marker in markers if marker in ('blocked', 'unread')}
+            state['activity'] = {agent: {'updated': max(row['updated'] or 0 for row in rows if row['agent_id'] == agent),
+                                         'attention': attention.get(agent)} for agent in {row['agent_id'] for row in rows}}
             if mark_attention(ctx.tree.props['nodes'], attention):
                 ctx.tree.update()
             runs = {row['id']: (row['operation_id'], row['status']) for row in rows}

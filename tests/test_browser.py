@@ -1971,7 +1971,8 @@ async def test_browser_sidebar_tree_geometry_selection_and_overflow(browser_app)
                 arrow = tree.locator('.q-tree__arrow:not(.q-tree__arrow--rotate)')
                 if not await arrow.count():
                     break
-                await arrow.first.click()
+                await arrow.first.dispatch_event('click')  # a node mid-animation can cover the arrow's hit point
+                await tree_settled(page)
             # Icon x of every header, grouped by sibling list, with its parent's icon x.
             groups = await tree.evaluate('''el => {
                 const x = node => node.querySelector(':scope > .q-tree__node-header .q-icon:not(.q-tree__arrow)').getBoundingClientRect().x;
@@ -2707,6 +2708,54 @@ async def test_browser_quick_switcher_filters_and_navigates_to_agent_and_vm(brow
         await page.keyboard.press('ArrowUp')
         await page.keyboard.press('Enter')
         await page.locator('.terminal-pane').wait_for()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_sidebar_remembers_expansion_sort_and_shows_status(browser_app, width, height):
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height})
+        page = await context.new_page()
+        await login(page, url)
+        await open_sidebar(page)
+        tree, search = page.locator('.q-drawer .q-tree'), page.get_by_label('Search agents and domains', exact=True)
+        saved = '''() => JSON.parse(localStorage.getItem(Object.keys(localStorage).find(k => k.startsWith("dirigentenstab.sidebar."))) || "{}")'''
+        sort = page.locator('.q-drawer').get_by_role('button', name='Sort hierarchy', exact=True)
+        await playwright.expect(sort).to_be_enabled()
+        await playwright.expect(page.locator('.q-drawer').get_by_text(re.compile(r'CloudStack connected · updated \d+ s ago'))).to_be_visible()
+        # Expand the Main Agent node, then collapse it again: only that choice is saved.
+        await tree_settled(page)
+        arrow = tree.locator('.q-tree__node-header', has_text='Main Agent').locator('.q-tree__arrow').first
+        await arrow.click()
+        await tree.get_by_text('Research Admin', exact=True).wait_for()
+        await tree_settled(page)
+        await tree.locator('.q-tree__node-header', has_text='Main Agent').locator('.q-tree__arrow').first.click()
+        await playwright.expect(tree.get_by_text('Research Admin', exact=True)).to_be_hidden()
+        await page.wait_for_function(f'({saved})().expanded && !({saved})().expanded.includes("agent:00000000-0000-0000-0000-000000000001")')
+        # Reload and search then clear: the collapsed node stays collapsed.
+        await page.reload()
+        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await open_sidebar(page)
+        await tree_settled(page)
+        await tree.get_by_text('Main Agent', exact=True).wait_for()
+        await playwright.expect(tree.get_by_text('Research Admin', exact=True)).to_be_hidden()
+        await search.fill('Research')
+        await tree.get_by_text('Research Admin', exact=True).wait_for()
+        await search.fill('')
+        await playwright.expect(tree.get_by_text('Research Admin', exact=True)).to_be_hidden()
+        # The sort choice survives a reload.
+        await sort.click()
+        await page.locator('.q-menu .q-item').filter(has_text='Recent activity').click()
+        await page.wait_for_function(f'({saved})().sort === "Recent activity"')
+        await page.reload()
+        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await open_sidebar(page)
+        await sort.click()
+        await playwright.expect(page.locator('.q-menu .q-item').filter(has_text='Recent activity').locator('.q-icon')).not_to_have_class(re.compile('invisible'))
+        await page.keyboard.press('Escape')
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        assert await page.locator('.q-drawer .q-scrollarea__container').evaluate('el => el.scrollWidth <= el.clientWidth')
         await browser.close()
 
 

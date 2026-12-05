@@ -46,6 +46,21 @@ account or registration system; roles come solely from CloudStack.
   tree, plain domains) are hidden. A "Show all domains" switch in the sidebar
   header shows every domain CloudStack makes visible to the human again; the
   choice is remembered per browser with the other sidebar view choices.
+- The sidebar tree remembers which nodes the owner expanded (per browser, with
+  the other sidebar view choices); refreshes and view changes keep them, and
+  saved keys of nodes CloudStack no longer lists are dropped. Before the owner
+  first toggles a node, the VMs, Workspaces and Skills views open expanded and
+  Agents opens collapsed. While a search filter is active every node is
+  expanded; clearing it restores the saved set.
+- A compact sort select orders siblings: Name (default), Recent activity
+  (latest conversation activity per agent), Attention first (blocked, then
+  unread), or VM state (running VMs first). It reuses the activity data behind
+  the attention dots and is remembered like the other view choices. Global
+  Admin stays on top; domains rank with their best descendant, then by name.
+- The hierarchy refreshes every 60 seconds while the page is visible, without
+  changing selection, expansion, or search filter, and without extending the
+  session. The status line reads "CloudStack connected · updated N s ago", or
+  "CloudStack unreachable · last ok N min ago" in the attention color.
 - Selecting an agent-less domain opens its dialog with "Add agent here". It
   provisions an admin agent inside that existing domain (no new domain) using the
   human's own CloudStack session, as Global Admin provisioning does; the nearest
