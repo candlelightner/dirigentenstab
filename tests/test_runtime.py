@@ -1783,3 +1783,34 @@ async def test_delete_conversation_removes_everything_it_owns_and_refuses_active
     assert service.store.one("SELECT 1 FROM audit WHERE operation='delete_conversation' AND target=?", (cid,))
     with pytest.raises(PermissionError):
         await manager.restore(owner, cid)
+
+
+async def test_conversation_rename_pin_order_and_message_search_are_owner_scoped(service, monkeypatch):
+    async def model(messages, info):
+        yield 'Done'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    owner = {'userid': 'human'}
+    first = (await manager.chat(owner, 'parent', None, 'Needle in the haystack'))['conversation_id']
+    second = (await manager.chat(owner, 'parent', None, 'Something else'))['conversation_id']
+    assert [row['id'] for row in await manager.conversations(owner, 'parent')] == [second, first]
+    await manager.pin_conversation(owner, first, True)
+    rows = await manager.conversations(owner, 'parent')
+    assert [row['id'] for row in rows] == [first, second] and rows[0]['pinned'] == 1 and rows[0]['activity']
+    await manager.pin_conversation(owner, first, False)
+    assert (await manager.conversations(owner, 'parent'))[0]['id'] == second
+    await manager.rename_conversation(owner, first, '  Renamed  ')
+    assert service.store.one('SELECT title FROM conversations WHERE id=?', (first,))['title'] == 'Renamed'
+    with pytest.raises(ValueError):
+        await manager.rename_conversation(owner, first, '   ')
+    for call in (manager.rename_conversation(owner | {'userid': 'other'}, first, 'x'),
+                 manager.pin_conversation({'userid': 'other'}, first, True)):
+        with pytest.raises(PermissionError):
+            await call
+    assert [row['id'] for row in await manager.search_messages(owner, 'parent', 'NEEDLE')] == [first]
+    assert (await manager.search_messages(owner, 'parent', 'renamed'))[0]['id'] == first
+    assert await manager.search_messages(owner, 'parent', 'absent') == [] == await manager.search_messages(owner, 'parent', ' ')
+    with pytest.raises(PermissionError):
+        await manager.search_messages({'userid': 'other'}, 'parent', 'needle')
+    assert len(await manager.search_messages(owner, 'parent', 'e', limit=1)) == 1

@@ -186,6 +186,15 @@ account or registration system; roles come solely from CloudStack.
   escalation requests (a stopped or paused conversation can be deleted and is never resumed) ("Stop the conversation first" / "Resolve its pending escalations first").
   The UI then opens another remaining conversation or the new-conversation state; other browser
   sessions viewing it fall back the same way.
+- The conversation selector shows each title with the relative date of its last
+  activity (the latest run, else creation), pinned conversations first, then most
+  recent first; typing in it filters by title. The Run details menu also offers
+  "Rename" (title up to 80 characters), "Pin"/"Unpin" (a per-conversation `pinned`
+  flag) and "Search messages", a server-side case-insensitive substring search over
+  the signed-in human's own conversations with this agent (titles and message text,
+  decrypted one conversation at a time, newest 200 scanned, at most 20 results);
+  choosing a result opens that conversation. An empty new conversation lists the
+  agent's five most recent conversations as quick links; it never suggests prompts.
 - The Run details menu also shows a compact trace built from the run's recorded events: the latest
   run's status, duration, total input/output tokens and pause or stop reason, then one row per model
   request (model, duration, tokens, error type) and per tool call (name, duration, error category),

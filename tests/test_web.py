@@ -214,7 +214,7 @@ async def test_real_ui_direct_chat_and_callback_reauthentication(monkeypatch, ca
         restored = []
 
         async def conversations(self, identity, agent_id):
-            return [{'id': key, 'title': value['title']} for key, value in self.rows.items()]
+            return [{'id': key, 'title': value['title'], 'pinned': 0, 'activity': 1} for key, value in self.rows.items()]
 
         async def restore(self, identity, conversation_id):
             self.restored.append(conversation_id)
@@ -670,7 +670,7 @@ async def test_stop_agent_cancels_owned_run_preserves_partial_reply_and_restores
         stopped = []
 
         async def conversations(self, current, agent_id):
-            return [{'id': 'conversation', 'title': 'Owned running task'}]
+            return [{'id': 'conversation', 'title': 'Owned running task', 'pinned': 0, 'activity': 1}]
 
         async def restore(self, current, conversation_id):
             assert current == identity and conversation_id == 'conversation'
@@ -768,7 +768,7 @@ async def test_compaction_configuration_persists_and_context_meter_restores():
                          'source': 'Saved approximate usage'}
 
         async def conversations(self, current, agent_id):
-            return [{'id': 'saved', 'title': 'Saved context'}]
+            return [{'id': 'saved', 'title': 'Saved context', 'pinned': 0, 'activity': 1}]
 
         async def models(self, current, provider_id):
             return ['summary-small'] if provider_id == 'summary' else ['model-a', 'model-b']
@@ -913,7 +913,7 @@ async def test_polling_preserves_conversation_option_values_when_activity_reorde
 
     class Runtime:
         queued = set()
-        rows = [{'id': 'second', 'title': 'Second task'}, {'id': 'first', 'title': 'First task'}]
+        rows = [{'id': 'second', 'title': 'Second task', 'pinned': 0, 'activity': 1}, {'id': 'first', 'title': 'First task', 'pinned': 0, 'activity': 1}]
         restored = []
 
         async def conversations(self, current, agent_id):
@@ -970,7 +970,7 @@ async def test_poll_tick_never_renews_session():
         queued = set()
 
         async def conversations(self, current, agent_id):
-            return [{'id': 'first', 'title': 'First task'}]
+            return [{'id': 'first', 'title': 'First task', 'pinned': 0, 'activity': 1}]
 
         async def restore(self, current, conversation_id):
             return {'id': conversation_id, 'agent_id': 'agent', 'messages': [], 'runs': []}
@@ -1012,7 +1012,7 @@ async def test_polling_updates_text_and_tool_status_without_replacing_history(mo
         queued = set()
         version = 0
         async def conversations(self, current, agent_id):
-            return [{'id': 'conversation', 'title': 'Task'}]
+            return [{'id': 'conversation', 'title': 'Task', 'pinned': 0, 'activity': 1}]
 
         async def restore(self, current, conversation_id):
             return {'id': conversation_id, 'agent_id': 'agent', 'messages': [
