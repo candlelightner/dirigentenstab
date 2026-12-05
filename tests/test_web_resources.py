@@ -32,7 +32,7 @@ def test_host_usage_parsing():
 
 
 def test_history_series_and_sparkline():
-    stats = [{'timestamp': '2026-12-05T18:00:00+0100', 'cpuused': '50%', 'memorykbs': 100, 'memoryintfreekbs': 25, 'networkkbsread': 3, 'networkkbswrite': 1},
+    stats = [{'timestamp': '2026-12-05T19:00:00+0100', 'cpuused': '50%', 'memorykbs': 100, 'memoryintfreekbs': 25, 'networkkbsread': 3, 'networkkbswrite': 1},
              {'timestamp': '2026-12-05T17:30:00+0000', 'cpuused': '10%', 'memorykbs': 100, 'memoryintfreekbs': 75}]
     series = history_series({'virtualmachine': [{'stats': stats}]})
     assert series['cpu'] == [10.0, 50.0] and series['memory'] == [25.0, 75.0] and 'network' not in series
