@@ -23,6 +23,7 @@ from .web_admin_dialogs import setup_admin_dialogs
 from .web_agent_dialogs import setup_agent_dialogs
 from .web_chat import DRAFT_JS, build_chat_view, conversation_activity, history_parts, save_setting, setup_chat
 from .web_sidebar import build_sidebar, hierarchy_nodes, setup_sidebar
+from .web_switcher import setup_switcher
 from .web_vm import TerminalSession, XtermSSHSession, build_vm_view, setup_vm
 
 __all__ = ['TerminalSession', 'XtermSSHSession', 'build_ui', 'conversation_activity', 'hierarchy_nodes',
@@ -144,6 +145,8 @@ margin-top:1.5rem;color:#78716c}[role=alert]{color:#b91c1c}</style></head><body>
             if identity.get('type') == 1:
                 ctx.dashboard_link('dashboard-header text-primary')
             ui.label(identity.get('username', 'CloudStack administrator')).classes('text-sm brand-user')
+            ui.button(icon='search', color=None, on_click=lambda: ctx.open_switcher()).props(
+                'flat round aria-label="Quick switcher (Ctrl+K)"').classes('quick-switcher-button text-stone-600 flex-shrink-0')
             ctx.escalation_button = ui.button(icon='approval', color=None, on_click=lambda: protect(ctx.open_escalations)).props(
                 'flat round aria-label="Escalation requests: 0 pending"').classes('escalation-requests').mark('escalation_requests')
             ctx.escalation_button.set_visibility(identity.get('type') == 1)
@@ -258,6 +261,7 @@ margin-top:1.5rem;color:#78716c}[role=alert]{color:#b91c1c}</style></head><body>
         setup_vm(ctx)
         setup_chat(ctx)
         setup_sidebar(ctx)
+        setup_switcher(ctx)
 
         main = next((a for a in agents.values() if a.get('is_main')), None)
         query = request.query_params

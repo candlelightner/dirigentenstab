@@ -2530,3 +2530,46 @@ async def test_browser_message_actions_copy_retry_edit_and_code_copy(browser_app
         assert await page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert await page.locator('.messages .q-scrollarea__container').evaluate('el => el.scrollWidth <= el.clientWidth')
         await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_quick_switcher_filters_and_navigates_to_agent_and_vm(browser_app, width, height):
+    url, state = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': width, 'height': height})
+        await login(page, url)
+        dialog = page.locator('.q-dialog .q-card')
+        search = page.get_by_label('Quick switcher', exact=True)
+        opener = page.locator('.q-header').get_by_role('button', name='Quick switcher (Ctrl+K)', exact=True)
+        await playwright.expect(opener).to_be_visible()
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        if width > 900:
+            await page.keyboard.press('Control+k')
+        else:
+            await opener.click()
+        await search.wait_for()
+        box = await dialog.bounding_box()
+        assert box and box['x'] >= 0 and box['x'] + box['width'] <= width
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        assert await dialog.evaluate('el => el.scrollWidth <= el.clientWidth')
+        await search.fill('research')
+        await playwright.expect(dialog.get_by_text('Research Admin', exact=True)).to_be_visible()
+        await page.keyboard.press('Escape')
+        await search.wait_for(state='hidden')
+        await opener.click()
+        await search.fill('research admin')
+        await playwright.expect(dialog.locator('.q-item--active')).to_contain_text('Research Admin')
+        await page.keyboard.press('Enter')
+        await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
+        await search.wait_for(state='hidden')
+        await opener.click()
+        await search.wait_for()
+        await playwright.expect(search).to_have_value('')
+        await search.fill('research-vm')
+        await playwright.expect(dialog.locator('.q-item--active')).to_contain_text('research-vm')
+        await page.keyboard.press('ArrowDown')
+        await page.keyboard.press('ArrowUp')
+        await page.keyboard.press('Enter')
+        await page.locator('.terminal-pane').wait_for()
+        await browser.close()
