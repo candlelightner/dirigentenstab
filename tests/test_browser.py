@@ -274,6 +274,40 @@ async def test_browser_ctrl_enter_sends_message_and_enter_adds_newline(browser_a
         await browser.close()
 
 
+async def test_browser_composer_draft_survives_reload_and_clears_on_send(browser_app):
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await (await browser.new_context(ignore_https_errors=True)).new_page()
+        await login(page, url)
+        await select_agent(page, 'Research Admin')
+        message = page.get_by_label('Message', exact=True)
+        await message.fill('Draft for a new conversation')
+        await page.wait_for_timeout(700)
+        await page.reload()
+        await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
+        await playwright.expect(message).to_have_value('Draft for a new conversation')
+        await message.press('Control+Enter')
+        await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).wait_for()
+        await message.fill('Follow-up draft')
+        await page.get_by_role('button', name='New conversation', exact=True).click()
+        await playwright.expect(message).to_have_value('')
+        await message.fill('Second draft')
+        await page.get_by_label('Conversation', exact=True).fill('Draft for a new conversation')
+        await page.get_by_role('option', name='Draft for a new conversation', exact=True).click()
+        await playwright.expect(message).to_have_value('Follow-up draft')
+        await page.wait_for_timeout(700)
+        await page.reload()
+        await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
+        await playwright.expect(message).to_have_value('Follow-up draft')
+        await message.press('Control+Enter')
+        await page.wait_for_timeout(500)
+        await page.reload()
+        await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
+        await playwright.expect(message).to_have_value('')
+        await browser.close()
+
+
 async def test_browser_remembers_last_open_conversation_per_agent(browser_app):
     url, state = browser_app
     async with playwright.async_playwright() as p:
