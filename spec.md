@@ -279,8 +279,8 @@ Each of those is refused for a domain administrator and for every agent identity
   24 h and 7 d, computed when the dialog opens (in a thread, from runs updated
   within 7 d): model requests, errors and rate, failed-run diagnostics
   categories, median/p95 model latency and input/output tokens, taken from the
-  `model_request` events of runs of agents currently using that provider (runs
-  do not record their provider). No budget or spend is shown: providers carry no
+  `model_request` events of runs attributed to the provider recorded on each
+  event (older events without one count for the agent's current provider). No budget or spend is shown: providers carry no
   configured budget.
 - Per-agent configuration selects from the central catalog and enables or
   disables access. Parent agents cannot grant external-service access they do

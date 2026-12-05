@@ -637,7 +637,7 @@ class Runtime:
         async def trace_request(ctx, *, request_context, handler):
             started, began = time.time(), time.monotonic()
             event = {'type': 'model_request', 'call_id': str(uuid.uuid4()), 'model': request_context.model.model_name,
-                     'started': round(started, 3)}
+                     'provider_id': None if export else record['provider_id'], 'started': round(started, 3)}
             try:
                 response = await handler(request_context)
             except Exception as exc:

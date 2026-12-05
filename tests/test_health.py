@@ -159,6 +159,9 @@ def test_provider_usage_windows_latency_and_categories():
     assert dict(day['categories']) == {'timeout': 1} and week['requests'] == 3 and week['p95'] == 3.0
     rows = health.usage_rows(stats)
     assert rows[0].startswith('24 h: 2 requests · 1 errors (50.0%)') and 'failed runs: timeout 1' in rows[0]
+    switched = [{**runs[1], 'events': [{**runs[1]['events'][0], 'started': now - 5, 'provider_id': 'old'}]}]
+    stats = health.provider_usage(switched, now)
+    assert stats['old']['24 h']['requests'] == 1 and 'p1' not in stats
     assert health.usage_rows(None) == ['24 h: no model requests', '7 d: no model requests']
 
 

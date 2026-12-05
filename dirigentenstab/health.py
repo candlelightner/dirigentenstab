@@ -23,17 +23,22 @@ WINDOWS = {'24 h': 86400, '7 d': 7 * 86400}
 def provider_usage(runs, now):
     """Per provider and window: model requests, errors, failed-run categories, latency and tokens from run events.
 
-    `runs` are dicts with provider_id, status, category, updated and decrypted events. A provider is the agent's current one."""
+    `runs` are dicts with provider_id (the agent's current one), status, category, updated and decrypted events.
+    A request counts for its event's provider_id; older events without one fall back to the run's."""
     out = {}
+
+    def window(provider_id, name):
+        return out.setdefault(provider_id, {}).setdefault(name, {
+            'requests': 0, 'errors': 0, 'latency': [], 'input': 0, 'output': 0, 'categories': Counter()})
+
     for run in runs:
         for name, span in WINDOWS.items():
-            stats = out.setdefault(run['provider_id'], {}).setdefault(name, {
-                'requests': 0, 'errors': 0, 'latency': [], 'input': 0, 'output': 0, 'categories': Counter()})
             if run['status'] == 'failed' and run['category'] and now - run['updated'] <= span:
-                stats['categories'][run['category']] += 1
+                window(run['provider_id'], name)['categories'][run['category']] += 1
             for e in run['events']:
                 if e['type'] != 'model_request' or now - e['started'] > span:
                     continue
+                stats = window(e.get('provider_id') or run['provider_id'], name)
                 stats['requests'] += 1
                 stats['errors'] += bool(e.get('error'))
                 stats['latency'].append(e['duration'])
