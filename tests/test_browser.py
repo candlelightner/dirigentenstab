@@ -126,7 +126,7 @@ async def login(page, url):
 
 def conversation_name(title):
     """Option name of a conversation whose marker (if any) precedes its title."""
-    return re.compile(r'(^|\s)' + re.escape(title) + '$')
+    return re.compile(r'(^|\s)' + re.escape(title) + r'( · Pinned)? · [^·]+$')
 
 
 async def open_sidebar(page):
@@ -226,7 +226,7 @@ async def test_browser_secure_login_direct_chat_history_provider_and_logout(brow
         await page.get_by_role('button', name='New conversation', exact=True).click()
         await page.get_by_text(output, exact=True).wait_for(state='detached')
         await page.get_by_label('Conversation', exact=True).fill('Inspect the research VM')
-        await page.get_by_role('option', name='Inspect the research VM', exact=True).click()
+        await page.get_by_role('option', name=conversation_name('Inspect the research VM')).click()
         await page.get_by_text(output, exact=True).wait_for()
         await open_sidebar(page)
         await page.get_by_role('button', name='Settings', exact=True).click()
@@ -294,7 +294,7 @@ async def test_browser_composer_draft_survives_reload_and_clears_on_send(browser
         await playwright.expect(message).to_have_value('')
         await message.fill('Second draft')
         await page.get_by_label('Conversation', exact=True).fill('Draft for a new conversation')
-        await page.get_by_role('option', name='Draft for a new conversation', exact=True).click()
+        await page.get_by_role('option', name=conversation_name('Draft for a new conversation')).click()
         await playwright.expect(message).to_have_value('Follow-up draft')
         await page.wait_for_timeout(700)
         await page.reload()
@@ -325,7 +325,7 @@ async def test_browser_remembers_last_open_conversation_per_agent(browser_app):
             await page.get_by_role('button', name='New conversation', exact=True).click()
         selector = page.get_by_label('Conversation', exact=True)
         await selector.fill('First research conversation')
-        await page.get_by_role('option', name='First research conversation', exact=True).click()
+        await page.get_by_role('option', name=conversation_name('First research conversation')).click()
         await page.locator('.q-message').get_by_text('First research conversation', exact=True).wait_for()
         await message.fill('Unsent research draft')
         await select_agent(page, 'Main Agent')
@@ -538,7 +538,7 @@ async def test_browser_long_task_completes_without_budget_pause_and_restores(bro
         await page.reload()
         await page.wait_for_function('window.socket?.connected && window.did_handshake')
         await page.get_by_label('Conversation', exact=True).fill('bounded lifecycle')
-        await page.get_by_role('option', name='bounded lifecycle', exact=True).click()
+        await page.get_by_role('option', name=conversation_name('bounded lifecycle')).click()
         await page.get_by_text('Bounded lifecycle complete', exact=True).wait_for()
         await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).wait_for()
         assert await page.get_by_text('Inspect resources in a second turn', exact=True).count() == 1
@@ -951,7 +951,7 @@ async def test_browser_thinking_settings_follow_model_metadata_and_pending_anima
         assert not await indicator.is_visible()
         await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
         await page.get_by_label('Conversation', exact=True).fill('thinking indicator')
-        await page.get_by_role('option', name='thinking indicator', exact=True).click()
+        await page.get_by_role('option', name=conversation_name('thinking indicator')).click()
         await page.get_by_text('Pending response complete.', exact=True).wait_for()
         assert not await indicator.is_visible()
         await page.screenshot(path=str(state / 'thinking-selector-mobile.png'), full_page=True)
@@ -2047,6 +2047,67 @@ async def test_browser_delete_conversation_from_run_details_menu(browser_app, wi
         await page.keyboard.press('Escape')
         assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
         assert await page.evaluate('(() => { const m = document.querySelector(".messages"); return m.scrollWidth <= m.clientWidth; })()')
+        await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_rename_pin_filter_search_and_recent_conversations(browser_app, width, height):
+    url, state = browser_app
+    first, second = f'Alpha topic {width}', f'Bravo topic {width}'
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height})
+        page = await context.new_page()
+        await login(page, url)
+        await select_agent(page, 'Research Admin')
+        for title in (first, second):
+            await page.get_by_label('Message', exact=True).fill(title)
+            await page.get_by_role('button', name='Send', exact=True).click()
+            await page.locator('.q-message').get_by_text(title, exact=True).wait_for()
+            await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).last.wait_for()
+            await page.get_by_role('button', name='New conversation', exact=True).click()
+        # The empty conversation lists recent conversations as links, newest first; a link opens that conversation.
+        links = page.get_by_role('button').filter(has_text=re.compile(r' · (now|\d+ min ago)$'))
+        await links.first.wait_for()
+        assert second in await links.first.inner_text()
+        assert await page.evaluate('(() => { const m = document.querySelector(".messages"); return m.scrollWidth <= m.clientWidth; })()')
+        await page.get_by_role('button', name=re.compile('^' + re.escape(first))).click()
+        await page.locator('.q-message').get_by_text(first, exact=True).wait_for()
+        # Pin the older conversation: it sorts first; the selector filters by typed text.
+        menu_button = page.get_by_role('button', name='Run details', exact=True)
+        await menu_button.click()
+        await page.get_by_role('button', name='Pin', exact=True).click()
+        selector = page.get_by_label('Conversation', exact=True)
+        await selector.click()
+        await page.get_by_role('option').filter(has_text='Pinned').wait_for()
+        names = await page.get_by_role('option').all_inner_texts()
+        assert first in names[0] and 'Pinned' in names[0] and second in names[1]
+        await selector.fill('Bravo')
+        await page.get_by_role('option', name=conversation_name(second)).wait_for()
+        assert await page.get_by_role('option', name=conversation_name(first)).count() == 0
+        await page.keyboard.press('Escape')
+        # Rename.
+        renamed = f'Renamed topic {width}'
+        await menu_button.click()
+        await page.get_by_role('button', name='Rename', exact=True).click()
+        rename = page.get_by_role('dialog')
+        await rename.wait_for()
+        await rename.get_by_label('Title', exact=True).fill(renamed)
+        await rename.get_by_role('button', name='Rename', exact=True).click()
+        await selector.click()
+        await page.get_by_role('option', name=conversation_name(renamed)).wait_for()
+        await page.keyboard.press('Escape')
+        # Search messages jumps to the matching conversation.
+        await menu_button.click()
+        await page.get_by_role('button', name='Search messages', exact=True).click()
+        dialog = page.get_by_role('dialog')
+        await dialog.wait_for()
+        await dialog.get_by_label('Search messages', exact=True).fill('bravo topic')
+        await dialog.get_by_role('button', name='Search', exact=True).click()
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await dialog.locator('.q-item').first.click()
+        await page.locator('.q-message').get_by_text(second, exact=True).wait_for()
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
         await browser.close()
 
 

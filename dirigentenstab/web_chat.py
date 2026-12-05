@@ -192,6 +192,14 @@ MARKERS = {'queued': ('◷', 'Queued'), 'running': ('▶', 'Running'),
            'blocked': ('‖', 'Blocked or paused'), 'unread': ('●', 'Unread output')}
 
 
+def relative_date(timestamp):
+    age = max(0, time.time() - timestamp)
+    for limit, unit, size in ((3600, 'min', 60), (86400, 'h', 3600), (30 * 86400, 'd', 86400)):
+        if age < limit:
+            return 'now' if age < 60 else f'{int(age // size)} {unit} ago'
+    return time.strftime('%d %b %Y', time.localtime(timestamp))
+
+
 def activity_marker(row, queued=()):
     """Marker key for a conversation's latest run; blocked and finished runs clear once the conversation is seen."""
     status, unseen = row.get('status'), (row.get('updated') or 0) > (row.get('seen') or 0)
@@ -256,6 +264,11 @@ def build_chat_view(ctx):
                     ctx.context_label = ui.label('').classes('text-xs text-stone-600').props('role=status').mark('context_usage')
                     ctx.compaction_status = ui.label('').classes('text-xs text-stone-600').props('role=status').mark('compaction_status')
                     ctx.trace = ui.column().classes('w-full gap-1 max-h-72 overflow-auto').mark('run_trace')
+                    with ui.row().classes('w-full gap-0'):
+                        ctx.rename_button = ui.button('Rename', icon='edit').props('flat no-caps align=left').mark('rename_conversation')
+                        ctx.pin_button = ui.button('Pin', icon='push_pin').props('flat no-caps align=left').mark('pin_conversation')
+                        ctx.search_button = ui.button('Search messages', icon='search').props(
+                            'flat no-caps align=left').mark('search_messages')
                     ctx.delete_hint = ui.label('').classes('text-xs text-stone-600').props('role=status')
                     ctx.delete_button = ui.button('Delete conversation', icon='delete').props(
                         'flat no-caps color=negative align=left').classes('w-full').mark('delete_conversation')
@@ -301,6 +314,9 @@ def setup_chat(ctx):
         ))
         blocked = state['conversation'] and deletion_block(service.store, state['conversation'])
         ctx.delete_button.set_visibility(bool(state['conversation']))
+        for button in (ctx.rename_button, ctx.pin_button):
+            button.set_visibility(bool(state['conversation']))
+        ctx.pin_button.set_text('Unpin' if state['conversation'] in state.get('pinned', ()) else 'Pin')
         ctx.delete_button.set_enabled(not blocked)
         ctx.delete_hint.set_text(blocked or '')
         ctx.delete_hint.set_visibility(bool(blocked))
@@ -458,7 +474,9 @@ def setup_chat(ctx):
         if state['agent']:
             rows = await runtime.conversations(current, state['agent'])
             options = {row['id']: (MARKERS[key][0] + ' ' if (key := activity_marker(row, runtime.queued)) else '') + row['title']
-                       for row in rows}
+                       + (' · Pinned' if row['pinned'] else '') + ' · ' + relative_date(row['activity']) for row in rows}
+            state['pinned'] = {row['id'] for row in rows if row['pinned']}
+            ctx.pin_button.set_text('Unpin' if state['conversation'] in state['pinned'] else 'Pin')
             # Keep numeric select values stable when only activity ordering changes.
             if ctx.history_select.options != options:
                 ctx.history_select.set_options(options, value=state['conversation'])
@@ -586,6 +604,8 @@ def setup_chat(ctx):
                 ctx.prompt.set_value(state['drafts'].get((agent_id, conversation_id), ''))
         ctx.history_select.set_value(state['conversation'])
         await restore_draft()
+        if not state['conversation']:
+            await show_recent()
         with ctx.details:
             with ui.expansion('Virtual machines', icon='dns').classes('w-full'):
                 try:
@@ -809,6 +829,77 @@ def setup_chat(ctx):
         if state['conversation'] == conversation_id:
             await leave_deleted()
 
+    async def rename_conversation():
+        conversation_id = state['conversation']
+        if not conversation_id:
+            return
+        title = next((row['title'] for row in await runtime.conversations(await actor(), state['agent'])
+                      if row['id'] == conversation_id), '')
+        with ui.dialog() as dialog, ui.card().classes('w-full'):
+            field = ui.input('Title', value=title).props('autofocus maxlength=80').classes('w-full').mark('rename_title')
+            field.on('keydown.enter', lambda: dialog.submit(field.value))
+            with ui.row().classes('w-full justify-end'):
+                ui.button('Cancel', on_click=lambda: dialog.submit(None)).props('flat')
+                ui.button('Rename', on_click=lambda: dialog.submit(field.value)).mark('confirm_rename')
+        new_title = await dialog
+        dialog.delete()
+        if new_title is None:
+            return
+        ctx.run_details_menu.close()
+        try:
+            await runtime.rename_conversation(await actor(), conversation_id, new_title)
+        except (ValueError, PermissionError) as exc:
+            ui.notify(str(exc), type='negative')
+            return
+        await histories()
+
+    async def pin_conversation():
+        conversation_id = state['conversation']
+        if not conversation_id:
+            return
+        ctx.run_details_menu.close()
+        await runtime.pin_conversation(await actor(), conversation_id, conversation_id not in state['pinned'])
+        await histories()
+        ctx.sync_run_details()
+
+    async def search_messages():
+        ctx.run_details_menu.close()
+        agent_id = state['agent']
+        with ui.dialog() as dialog, ui.card().classes('w-full'):
+            field = ui.input('Search messages').props('autofocus clearable').classes('w-full').mark('search_query')
+            results = ui.list().props('dense').classes('w-full max-h-96 overflow-auto').mark('search_results')
+
+            async def run():
+                results.clear()
+                found = await runtime.search_messages(await actor(), agent_id, field.value or '')
+                with results:
+                    for row in found:
+                        with ui.item(on_click=lambda row=row: dialog.submit(row['id'])).mark('search_result'):
+                            with ui.item_section():
+                                ui.item_label(row['title']).classes('ellipsis')
+                                ui.item_label(row['snippet']).props('caption').classes('ellipsis')
+                    if not found and field.value:
+                        ui.label('No matches.').classes('text-sm text-stone-600')
+            field.on('keydown.enter', run)
+            with ui.row().classes('w-full justify-end'):
+                ui.button('Close', on_click=lambda: dialog.submit(None)).props('flat')
+                ui.button('Search', on_click=run).mark('run_search')
+        picked = await dialog
+        dialog.delete()
+        if picked:
+            ctx.history_select.set_value(picked)
+
+    async def show_recent(renew=True):
+        """Empty new conversation: the agent's five latest conversations as quick links."""
+        nonlocal rendered_conversation
+        rendered_conversation = None
+        rows = (await runtime.conversations(await actor(renew=renew), state['agent']))[:5]
+        with ctx.transcript:
+            for row in rows:
+                ui.button(f"{row['title']} · {relative_date(row['activity'])}",
+                          on_click=lambda row=row: ctx.history_select.set_value(row['id'])
+                          ).props('flat no-caps align=left').classes('w-full').mark('recent_conversation')
+
     async def leave_deleted(renew=True):
         """Switch to another remaining conversation of this agent, else the new-conversation state."""
         await new_conversation(renew)
@@ -834,7 +925,7 @@ def setup_chat(ctx):
         await restore_draft()
         ctx.transcript.clear()
         tool_cards.clear()
-        await actor(renew=renew)
+        await show_recent(renew)
 
     def show_context(context):
         estimate = context.get('estimated_tokens')
@@ -927,6 +1018,9 @@ def setup_chat(ctx):
     ctx.new_conversation, ctx.send = new_conversation, send
     ctx.new_button.on_click(lambda: protect(new_conversation))
     ctx.delete_button.on_click(lambda: protect(delete_conversation))
+    ctx.rename_button.on_click(lambda: protect(rename_conversation))
+    ctx.pin_button.on_click(lambda: protect(pin_conversation))
+    ctx.search_button.on_click(lambda: protect(search_messages))
     ctx.send_button.on_click(lambda: protect(send))
     for combo in ('ctrl', 'meta'):
         ctx.prompt.on(f'keydown.{combo}.enter.prevent', lambda: protect(send))

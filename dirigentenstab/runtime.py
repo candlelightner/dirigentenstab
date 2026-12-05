@@ -334,11 +334,56 @@ class Runtime:
     async def conversations(self, identity, agent_id):
         await self.service.authorize(identity, agent_id)
         return self.service.store.all(
-            "SELECT c.id,c.title,c.created,r.id AS operation_id,r.status,r.updated,s.seen FROM conversations c "
+            "SELECT c.id,c.title,c.created,c.pinned,COALESCE(r.updated,c.created) AS activity,"
+            "r.id AS operation_id,r.status,r.updated,s.seen FROM conversations c "
             "LEFT JOIN chat_runs r ON r.id=(SELECT id FROM chat_runs WHERE conversation_id=c.id ORDER BY created DESC LIMIT 1) "
             "LEFT JOIN conversation_seen s ON s.conversation_id=c.id AND s.human_id=c.human_id "
-            "WHERE c.human_id=? AND c.agent_id=? ORDER BY COALESCE(r.updated,c.created) DESC",
+            "WHERE c.human_id=? AND c.agent_id=? ORDER BY c.pinned DESC,activity DESC",
             (identity['userid'], agent_id))
+
+    async def _owned(self, identity, conversation_id):
+        row = self.service.store.one('SELECT agent_id FROM conversations WHERE id=? AND human_id=?',
+                                     (conversation_id, identity['userid']))
+        if not row:
+            raise PermissionError('Conversation is not accessible')
+        await self.service.authorize(identity, row['agent_id'])
+
+    async def rename_conversation(self, identity, conversation_id, title):
+        await self._owned(identity, conversation_id)
+        title = self.service.redact(title.strip())[:80]
+        if not title:
+            raise ValueError('Title is required')
+        self.service.store.execute('UPDATE conversations SET title=? WHERE id=?', (title, conversation_id))
+        self.service.store.audit(identity['userid'], 'rename_conversation', conversation_id)
+
+    async def pin_conversation(self, identity, conversation_id, pinned):
+        await self._owned(identity, conversation_id)
+        self.service.store.execute('UPDATE conversations SET pinned=? WHERE id=?', (int(bool(pinned)), conversation_id))
+
+    async def search_messages(self, identity, agent_id, query, scan=200, limit=20):
+        """Substring search over the caller's newest conversations of one agent; histories decrypt one row at a time."""
+        await self.service.authorize(identity, agent_id)
+        needle = query.strip().casefold()
+        if not needle:
+            return []
+        rows = self.service.store.all('SELECT id,title,messages FROM conversations WHERE human_id=? AND agent_id=? '
+                                      'ORDER BY created DESC LIMIT ?', (identity['userid'], agent_id, scan))
+
+        def search():
+            found = []
+            for row in rows:
+                texts = [row['title']] + [part['content'] for message in self.service.store.open(row['messages'])
+                                          for part in message.get('parts', []) if part.get('part_kind') in ('user-prompt', 'text')
+                                          and isinstance(part.get('content'), str)]
+                for text in texts:
+                    if (at := text.casefold().find(needle)) >= 0:
+                        found.append({'id': row['id'], 'title': row['title'],
+                                      'snippet': text[max(0, at - 40):at + len(needle) + 60].replace('\n', ' ')})
+                        break
+                if len(found) >= limit:
+                    break
+            return found
+        return await asyncio.to_thread(search)
 
     async def delete_conversation(self, identity, conversation_id):
         """Permanently delete one of the caller's idle conversations and everything stored only for it."""
