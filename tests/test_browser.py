@@ -198,12 +198,12 @@ async def click_tree_node(page, name):
     # Re-resolve the element on every poll: the tree may re-render it.
     await page.evaluate('window.__clickKey = null')
     await page.wait_for_function(
-        """name => { const el = [...document.querySelectorAll('.q-tree span')].find(e => e.textContent.trim() === name);
+        """name => { const el = [...document.querySelectorAll('.q-tree span')].find(e => e.textContent.trim() === name && e.getClientRects().length);
             if (!el) return false;
             el.scrollIntoView({block: 'center'});
             const r = el.getBoundingClientRect(), at = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
             const key = name + r.x + ':' + r.y, stable = window.__clickKey === key; window.__clickKey = key;
-            return stable && at && el.contains(at); }""", arg=name)
+            return stable && at && (el.contains(at) || el.closest('.q-tree__node-header')?.contains(at)); }""", arg=name)
     await node.click()
 
 
@@ -2606,7 +2606,7 @@ async def test_browser_desktop_notification_fires_on_run_completion_while_hidden
         await page.evaluate('window.__hidden = true')
         await page.wait_for_timeout(1500)
         assert await page.evaluate('window.__notes.length') == 0  # existing state is not an event
-        store.execute("UPDATE chat_runs SET status='failed', updated=updated+1 WHERE conversation_id=(SELECT id FROM conversations WHERE title LIKE ?)",
+        store.execute("UPDATE chat_runs SET status='failed', updated=updated+3600 WHERE conversation_id=(SELECT id FROM conversations WHERE title LIKE ?)",
                       (title + '%',))
         await page.wait_for_function('window.__notes.length === 1')
         assert (await page.evaluate('window.__notes[0]'))[0] == 'Run failed'
