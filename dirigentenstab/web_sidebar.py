@@ -193,8 +193,8 @@ def build_sidebar(ctx):
                     <q-icon :name="props.node.icon" size="sm" class="q-mr-sm" />
                     <span class="ellipsis">{{ props.node.label }}</span>
                     <span v-if="props.node.state" role="img" :aria-label="'VM ' + props.node.state" :title="props.node.state"
-                    class="q-ml-sm" :style="{flex:'none',width:'8px',height:'8px',borderRadius:'50%',background:
-                    props.node.state.toLowerCase() === 'running' ? '#324B3F' : props.node.state.toLowerCase() === 'stopped' ? '#a8a29e' : '#BB7D65'}"></span>
+                    class="q-ml-sm" :class="props.node.state.toLowerCase() === 'running' ? 'bg-primary' : props.node.state.toLowerCase() === 'stopped' ? 'bg-grey-6' : 'bg-secondary'"
+                    style="flex:none;width:8px;height:8px;border-radius:50%"></span>
                     <q-badge v-if="props.node.attention" rounded color="secondary" class="q-ml-sm" role="img"
                     :aria-label="props.node.attention === 'blocked' ? 'Blocked or paused conversation' : 'Unread conversation output'" /></div>''')
             build_resources(ctx)
