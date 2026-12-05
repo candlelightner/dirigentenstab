@@ -146,6 +146,9 @@ margin-top:1.5rem;color:#78716c}[role=alert]{color:#b91c1c}</style></head><body>
             ui.label(identity.get('username', 'CloudStack administrator')).classes('text-sm brand-user')
             ctx.escalation_button = ui.button(icon='approval', color=None, on_click=lambda: protect(ctx.open_escalations)).props(
                 'flat round aria-label="Escalation requests: 0 pending"').classes('escalation-requests').mark('escalation_requests')
+            with ctx.escalation_button:
+                ctx.escalation_badge = ui.badge('0', color='negative').props('floating').mark('escalation_badge')
+                ctx.escalation_badge.set_visibility(False)
             ctx.escalation_button.set_visibility(identity.get('type') == 1)
 
         ui.add_css("""

@@ -492,6 +492,11 @@ def setup_chat(ctx):
         if text and key == draft_key(state['conversation']) and not ctx.prompt.value:
             ctx.prompt.set_value(text)
 
+    async def open_conversation(agent_id, conversation_id):
+        save_setting(service.store, f'last_conversation:{identity["userid"]}:{agent_id}', conversation_id)
+        await show_agent(agent_id)
+    ctx.open_conversation = open_conversation
+
     def remember_conversation(conversation_id):
         save_setting(service.store, f'last_conversation:{identity["userid"]}:{state["agent"]}', conversation_id or '')
 
