@@ -20,7 +20,7 @@ from .settings import Settings
 from .store import Store
 from .web_admin_dialogs import setup_admin_dialogs
 from .web_agent_dialogs import setup_agent_dialogs
-from .web_chat import build_chat_view, conversation_activity, history_parts, save_setting, setup_chat
+from .web_chat import DRAFT_JS, build_chat_view, conversation_activity, history_parts, save_setting, setup_chat
 from .web_sidebar import build_sidebar, hierarchy_nodes, setup_sidebar
 from .web_vm import TerminalSession, XtermSSHSession, build_vm_view, setup_vm
 
@@ -200,6 +200,7 @@ margin-top:1.5rem;color:#78716c}[role=alert]{color:#b91c1c}</style></head><body>
             .q-message-name{font-size:12px}.q-message{margin-bottom:6px}}
         """)
         ui.add_body_html(IMAGE_HELPER_JS)
+        ui.add_body_html(DRAFT_JS)
         # Resize the bounded workspace with the mobile visual viewport (including the virtual keyboard).
         ui.add_body_html("""<script>
             (() => { const fit = () => { const el=document.querySelector('.workspace');

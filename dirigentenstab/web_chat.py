@@ -119,6 +119,30 @@ def with_escalation_notices(parts, requests):
     return parts
 
 
+# Browser side: window.dsDraft keeps the composer text in localStorage per conversation (text only, 64 KiB cap, 30 days).
+DRAFT_JS = """<script>(() => { const P = 'dirigentenstab.draft.', MAX = 65536, TTL = 30 * 864e5;
+  let key = null, timer = null;
+  const safe = f => { try { return f(); } catch (_) {} };
+  const save = (k, text) => safe(() => {
+    if (!text) localStorage.removeItem(k);
+    else if (new Blob([text]).size <= MAX) localStorage.setItem(k, JSON.stringify({t: text, ts: Date.now()})); });
+  const flush = () => { if (timer) { clearTimeout(timer.id); timer.run(); } };
+  window.dsDraft = {
+    open(k) { flush(); key = k; safe(() => { for (const n of Object.keys(localStorage)) if (n.startsWith(P)) {
+      let d; try { d = JSON.parse(localStorage.getItem(n)); } catch (_) {}
+      if (!d || !(Date.now() - d.ts < TTL)) localStorage.removeItem(n); } });
+      const text = safe(() => JSON.parse(localStorage.getItem(k)).t);
+      setTimeout(() => { const box = document.querySelector('.composer textarea');  // after pending server updates
+        if (text && key === k && box && !box.value) { box.value = text; box.dispatchEvent(new Event('input', {bubbles: true})); } }, 100); },
+    clear(k) { if (timer) { clearTimeout(timer.id); timer = null; } safe(() => localStorage.removeItem(k)); },
+  };
+  document.addEventListener('input', e => { if (!key || !e.target.matches('.composer textarea')) return;
+    flush(); const k = key, text = e.target.value;
+    const run = () => { timer = null; save(k, text); };
+    timer = {id: setTimeout(run, 500), run}; });
+  addEventListener('pagehide', flush); })();</script>"""
+
+
 def conversation_activity(store, human_id, agent_ids):
     if not agent_ids:
         return []
@@ -369,6 +393,13 @@ def setup_chat(ctx):
                 ctx.tree.classes(remove='pointer-events-none opacity-50').props(remove='aria-disabled')
     ctx.show_agent = show_agent
 
+    def draft_key(conversation_id=None):
+        return f'dirigentenstab.draft.{identity["userid"]}.{conversation_id or "agent:" + str(state["agent"]) + ":new"}'
+
+    def restore_draft():
+        # The browser fills its stored draft for this conversation unless the composer already has text.
+        ui.run_javascript(f'dsDraft.open({json.dumps(draft_key(state["conversation"]))})')
+
     def remember_conversation(conversation_id):
         save_setting(service.store, f'last_conversation:{identity["userid"]}:{state["agent"]}', conversation_id or '')
 
@@ -456,6 +487,7 @@ def setup_chat(ctx):
                 await ctx.render_history(restored)
                 ctx.prompt.set_value(state['drafts'].get((agent_id, conversation_id), ''))
         ctx.history_select.set_value(state['conversation'])
+        restore_draft()
         with ctx.details:
             with ui.expansion('Virtual machines', icon='dns').classes('w-full'):
                 try:
@@ -490,6 +522,7 @@ def setup_chat(ctx):
         state['drafts'][(state['agent'], state['conversation'])] = ctx.prompt.value or ''
         ctx.prompt.set_value(state['drafts'].get((state['agent'], restored['id']), ''))
         await ctx.render_history(restored)
+        restore_draft()
 
     async def render_history(restored):
         nonlocal rendered_conversation, render_generation
@@ -669,6 +702,7 @@ def setup_chat(ctx):
         reset_run_details()
         ctx.sync_run_details()
         ctx.history_select.set_value(None)
+        restore_draft()
         ctx.transcript.clear()
         tool_cards.clear()
         await actor(renew=renew)
@@ -737,10 +771,12 @@ def setup_chat(ctx):
             if state['agent'] == agent_id and state['conversation'] == conversation_id:
                 ctx.prompt.set_value('')
                 state['drafts'].pop((agent_id, conversation_id), None)
+                ui.run_javascript(f'dsDraft.clear({json.dumps(draft_key(conversation_id))})')
                 remember_conversation(result['conversation_id'])
                 state['conversation'] = result['conversation_id']
                 state['activity_token'] = None
                 await ctx.render_history(await runtime.restore(current, result['conversation_id']))
+                restore_draft()
                 await histories()
         finally:
             state['submitting'] = False

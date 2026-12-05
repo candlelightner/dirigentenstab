@@ -151,6 +151,10 @@ account or registration system; roles come solely from CloudStack.
   must not interrupt any other conversation.
   Ctrl+Enter (Cmd+Enter on macOS) in the message field sends, like Send; plain
   Enter inserts a newline.
+  The unsent message text is kept in the browser's localStorage per user and conversation (or per
+  agent for a new conversation), saved about 500 ms after typing stops, restored when the
+  conversation or agent opens, and cleared on send. Text only (image attachments are not kept), at
+  most 64 KiB, drafts older than 30 days are dropped, and storage failures are ignored.
 - Chat messages may carry images: an icon-only **Attach image** button, pasting an image into the
   message field (text paste is unchanged) or dropping files on the composer queues PNG, JPEG, GIF
   or WebP files as removable thumbnail chips, kept per draft and cleared after a successful send.
