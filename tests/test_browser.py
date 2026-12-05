@@ -2708,3 +2708,25 @@ async def test_browser_quick_switcher_filters_and_navigates_to_agent_and_vm(brow
         await page.keyboard.press('Enter')
         await page.locator('.terminal-pane').wait_for()
         await browser.close()
+
+
+async def test_activity_dialog_lists_events_filters_loads_more_without_overflow(browser_app):
+    url, state = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 390, 'height': 844})
+        await login(page, url)
+        await page.get_by_role('button', name='Agent details', exact=True).click()
+        await page.locator('.agent-details').get_by_role('button', name='Activity', exact=True).click()
+        dialog = page.locator('.q-dialog .q-card')
+        await dialog.get_by_text('VM.START').first.wait_for()
+        assert 40 <= await dialog.get_by_text('VM.START').count() <= 50
+        await dialog.get_by_role('button', name='Load more', exact=True).click()
+        await playwright.expect(dialog.get_by_text('VM.START')).not_to_have_count(50)
+        assert await dialog.get_by_text('VM.START').count() > 80
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        assert await dialog.evaluate('el => el.scrollWidth <= el.clientWidth')
+        await dialog.get_by_label('CloudStack level').click()
+        await page.get_by_role('option', name='ERROR', exact=True).click()
+        await playwright.expect(dialog.get_by_text('VM.START')).to_have_count(1)
+        await browser.close()

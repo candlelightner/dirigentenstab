@@ -400,6 +400,13 @@ current compaction settings.
 - The hub's primary responsibility is VM infrastructure administration.
 - The selected agent's view shows VMs within its native scope, including status,
   available SSH connection details, and links to the VMs in CloudStack.
+- The agent's header settings menu has a read-only Activity dialog: CloudStack
+  `listEvents` for the agent's own domain (not subdomains), read live with the
+  viewer's own CloudStack session after the usual domain authorization, merged
+  newest-first with hub audit rows where the agent is actor or target. Events are
+  never copied into the hub. Secrets are redacted; the level filter
+  (All/INFO/WARN/ERROR) applies to CloudStack rows. It shows the latest 50 rows
+  with "Load more" extending both sources.
 - This VM list is informational. Start, stop, restart, delete, and other VM
   actions remain available through chat and CloudStack, not duplicate GUI buttons.
 - The owner normally uses SSH or the CloudStack console to work inside VMs and
