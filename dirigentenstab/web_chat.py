@@ -520,6 +520,7 @@ def setup_chat(ctx):
         ctx.prompt.set_value(state['drafts'].get((agent_id, None), ''))
         state.update(agent=agent_id, conversation=None, imported=False, active_operation=None, busy=False, indicator='Thinking…', activity_token=None)
         ctx.sync_url()
+        ctx.refresh_resources()
         await ctx.refresh_shell_toggle()
         sync_composer()
         ctx.prompt.enable()

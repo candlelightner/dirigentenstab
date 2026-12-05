@@ -3,6 +3,8 @@ import json
 
 from nicegui import ui
 
+from .web_resources import build_resources
+
 
 def agent_label(agent):
     if agent.get('is_global'):
@@ -150,6 +152,7 @@ def build_sidebar(ctx):
                     <span class="ellipsis">{{ props.node.label }}</span>
                     <q-badge v-if="props.node.attention" rounded color="secondary" class="q-ml-sm" role="img"
                     :aria-label="props.node.attention === 'blocked' ? 'Blocked or paused conversation' : 'Unread conversation output'" /></div>''')
+            build_resources(ctx)
             ctx.status = ui.label(str(data.get('status', 'CloudStack connected'))).classes('text-xs text-stone-600')
             if identity.get('type') == 1:
                 ctx.dashboard_link('dashboard-mobile w-full text-primary')

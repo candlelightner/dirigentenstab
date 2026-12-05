@@ -43,7 +43,8 @@ GPU_POOL = '00000000-0000-0000-0000-0000000000a1'
 DOMAINS = [{'id': ROOT_DOMAIN, 'name': 'ROOT', 'path': 'ROOT', 'level': 0},
            {'id': 'main-domain', 'name': 'Agents--ds-00000000000000000000', 'path': 'ROOT/Agents',
             'parentdomainid': ROOT_DOMAIN, 'level': 1},
-           {'id': AGENT_DOMAIN, 'name': 'Research', 'path': 'ROOT/Agents/Research', 'parentdomainid': 'main-domain', 'level': 2}]
+           {'id': AGENT_DOMAIN, 'name': 'Research', 'path': 'ROOT/Agents/Research', 'parentdomainid': 'main-domain', 'level': 2,
+            'vmtotal': 2, 'vmlimit': 10, 'cputotal': 4, 'cpulimit': 'Unlimited', 'memorytotal': 4096, 'memorylimit': -1}]
 for branch in range(12):
     parent = AGENT_DOMAIN
     for depth in range(4):
