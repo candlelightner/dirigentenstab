@@ -196,8 +196,6 @@ margin-top:1.5rem;color:#78716c}[role=alert]{color:#b91c1c}</style></head><body>
             button,.q-btn{min-height:44px}
             .dashboard-mobile{display:none;min-height:44px}
             @media(max-width:900px){.dashboard-header{display:none}.dashboard-mobile{display:flex;align-items:center}}
-            @media(max-width:600px){.workspace{padding:6px;gap:6px}
-            .brand-user{display:none}.q-header{padding:8px!important}.nicegui-content{height:calc(var(--viewport-height,100dvh) - 61px)}
             .msg-actions{min-height:24px;color:#78716c}
             .msg-actions .q-btn{min-height:24px;color:#78716c}
             .msg-actions .msg-time{margin-right:4px}
@@ -207,6 +205,8 @@ margin-top:1.5rem;color:#78716c}[role=alert]{color:#b91c1c}</style></head><body>
             .code-copy{position:absolute;top:4px;right:4px;min-height:0;padding:2px;border:0;border-radius:4px;background:#e7e5e4;color:#57534e;cursor:pointer;line-height:1;opacity:.6}
             .code-copy:hover,.code-copy:focus-visible{opacity:1}
             .code-copy .q-icon{font-size:16px}
+            @media(max-width:600px){.workspace{padding:6px;gap:6px}
+            .brand-user{display:none}.q-header{padding:8px!important}.nicegui-content{height:calc(var(--viewport-height,100dvh) - 61px)}
             .q-message-name{font-size:12px}.q-message{margin-bottom:6px}}
         """)
         ui.add_body_html(IMAGE_HELPER_JS)

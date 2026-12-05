@@ -2505,6 +2505,10 @@ async def test_browser_message_actions_copy_retry_edit_and_code_copy(browser_app
         # Edit exists on the last human message only; Retry on the last agent reply only.
         await playwright.expect(page.get_by_role('button', name='Edit message', exact=True)).to_have_count(1)
         await playwright.expect(page.get_by_role('button', name='Retry reply', exact=True)).to_have_count(1)
+        assert await page.locator('.markdown pre .code-copy').evaluate('el => getComputedStyle(el).position') == 'absolute'
+        if size['width'] > 900:  # hover-capable desktop: action buttons stay hidden until hover
+            await page.mouse.move(0, 0)
+            assert await humans.first.get_by_role('button', name='Copy message').evaluate('el => getComputedStyle(el).opacity') == '0'
         await humans.first.hover()
         await humans.first.get_by_role('button', name='Copy message').click()
         assert await page.evaluate('navigator.clipboard.readText()') == 'markdown stress'
