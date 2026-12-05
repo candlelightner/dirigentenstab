@@ -1046,6 +1046,7 @@ async def test_browser_compaction_configuration_and_context_meter_persist(browse
         await details.get_by_text(re.compile(r'^Model .* · [\d.]+s · [\d,]+ in / [\d,]+ out')).first.wait_for()
         await details.get_by_text(re.compile(r'^\w+ · [\d.]+s$')).first.wait_for()
         assert await page.locator('.conversation .q-expansion-item .q-icon', has_text='check_circle').count() >= 1
+        assert await details.get_by_text('Previous runs', exact=True).count() == 0  # one run in this conversation
         assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
         await page.screenshot(path=str(state / 'compaction-context-mobile.png'), full_page=True)
         checkpoint = store.open(run['checkpoint'])

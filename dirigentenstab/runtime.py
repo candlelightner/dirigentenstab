@@ -941,7 +941,7 @@ class Runtime:
                                                                agent_id=agent_id, tool='execution_state'))}
             if state:
                 budget['save']()
-            result = {'actions': state.get('mutations', {}), 'tool_activity': budget.get('events', [])}
+            result = {'actions': state.get('mutations', {}), 'tool_activity': [e for e in budget.get('events', []) if e['type'] in {'tool_call', 'tool_result'}]}
             if export:  # No model turn delivers decisions to an external harness; it reads them here.
                 result['escalation_requests'] = [
                     {key: row[key] for key in ('id', 'command', 'description', 'status', 'result', 'created', 'updated')}
