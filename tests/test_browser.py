@@ -2448,3 +2448,39 @@ async def test_agent_terminal_image_upload_and_paste_writes_file_and_pastes_path
         assert len(list((state / 'agent-pastes').iterdir())) == 2
         assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
         await browser.close()
+
+
+async def test_browser_desktop_notification_fires_on_run_completion_while_hidden(browser_app):
+    url, state = browser_app
+    from dirigentenstab.store import Store
+
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    title = 'Notify conversation'
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, permissions=['notifications'])
+        await context.add_init_script('''window.__notes = [];
+            window.Notification = class { constructor(t, o) { this.title = t; this.o = o; window.__notes.push([t, o.body]); }
+              close() {} static get permission() { return 'granted'; } static async requestPermission() { return 'granted'; } };
+            Object.defineProperty(document, 'hidden', {get: () => !!window.__hidden});''')
+        page = await context.new_page()
+        await login(page, url)
+        await select_agent(page, 'Research Admin')
+        await page.get_by_label('Message', exact=True).fill(title)
+        await page.get_by_role('button', name='Send', exact=True).click()
+        await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).wait_for()
+        await page.get_by_role('button', name='Settings', exact=True).click()
+        await page.get_by_role('switch', name='Desktop notifications', exact=True).click()
+        await page.wait_for_function('localStorage.getItem("dirigentenstab.notifications") === "1"')
+        await page.keyboard.press('Escape')
+        await page.evaluate('window.__hidden = true')
+        await page.wait_for_timeout(1500)
+        assert await page.evaluate('window.__notes.length') == 0  # existing state is not an event
+        store.execute("UPDATE chat_runs SET status='failed', updated=updated+1 WHERE conversation_id=(SELECT id FROM conversations WHERE title LIKE ?)",
+                      (title + '%',))
+        await page.wait_for_function('window.__notes.length === 1')
+        assert (await page.evaluate('window.__notes[0]'))[0] == 'Run failed'
+        await page.wait_for_function('/^\\(1\\) /.test(document.title)')
+        await page.wait_for_timeout(2500)
+        assert await page.evaluate('window.__notes.length') == 1
+        await browser.close()

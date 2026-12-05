@@ -197,6 +197,22 @@ def activity_marker(row, queued=()):
         return 'unread'
 
 
+NOTIFY_JS = """((events, unread) => {
+  const base = document.title.replace(/^\\(\\d+\\) /, '');
+  document.title = (unread ? '(' + unread + ') ' : '') + base;
+  let on = false, seen = [];
+  try { on = localStorage.getItem('dirigentenstab.notifications') === '1'; seen = JSON.parse(localStorage.getItem('dirigentenstab.notified') || '[]'); } catch (_) {}
+  if (!on || !document.hidden || !window.Notification || Notification.permission !== 'granted') return;
+  for (const e of events) {
+    if (seen.includes(e.tag)) continue;  // another tab already notified
+    seen = seen.concat(e.tag).slice(-50);
+    try { localStorage.setItem('dirigentenstab.notified', JSON.stringify(seen)); } catch (_) {}
+    const n = new Notification(e.title, {body: e.body, tag: e.tag});
+    n.onclick = () => { window.focus(); n.close(); emitEvent('notification_open', {agent: e.agent, conversation: e.conversation}); };
+  }
+})"""
+
+
 def save_setting(store, name, value):
     store.execute(
         'INSERT INTO platform_settings(name,value) VALUES(?,?) '
@@ -669,6 +685,8 @@ def setup_chat(ctx):
         state['activity_token'] = None
     ctx.render_history = render_history
 
+    notified = {'runs': None, 'pending': None, 'unread': None}
+
     async def poll_activity():
         if client.is_deleted or not state['agent'] or state['submitting']:
             return
@@ -697,6 +715,20 @@ def setup_chat(ctx):
                          for agent, marker in markers if marker in ('blocked', 'unread')}
             if mark_attention(ctx.tree.props['nodes'], attention):
                 ctx.tree.update()
+            runs = {row['id']: (row['operation_id'], row['status']) for row in rows}
+            pending = sorted(row['id'] for row in ctx.escalation_rows if row['status'] == 'pending')
+            events = []
+            if notified['runs'] is not None:
+                events = [{'tag': f'run:{row["operation_id"]}:{row["status"]}', 'title': 'Run ' + ('paused' if row['status'] == 'interrupted' else row['status']),
+                           'body': row['title'], 'agent': row['agent_id'], 'conversation': row['id']}
+                          for row in rows if row['status'] in ('completed', 'failed', 'interrupted') and runs[row['id']] != notified['runs'].get(row['id'])]
+                if len(pending) > len(notified['pending']):
+                    events.append({'tag': 'escalation:' + ','.join(pending), 'title': 'Escalation request waiting',
+                                   'body': f'{len(pending)} pending', 'agent': None, 'conversation': None})
+            unread = sum(activity_marker(row) in ('unread', 'blocked') for row in rows)
+            if events or unread != notified['unread']:
+                ui.run_javascript(f'{NOTIFY_JS}({json.dumps(events)}, {unread})')
+            notified.update(runs=runs, pending=pending, unread=unread)
         except Exception:
             # Authentication redirects through actor; transient refresh failures retry next tick.
             return
@@ -831,6 +863,15 @@ def setup_chat(ctx):
 
     ui.timer(1.0, poll_activity)
     ctx.history_select.on_value_change(lambda e: protect(lambda: choose_history(e)))
+
+    async def open_notification(event):
+        target = event.args or {}
+        if target.get('agent') in agents:
+            save_setting(service.store, f'last_conversation:{identity["userid"]}:{target["agent"]}', target['conversation'])
+            await show_agent(target['agent'])
+        elif identity.get('type') == 1:
+            await ctx.open_escalations()
+    ui.on('notification_open', lambda e: protect(lambda: open_notification(e)))
     ctx.new_conversation, ctx.send = new_conversation, send
     ctx.new_button.on_click(lambda: protect(new_conversation))
     ctx.delete_button.on_click(lambda: protect(delete_conversation))

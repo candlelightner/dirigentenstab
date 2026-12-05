@@ -159,6 +159,7 @@ def build_sidebar(ctx):
                         ctx.autoscroll = ui.switch('Chat autoscroll',
                             value=not ctx.autoscroll_setting or ctx.autoscroll_setting['value'] != 'false',
                             on_change=lambda: protect(ctx.save_autoscroll)).mark('chat_autoscroll')
+                        ctx.notifications = ui.switch('Desktop notifications', on_change=lambda e: protect(lambda: ctx.set_notifications(e.value))).mark('desktop_notifications')
                         if identity.get('type') == 1:
                             ctx.providers_button = ui.button('Model providers', icon='settings').props('flat no-caps align=left').classes('w-full')
                             ctx.platform_button = ui.button('Platform settings', icon='admin_panel_settings').props('flat no-caps align=left').classes('w-full')
@@ -296,6 +297,21 @@ def setup_sidebar(ctx):
     ctx.domains_switch.on_value_change(lambda _: update_sidebar_view())
     sidebar_key = json.dumps('dirigentenstab.sidebar.' + str(identity.get('userid', '')))
 
+    async def set_notifications(enabled):
+        # Per browser: kept in localStorage, and only on once the browser grants permission.
+        granted = await ui.run_javascript(
+            'try { if (%s && window.Notification) { if (await Notification.requestPermission() !== "granted") return false }'
+            ' localStorage.setItem("dirigentenstab.notifications", %s); return true } catch (_) { return false }'
+            % (json.dumps(enabled), json.dumps('1' if enabled else '0')))
+        if enabled and not granted:
+            ctx.notifications.set_value(False)
+
+    ctx.set_notifications = set_notifications
+
+    async def restore_notifications():
+        if await ui.run_javascript('try { return localStorage.getItem("dirigentenstab.notifications") === "1" } catch (_) { return false }'):
+            ctx.notifications.set_value(True)
+
     async def restore_sidebar():
         try:
             saved = json.loads(await ui.run_javascript(
@@ -315,6 +331,7 @@ def setup_sidebar(ctx):
             ctx.domains_switch.enable()
 
     ui.timer(0.01, lambda: protect(restore_sidebar), once=True)
+    ui.timer(0.01, lambda: protect(restore_notifications), once=True)
 
     if ctx.providers_button is not None:
         ctx.providers_button.on_click(lambda: protect(lambda: open_dialog(ctx.provider_dialog)))
