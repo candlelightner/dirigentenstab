@@ -2602,6 +2602,11 @@ async def test_browser_message_actions_copy_retry_edit_and_code_copy(browser_app
         await playwright.expect(humans).to_have_count(1)
         await playwright.expect(page.locator('.msg-time').first).to_have_text(re.compile('just now|min ago'))
         assert await page.locator('.msg-time').first.get_attribute('title')
+        # The action row lives in the same bubble (one text block) and stays compact.
+        assert await page.locator('.messages .q-message').evaluate_all(
+            'els => els.every(el => el.querySelectorAll(".q-message-text").length === 1)')
+        assert await page.locator('.messages .msg-actions').evaluate_all('els => els.every(el => el.offsetHeight <= 22)')
+        await page.wait_for_function("[...document.querySelectorAll('.msg-time')].every(el => el.textContent)")
         # Edit exists on the last human message only; Retry on the last agent reply only.
         await playwright.expect(page.get_by_role('button', name='Edit message', exact=True)).to_have_count(1)
         await playwright.expect(page.get_by_role('button', name='Retry reply', exact=True)).to_have_count(1)
