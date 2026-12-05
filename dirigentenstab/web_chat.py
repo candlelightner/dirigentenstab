@@ -424,13 +424,14 @@ def setup_chat(ctx):
                     ui.label(content[:65536]).classes('whitespace-pre-wrap font-mono text-xs break-all')
             else:
                 with ui.chat_message(name='You' if kind == 'human' else 'Agent', sent=kind == 'human').classes(
-                        'w-full max-w-full'):
+                        'w-full max-w-full') as chat:
                     if kind == 'agent':
                         element = ui.markdown(content, extras=['tables', 'fenced-code-blocks'], sanitize=True).classes(
                             'markdown w-full')
                     else:
                         element = ui.label(content).classes('whitespace-pre-wrap break-words')
-                    with ui.row().classes('msg-actions items-center gap-0 no-wrap'):
+                    # The stamp slot renders inside the same bubble as one trailing line.
+                    with chat.add_slot('stamp'), ui.row().classes('msg-actions items-center gap-0 no-wrap'):
                         element.time = ui.label().classes('msg-time text-xs').props(f'data-ts="{stamp or ""}"')
                         element.copy = ui.button(icon='content_copy', color=None).props(
                             'flat dense round size=xs aria-label="Copy message"').on(
@@ -753,6 +754,7 @@ def setup_chat(ctx):
                 f'requestAnimationFrame(() => {{ const c = getHtmlElement({ctx.transcript_scroll.id})'
                 f'?.querySelector(".q-scrollarea__container"); if (c) c.scrollTop = {offset}; }})'
             )
+        ui.run_javascript('setTimeout(() => window.dsSweep?.(), 50)')  # fill new times and code-copy buttons now
         state['activity_token'] = None
     ctx.render_history = render_history
 

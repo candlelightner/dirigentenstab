@@ -242,8 +242,8 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
             button,.q-btn{min-height:44px}
             .dashboard-mobile{display:none;min-height:44px}
             @media(max-width:900px){.dashboard-header{display:none}.dashboard-mobile{display:flex;align-items:center}}
-            .msg-actions{min-height:24px;color:#78716c}
-            .msg-actions .q-btn{min-height:24px;color:#78716c}
+            .msg-actions{height:18px;color:#78716c;font-size:12px;line-height:18px}
+            .msg-actions .q-btn{min-height:18px;height:18px;width:18px;color:#78716c}
             .msg-actions .msg-time{margin-right:4px}
             @media(hover:hover){.msg-actions .q-btn{opacity:0}.q-message:hover .msg-actions .q-btn,.msg-actions .q-btn:focus-visible{opacity:1}}
             @media(hover:none){.msg-actions .q-btn{opacity:.6}}
@@ -271,7 +271,7 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
                         b.setAttribute('aria-label', 'Copy code'); b.innerHTML = '<i class="q-icon material-icons">content_copy</i>';
                         b.onclick = () => navigator.clipboard.writeText(pre.querySelector('code')?.textContent ?? pre.textContent);
                         pre.appendChild(b); } };
-                setInterval(sweep, 2000); })();
+                setInterval(sweep, 2000); window.dsSweep = sweep; })();
         </script>""")
         # Resize the bounded workspace with the mobile visual viewport (including the virtual keyboard).
         ui.add_body_html("""<script>
