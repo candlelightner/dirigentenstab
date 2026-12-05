@@ -2,6 +2,7 @@ import base64
 import binascii
 import json
 import math
+import time
 
 from nicegui import ui
 
@@ -61,6 +62,9 @@ def setup_admin_dialogs(ctx):
             ui.label('Goal: ' + row['description']).classes('w-full whitespace-pre-wrap break-words font-semibold')
             ui.label('Permission needed: ' + row['reason']).classes('w-full whitespace-pre-wrap break-words text-sm')
             ui.label(row['command']).classes('w-full font-mono font-semibold break-all')
+            if row['conversation_id']:
+                ui.button('Open conversation', on_click=lambda: protect(lambda: open_request_conversation(row))).props(
+                    'outline no-caps')
             params = dict(row['params'])
             userdata = params.get('userdata')
             if isinstance(userdata, str):
@@ -85,6 +89,11 @@ def setup_admin_dialogs(ctx):
                 ui.label(json.dumps(row['result'], indent=2, ensure_ascii=False)).classes(
                     'w-full whitespace-pre-wrap break-all text-xs')
 
+    async def open_request_conversation(row):
+        escalation_detail_dialog.close()
+        escalation_dialog.close()
+        await ctx.open_conversation(row['agent_id'], row['conversation_id'])
+
     async def open_escalation_detail(request_id):
         nonlocal detail_request_id, detail_plan
         await ctx.refresh_escalations(await actor())
@@ -108,8 +117,12 @@ def setup_admin_dialogs(ctx):
                             'flat no-caps aria-haspopup="dialog"').classes(
                                 'escalation-summary w-full min-w-0 p-3 border rounded'):
                     with ui.column().classes('w-full min-w-0 gap-1'):
-                        ui.label('Dismissed' if row['status'] == 'deferred' else row['status'].capitalize()).classes(
-                            'text-xs text-left text-stone-600')
+                        age = max(0, int(time.time() - row['created'])) // 60
+                        ui.label(' · '.join((
+                            'Dismissed' if row['status'] == 'deferred' else row['status'].capitalize(),
+                            agents.get(row['agent_id'], {}).get('name', row['agent_id']), row['command'],
+                            f'{age}m ago' if age < 60 else f'{age // 60}h ago' if age < 1440 else f'{age // 1440}d ago'))).classes(
+                                'w-full text-xs text-left text-stone-600 break-all')
                         ui.label(row['description']).classes('w-full truncate text-left text-base font-bold')
                         ui.label(row['reason']).classes('w-full truncate text-left text-sm text-stone-600')
         render_escalation_detail()
@@ -120,6 +133,8 @@ def setup_admin_dialogs(ctx):
         rows = await service.list_escalation_requests(current)
         count = sum(row['status'] == 'pending' for row in rows)
         ctx.escalation_button.props(f'aria-label="Escalation requests: {count} pending"')
+        ctx.escalation_badge.set_text(str(count))
+        ctx.escalation_badge.set_visibility(bool(count))
         ctx.escalation_button.classes(add='pending' if count else '', remove='' if count else 'pending')
         if rows != ctx.escalation_rows:
             ctx.escalation_rows = rows

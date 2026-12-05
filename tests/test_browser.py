@@ -1826,6 +1826,44 @@ async def test_browser_escalation_notice_sits_at_request_and_waiting_is_not_thin
         await browser.close()
 
 
+async def test_browser_escalation_badge_counts_pending_and_opens_conversation(browser_app):
+    url, state = browser_app
+    from dirigentenstab.store import Store
+
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 390, 'height': 844})
+        await login(page, url)
+        await select_agent(page, 'Research Admin')
+        await page.get_by_label('Message', exact=True).fill('Inspect resources')
+        await page.get_by_role('button', name='Send', exact=True).click()
+        await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).wait_for()
+        store = Store(str(state / 'browser.db'), str(state / 'master'))
+        conversation = store.one('SELECT * FROM conversations ORDER BY created DESC')
+        run = store.one('SELECT * FROM chat_runs WHERE conversation_id=?', (conversation['id'],))
+        badge = page.locator('.escalation-requests .q-badge')
+        assert not await badge.is_visible()
+        now = int(time.time())
+        store.execute('INSERT INTO escalation_requests (id,agent_id,conversation_id,run_id,call_id,human_id,command,description,'
+                      "reason,params,status,created,updated) VALUES('inbox-1','research',?,?,'other',?,'listVolumes','Inbox goal',"
+                      "'Inbox reason',?,'pending',?,?)", (conversation['id'], run['id'], conversation['human_id'], store.seal({}), now - 120, now))
+        await playwright.expect(badge).to_have_text('1')
+        await page.goto(url)
+        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await playwright.expect(badge).to_have_text('1')
+        await page.get_by_role('button', name='Escalation requests: 1 pending', exact=True).click()
+        summary = page.get_by_role('dialog').locator('.escalation-summary').first
+        await playwright.expect(summary).to_contain_text('Research Admin')
+        await playwright.expect(summary).to_contain_text('listVolumes')
+        await playwright.expect(summary).to_contain_text('2m ago')
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await summary.click()
+        await page.get_by_role('button', name='Open conversation', exact=True).click()
+        await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
+        await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).wait_for()
+        await browser.close()
+
+
 @pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
 async def test_browser_reload_restores_open_agent_vm_mode_and_skill(browser_app, width, height):
     url, state = browser_app

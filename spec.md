@@ -115,8 +115,9 @@ account or registration system; roles come solely from CloudStack.
   shows only a centered informational note. The top-right icon opens a compact
   list with the goal and reason on two ellipsized lines; selecting a request opens
   a separate full-text popup with the exact command and parameters. Approve and
-  Dismiss controls appear only in that detail popup. Pending requests pulse
-  orange/red; the idle icon is gray.
+  Dismiss controls appear only in that detail popup. Each row also names the agent, command and age; the detail popup has an
+  "Open conversation" button that jumps to the originating agent and conversation. Pending requests pulse
+  orange/red with a badge showing their count (hidden at zero); the idle icon is gray.
 
 ## Autonomous execution and conversations
 
