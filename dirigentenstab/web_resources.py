@@ -71,19 +71,35 @@ def build_resources(ctx):
                 if threshold is not None:
                     ui.element('div').classes('absolute bg-stone-900').style(f'top:-2px;height:10px;width:2px;left:{threshold:.0f}%')
 
-    def render():
+    shown = {}
+
+    def render(force=False):
         status = ctx.service.platform_status() if platform else None
-        panel.props(f'caption="{summary_line(status) if status and not status["stale"] and not panel.value else ""}"')
+        caption = summary_line(status) if status and not status['stale'] and not panel.value else ''
+        if shown.get('caption') != caption:
+            shown['caption'] = caption
+            panel.props(f'caption="{caption}"')
+        if not panel.value:
+            return
+        agent = ctx.agents.get(state.get('agent'))
+        domain = next((d for d in state.get('data', {}).get('domains', []) if agent and d['id'] == agent['domain_id']), None)
+        # Rebuild only when something shown changed; relative times change at most once a minute.
+        signature = json.dumps([{k: v for k, v in (status or {}).items() if k != 'updated'}, int(time.time() // 60),
+                                domain and [domain['name'], domain_usage(domain)]], sort_keys=True, default=str)
+        if not force and shown.get('signature') == signature:
+            return
+        shown['signature'] = signature
         body.clear()
-        domain = next((d for d in state.get('data', {}).get('domains', [])
-                       if (agent := ctx.agents.get(state.get('agent'))) and d['id'] == agent['domain_id']), None)
         with body:
             if status:
                 platform_section(status)
             if domain:
                 ui.label(f"Domain {domain['name']}").classes('text-xs font-semibold mt-1')
                 for label, used, limit, pct in domain_usage(domain):
-                    bar(label, pct, None, f'{used} of {limit}') if limit else ui.label(f'{label} {used}').classes('text-xs')
+                    if limit:
+                        bar(label, pct, None, f'{used} of {limit}')
+                    else:
+                        ui.label(f'{label} {used}').classes('text-xs')
 
     def platform_section(status):
         now = time.time()
@@ -114,9 +130,10 @@ def build_resources(ctx):
         try:
             panel.set_value(await ui.run_javascript(f'try {{ return localStorage.getItem({key}) === "open" }} catch (_) {{ return false }}') is True)
         finally:
-            panel.on_value_change(lambda e: (render(), ui.run_javascript(
+            render(True)
+            panel.on_value_change(lambda e: (render(True), ui.run_javascript(
                 f'try {{ localStorage.setItem({key}, {json.dumps("open" if e.value else "closed")}) }} catch (_) {{}}')))
-    ctx.refresh_resources = render
+    ctx.refresh_resources = lambda: render(True)
     ui.timer(0.01, restore, once=True)
     ui.timer(5.0, render)
     render()
