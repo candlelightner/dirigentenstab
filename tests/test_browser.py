@@ -1816,7 +1816,7 @@ async def test_browser_escalation_notice_sits_at_request_and_waiting_is_not_thin
         notice = page.get_by_text('Escalation approved', exact=True)
         await notice.wait_for()
         order = await page.evaluate("""() => [...document.querySelectorAll('.messages .q-expansion-item, .messages [role=status], .messages .q-message')]
-            .map(el => el.textContent.trim())""")
+            .map(el => { const copy = el.cloneNode(true); copy.querySelectorAll('.msg-actions').forEach(a => a.remove()); return copy.textContent.trim(); })""")
         assert order.index('Escalation approved') == len(order) - 2 and order[-1].endswith('The research VM is running.'), order
         store.execute("UPDATE chat_runs SET status='running' WHERE id=?", (run['id'],))
         await page.get_by_text('Waiting for your decision on an escalation request', exact=True).wait_for()
