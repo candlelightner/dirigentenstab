@@ -18,37 +18,49 @@ playwright = pytest.importorskip('playwright.async_api', reason='Browser job ins
 pytestmark = pytest.mark.browser
 
 
-@pytest.fixture
-def browser_app(tmp_path):
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        port = sock.getsockname()[1]
+def start_fixture(tmp_path):
+    """Start the fixture on a free port. A port freed by bind(0) can be taken by another xdist worker before the
+    server binds it, so retry on a new port when the server dies with 'address already in use'."""
     project = Path(__file__).resolve().parent.parent
-    log = (tmp_path / 'browser-server.log').open('w')
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith(('PYTEST_', 'NICEGUI_'))}
-    process = subprocess.Popen(
-        [sys.executable, str(project / 'scripts/browser_fixture.py'), '--state-dir', str(tmp_path), '--port', str(port)],
-        cwd=project, env={**environment, 'DIRIGENTENSTAB_BROWSER_FIXTURE': '1',
-                          'PYTHONPATH': str(project)}, stdout=log, stderr=subprocess.STDOUT,
-    )
-    url = f'https://localhost:{port}'
-    started = time.monotonic()
-    last_error = None
-    try:
+    for attempt in range(5):
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        log = (tmp_path / 'browser-server.log').open('w')
+        process = subprocess.Popen(
+            [sys.executable, str(project / 'scripts/browser_fixture.py'), '--state-dir', str(tmp_path), '--port', str(port)],
+            cwd=project, env={**environment, 'DIRIGENTENSTAB_BROWSER_FIXTURE': '1',
+                              'PYTHONPATH': str(project)}, stdout=log, stderr=subprocess.STDOUT,
+        )
+        url = f'https://localhost:{port}'
+        started = time.monotonic()
+        last_error = None
         # Imports, migrations and TLS setup can exceed 12 seconds on shared CI storage.
         while time.monotonic() - started < 30:
             if process.poll() is not None:
-                pytest.fail('Browser fixture failed to start:\n' + (tmp_path / 'browser-server.log').read_text())
+                text = (tmp_path / 'browser-server.log').read_text()
+                if 'address already in use' in text.lower() and attempt < 4:
+                    break
+                pytest.fail('Browser fixture failed to start:\n' + text)
             try:
                 with urllib.request.urlopen(url + '/healthz', context=ssl._create_unverified_context(), timeout=1):
-                    break
+                    return process, log, url
             except (OSError, urllib.error.URLError) as exc:
                 last_error = repr(exc)
                 time.sleep(0.1)
         else:
+            process.kill()
             pytest.fail(f'Browser fixture did not become ready after {time.monotonic() - started:.1f}s; '
                         f'last health probe: {last_error}\n' + (tmp_path / 'browser-server.log').read_text())
+        log.close()
+
+
+@pytest.fixture
+def browser_app(tmp_path):
+    process, log, url = start_fixture(tmp_path)
+    try:
         yield url, tmp_path
     finally:
         process.terminate()
@@ -129,6 +141,24 @@ def conversation_name(title):
     return re.compile(r'(^|\s)' + re.escape(title) + r'( · Pinned)? · [^·]+$')
 
 
+async def click_settled(locator):
+    """Click once the element has stopped moving inside the viewport. Drawer and dialog transitions can leave an
+    otherwise visible, stable-looking element offscreen or under a fading overlay, which makes click() retry until
+    it times out."""
+    page = locator.page
+    await locator.wait_for()
+    box = None
+    for _ in range(50):
+        await locator.scroll_into_view_if_needed()
+        prev, box = box, await locator.bounding_box()
+        size = page.viewport_size
+        if box and prev == box and box['x'] >= 0 and box['y'] >= 0 \
+                and box['x'] + box['width'] <= size['width'] and box['y'] + box['height'] <= size['height']:
+            break
+        await page.wait_for_timeout(50)
+    await locator.click()
+
+
 async def open_sidebar(page):
     """Open the agent drawer unless it is open. Wait for Quasar's show-if-above transition first: a drawer that is
     mid-close still counts as visible, so deciding early skipped the click and left it offscreen."""
@@ -140,7 +170,7 @@ async def open_sidebar(page):
             break
         await page.wait_for_timeout(100)
     if not await search.is_visible():
-        await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
+        await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
     await search.wait_for()
 
 
@@ -2314,14 +2344,14 @@ async def test_browser_agent_mcp_export_key_is_shown_once_with_snippets_and_revo
 
 async def open_platform_settings(page):
     await open_sidebar(page)
-    await page.get_by_role('button', name='Settings', exact=True).click()
-    await page.get_by_role('button', name='Platform settings', exact=True).click()
+    await click_settled(page.get_by_role('button', name='Settings', exact=True))
+    await click_settled(page.get_by_role('button', name='Platform settings', exact=True))
 
 
 async def choose_shell_host(page):
     await open_platform_settings(page)
-    await page.get_by_label('Agent shell host', exact=True).click()
-    await page.get_by_role('option', name='agent-shell-host', exact=True).click()
+    await click_settled(page.get_by_label('Agent shell host', exact=True))
+    await click_settled(page.get_by_role('option', name='agent-shell-host', exact=True))
     await page.get_by_role('button', name='Save', exact=True).click()
     await page.get_by_role('dialog').wait_for(state='hidden')
     close = page.get_by_role('button', name='Close agent hierarchy', exact=True)

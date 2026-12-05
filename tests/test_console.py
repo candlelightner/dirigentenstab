@@ -318,10 +318,12 @@ def test_console_session_end_is_logged_without_ticket(setup, monkeypatch, caplog
             ws.send_bytes(b'12345')
             assert ws.receive_bytes() == b'12345'
         assert closed.wait(timeout=2)
-    for _ in range(100):
-        if any('session ended' in r.message for r in caplog.records):
-            break
-        time.sleep(0.02)
+        # Leaving TestClient cancels the proxy handler: wait for its log line (and its cleanup) while it still runs.
+        for _ in range(100):
+            if any('session ended' in r.message for r in caplog.records):
+                break
+            time.sleep(0.02)
+        time.sleep(0.1)
     lines = [r.getMessage() for r in caplog.records if 'session ended' in r.message]
     assert len(lines) == 1 and 'client-closed' in lines[0]
     assert [r.levelname for r in caplog.records if 'session ended' in r.message] == ['INFO'] and '5 B up, 5 B down' in lines[0]
