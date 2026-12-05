@@ -196,12 +196,37 @@ margin-top:1.5rem;color:#78716c}[role=alert]{color:#b91c1c}</style></head><body>
             button,.q-btn{min-height:44px}
             .dashboard-mobile{display:none;min-height:44px}
             @media(max-width:900px){.dashboard-header{display:none}.dashboard-mobile{display:flex;align-items:center}}
+            .msg-actions{min-height:24px;color:#78716c}
+            .msg-actions .q-btn{min-height:24px;color:#78716c}
+            .msg-actions .msg-time{margin-right:4px}
+            @media(hover:hover){.msg-actions .q-btn{opacity:0}.q-message:hover .msg-actions .q-btn,.msg-actions .q-btn:focus-visible{opacity:1}}
+            @media(hover:none){.msg-actions .q-btn{opacity:.6}}
+            .markdown pre{position:relative}
+            .code-copy{position:absolute;top:4px;right:4px;min-height:0;padding:2px;border:0;border-radius:4px;background:#e7e5e4;color:#57534e;cursor:pointer;line-height:1;opacity:.6}
+            .code-copy:hover,.code-copy:focus-visible{opacity:1}
+            .code-copy .q-icon{font-size:16px}
             @media(max-width:600px){.workspace{padding:6px;gap:6px}
             .brand-user{display:none}.q-header{padding:8px!important}.nicegui-content{height:calc(var(--viewport-height,100dvh) - 61px)}
             .q-message-name{font-size:12px}.q-message{margin-bottom:6px}}
         """)
         ui.add_body_html(IMAGE_HELPER_JS)
         ui.add_body_html(DRAFT_JS)
+        # Code-block copy buttons and relative message times (absolute time as tooltip).
+        ui.add_body_html("""<script>
+            (() => { const ago = ts => { const s = Math.max(0, (Date.now() - Date.parse(ts)) / 1000);
+                    return s < 60 ? 'just now' : s < 3600 ? Math.floor(s / 60) + ' min ago' : s < 86400 ? Math.floor(s / 3600) + ' h ago'
+                        : new Date(ts).toLocaleDateString(); };
+                const sweep = () => { for (const el of document.querySelectorAll('.messages .msg-time[data-ts]')) {
+                        if (!el.dataset.ts || isNaN(Date.parse(el.dataset.ts))) continue;
+                        el.textContent = ago(el.dataset.ts); el.title = new Date(el.dataset.ts).toLocaleString(); }
+                    for (const pre of document.querySelectorAll('.messages .markdown pre')) {
+                        if (pre.querySelector('.code-copy')) continue;
+                        const b = document.createElement('button'); b.type = 'button'; b.className = 'code-copy';
+                        b.setAttribute('aria-label', 'Copy code'); b.innerHTML = '<i class="q-icon material-icons">content_copy</i>';
+                        b.onclick = () => navigator.clipboard.writeText(pre.querySelector('code')?.textContent ?? pre.textContent);
+                        pre.appendChild(b); } };
+                setInterval(sweep, 2000); })();
+        </script>""")
         # Resize the bounded workspace with the mobile visual viewport (including the virtual keyboard).
         ui.add_body_html("""<script>
             (() => { const fit = () => { const el=document.querySelector('.workspace');

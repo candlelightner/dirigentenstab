@@ -75,8 +75,10 @@ def pause_reason(*sources):
 URLSAFE_TO_STANDARD = str.maketrans('-_', '+/')  # saved binary payloads are URL-safe base64; data URLs need the standard alphabet
 
 
-def history_parts(history):
-    """Keep chronological messages and correlated tools, including pre-v0.1.3 histories."""
+def history_parts(history, stamps=None):
+    """Keep chronological messages and correlated tools, including pre-v0.1.3 histories.
+
+    When `stamps` is a list, the stored ISO timestamp (or None) of each human/agent item is appended in order."""
     saved = {(e['type'], e.get('call_id')): e for run in history.get('runs', []) for e in run['events']
              if e['type'] in {'tool_call', 'tool_result'}}
     emitted = set()
@@ -99,6 +101,8 @@ def history_parts(history):
                 if kind == 'text':
                     text = thinking.visible_text(text)
                 if text or kind == 'user-prompt' and not images:
+                    if stamps is not None:
+                        stamps.append(part.get('timestamp') if kind == 'user-prompt' else message.get('timestamp'))
                     yield 'human' if kind == 'user-prompt' else 'agent', text
                 if images:
                     yield 'images', images
@@ -114,12 +118,16 @@ def history_parts(history):
                 yield 'activity', event
                 if kind == 'tool-call' and (part.get('tool_name') == 'pause_work' or event.get('name') == 'pause_work'):
                     if reason := pause_reason(part.get('args'), event.get('content')):
+                        if stamps is not None:
+                            stamps.append(message.get('timestamp'))
                         yield 'agent', reason
     for key, event in saved.items():
         if key not in emitted:
             yield 'activity', event
             if event.get('type') == 'tool_call' and event.get('name') == 'pause_work':
                 if reason := pause_reason(event.get('content')):
+                    if stamps is not None:
+                        stamps.append(None)
                     yield 'agent', reason
 
 
@@ -380,7 +388,12 @@ def setup_chat(ctx):
         dialog.on('hide', dialog.delete)
         dialog.open()
 
-    def message(kind, content):
+    def edit(text):
+        # Fill the composer; the input event lets the draft saver store it like typed text.
+        ctx.prompt.set_value(text)
+        ui.run_javascript('const t = document.querySelector(".composer textarea"); if (t) { t.focus(); t.dispatchEvent(new Event("input", {bubbles: true})); }')
+
+    def message(kind, content, stamp=None):
         with ctx.transcript:
             if kind == 'notice':
                 return ui.label(content).classes('w-full text-center text-sm text-stone-500').props('role=status')
@@ -399,10 +412,23 @@ def setup_chat(ctx):
                 with ui.chat_message(name='You' if kind == 'human' else 'Agent', sent=kind == 'human').classes(
                         'w-full max-w-full'):
                     if kind == 'agent':
-                        return ui.markdown(content, extras=['tables', 'fenced-code-blocks'], sanitize=True).classes(
+                        element = ui.markdown(content, extras=['tables', 'fenced-code-blocks'], sanitize=True).classes(
                             'markdown w-full')
                     else:
-                        return ui.label(content).classes('whitespace-pre-wrap break-words')
+                        element = ui.label(content).classes('whitespace-pre-wrap break-words')
+                    with ui.row().classes('msg-actions items-center gap-0 no-wrap'):
+                        element.time = ui.label().classes('msg-time text-xs').props(f'data-ts="{stamp or ""}"')
+                        element.copy = ui.button(icon='content_copy', color=None).props(
+                            'flat dense round size=xs aria-label="Copy message"').on(
+                            'click', js_handler='(e) => navigator.clipboard.writeText(e.currentTarget.dataset.raw)')
+                        element.copy._props['data-raw'] = content
+                        if kind == 'human':
+                            element.edit = ui.button(icon='edit', color=None, on_click=lambda: edit(element.copy._props['data-raw'])).props(
+                                'flat dense round size=xs aria-label="Edit message"')
+                        else:
+                            element.retry = ui.button(icon='refresh', color=None, on_click=lambda: protect(
+                                lambda: send(element.retry_text))).props('flat dense round size=xs aria-label="Retry reply"')
+                    return element
 
     def reset_run_details():
         ctx.conversation_card.props(remove='data-operation-id')
@@ -631,9 +657,11 @@ def setup_chat(ctx):
         requests = service.store.all(
             'SELECT id,run_id,call_id,status FROM escalation_requests WHERE conversation_id=? ORDER BY created',
             (restored['id'],))
-        parts, keys, count = [], [], 0
-        for kind, content, key in with_escalation_notices(history_parts(restored), requests):
+        parts, keys, count, times, stamps = [], [], 0, [], []
+        stamped = iter(stamps)
+        for kind, content, key in with_escalation_notices(history_parts(restored, stamps), requests):
             parts.append((kind, content))
+            times.append(next(stamped) if kind in ('human', 'agent') else None)
             if kind == 'activity':
                 key = (kind, content.get('type'), content.get('operation_id'), content.get('call_id'))
             elif not key:
@@ -653,7 +681,7 @@ def setup_chat(ctx):
             tool_cards.clear()
             rendered_parts.clear()
         rendered_conversation = restored['id']
-        for index, ((kind, content), key) in enumerate(zip(parts, keys, strict=True)):
+        for index, ((kind, content), key, stamp) in enumerate(zip(parts, keys, times, strict=True)):
             if index < len(rendered_parts):
                 _, previous, element = rendered_parts[index]
                 if previous == content:
@@ -664,14 +692,26 @@ def setup_chat(ctx):
                     element.set_content(content)
                 else:
                     element.set_text(content)
+                if kind in ('human', 'agent'):
+                    element.copy._props['data-raw'] = content
+                    element.copy.update()
                 rendered_parts[index] = (key, content, element)
             else:
-                element = activity(content) if kind == 'activity' else message(kind, content)
+                element = activity(content) if kind == 'activity' else message(kind, content, stamp)
                 rendered_parts.append((key, content, element))
             if index % 20 == 0:
                 await asyncio.sleep(0)
                 if client.is_deleted or generation != render_generation or state['conversation'] != restored['id']:
                     return
+        # Edit only on the last human message, Retry only on the last message when it is an agent reply.
+        spoken = [(part[0], part[2]) for part in rendered_parts if part[0][0] in ('human', 'agent')]
+        for position, (key, element) in enumerate(spoken):
+            if key[0] == 'human':
+                element.edit.set_visibility(all(k[0] != 'human' for k, _ in spoken[position + 1:]))
+            else:
+                last = position == len(spoken) - 1
+                element.retry_text = next((e.copy._props['data-raw'] for k, e in reversed(spoken[:position]) if k[0] == 'human'), '')
+                element.retry.set_visibility(last and bool(element.retry_text))
         if ctx.autoscroll.value:
             ui.run_javascript(
                 f'requestAnimationFrame(() => {{ const c = getHtmlElement({ctx.transcript_scroll.id})'
@@ -833,9 +873,9 @@ def setup_chat(ctx):
             ctx.stop_button.enable()
     ctx.stop_agent = stop_agent
 
-    async def send():
-        text = (ctx.prompt.value or '').strip()
-        images = list(state['attachments'].get((state['agent'], state['conversation']), []))
+    async def send(retry_text=None):
+        text = (retry_text if retry_text is not None else ctx.prompt.value or '').strip()
+        images = [] if retry_text is not None else list(state['attachments'].get((state['agent'], state['conversation']), []))
         if state['submitting'] or not state['agent'] or not (text or images):
             return
         state['submitting'] = True
@@ -846,11 +886,13 @@ def setup_chat(ctx):
             await service.authorize(current, agent_id)
             result = await runtime.submit(current, agent_id, conversation_id, text,
                                           images=[(i['media_type'], i['data']) for i in images])
-            state['attachments'].pop((agent_id, conversation_id), None)
+            if retry_text is None:
+                state['attachments'].pop((agent_id, conversation_id), None)
             if state['agent'] == agent_id and state['conversation'] == conversation_id:
-                ctx.prompt.set_value('')
-                state['drafts'].pop((agent_id, conversation_id), None)
-                ui.run_javascript(f'dsDraft.clear({json.dumps(draft_key(conversation_id))})')
+                if retry_text is None:
+                    ctx.prompt.set_value('')
+                    state['drafts'].pop((agent_id, conversation_id), None)
+                    ui.run_javascript(f'dsDraft.clear({json.dumps(draft_key(conversation_id))})')
                 remember_conversation(result['conversation_id'])
                 state['conversation'] = result['conversation_id']
                 state['activity_token'] = None

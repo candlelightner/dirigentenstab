@@ -155,6 +155,14 @@ account or registration system; roles come solely from CloudStack.
   agent for a new conversation), saved about 500 ms after typing stops, restored when the
   conversation or agent opens, and cleared on send. Text only (image attachments are not kept), at
   most 64 KiB, drafts older than 30 days are dropped, and storage failures are ignored.
+- Each human and agent message shows a small quiet action row (visible on hover on desktop, always
+  subtly visible on touch; reserved height, so no layout shift): a relative time from the stored
+  message timestamp (absolute local time as tooltip), **Copy** (raw text/markdown), **Edit** on the
+  last human message only and **Retry** on the last message only when it is an agent reply. Edit only
+  puts the text into the composer; the owner sends it normally (existing interrupt-by-sending path,
+  history is not rewritten). Retry re-sends the preceding human message's text through that same
+  send path (it appends a new human message; images are not re-sent) without touching the composer
+  draft. Fenced code blocks get a copy button.
 - Chat messages may carry images: an icon-only **Attach image** button, pasting an image into the
   message field (text paste is unchanged) or dropping files on the composer queues PNG, JPEG, GIF
   or WebP files as removable thumbnail chips, kept per draft and cleared after a successful send.

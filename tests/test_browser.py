@@ -1816,7 +1816,7 @@ async def test_browser_escalation_notice_sits_at_request_and_waiting_is_not_thin
         notice = page.get_by_text('Escalation approved', exact=True)
         await notice.wait_for()
         order = await page.evaluate("""() => [...document.querySelectorAll('.messages .q-expansion-item, .messages [role=status], .messages .q-message')]
-            .map(el => el.textContent.trim())""")
+            .map(el => { const copy = el.cloneNode(true); copy.querySelectorAll('.msg-actions').forEach(a => a.remove()); return copy.textContent.trim(); })""")
         assert order.index('Escalation approved') == len(order) - 2 and order[-1].endswith('The research VM is running.'), order
         store.execute("UPDATE chat_runs SET status='running' WHERE id=?", (run['id'],))
         await page.get_by_text('Waiting for your decision on an escalation request', exact=True).wait_for()
@@ -2483,4 +2483,50 @@ async def test_browser_desktop_notification_fires_on_run_completion_while_hidden
         await page.wait_for_function('/^\\(1\\) /.test(document.title)')
         await page.wait_for_timeout(2500)
         assert await page.evaluate('window.__notes.length') == 1
+
+@pytest.mark.parametrize('size', [{'width': 1440, 'height': 900}, {'width': 390, 'height': 844}])
+async def test_browser_message_actions_copy_retry_edit_and_code_copy(browser_app, size):
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport=size,
+                                            permissions=['clipboard-read', 'clipboard-write'])
+        page = await context.new_page()
+        await login(page, url)
+        message = page.get_by_label('Message', exact=True)
+        await message.fill('markdown stress')
+        await page.get_by_role('button', name='Send', exact=True).click()
+        await page.locator('.markdown table').wait_for()
+        humans = page.locator('.messages .q-message-sent')
+        agents = page.locator('.messages .q-message:not(.q-message-sent)')
+        await playwright.expect(humans).to_have_count(1)
+        await playwright.expect(page.locator('.msg-time').first).to_have_text(re.compile('just now|min ago'))
+        assert await page.locator('.msg-time').first.get_attribute('title')
+        # Edit exists on the last human message only; Retry on the last agent reply only.
+        await playwright.expect(page.get_by_role('button', name='Edit message', exact=True)).to_have_count(1)
+        await playwright.expect(page.get_by_role('button', name='Retry reply', exact=True)).to_have_count(1)
+        assert await page.locator('.markdown pre .code-copy').evaluate('el => getComputedStyle(el).position') == 'absolute'
+        if size['width'] > 900:  # hover-capable desktop: action buttons stay hidden until hover
+            await page.mouse.move(0, 0)
+            assert await humans.first.get_by_role('button', name='Copy message').evaluate('el => getComputedStyle(el).opacity') == '0'
+        await humans.first.hover()
+        await humans.first.get_by_role('button', name='Copy message').click()
+        assert await page.evaluate('navigator.clipboard.readText()') == 'markdown stress'
+        await page.locator('.markdown pre').hover()
+        await page.locator('.markdown pre .code-copy').click()
+        assert await page.evaluate('navigator.clipboard.readText()') == await page.locator('.markdown pre code').text_content()
+        await agents.last.hover()
+        await agents.last.get_by_role('button', name='Copy message').click()
+        assert '## Infrastructure report' in await page.evaluate('navigator.clipboard.readText()')
+        await page.get_by_role('button', name='Edit message', exact=True).click()
+        await playwright.expect(message).to_have_value('markdown stress')
+        await page.wait_for_function("Object.keys(localStorage).some(k => k.startsWith('dirigentenstab.draft.'))")
+        await message.fill('')
+        await page.get_by_role('button', name='Retry reply', exact=True).click()
+        await playwright.expect(humans).to_have_count(2)
+        await playwright.expect(agents).to_have_count(2)
+        await playwright.expect(page.get_by_role('button', name='Retry reply', exact=True)).to_have_count(1)
+        await playwright.expect(page.get_by_role('button', name='Edit message', exact=True)).to_have_count(1)
+        assert await page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        assert await page.locator('.messages .q-scrollarea__container').evaluate('el => el.scrollWidth <= el.clientWidth')
         await browser.close()
