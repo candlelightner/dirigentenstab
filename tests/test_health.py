@@ -142,3 +142,33 @@ def test_metrics_omit_capacity_when_status_missing_or_stale(env):
     assert 'allocated_percent' not in c.get('/metrics', headers=auth).text
     (tmp / 'status.json').write_text(json.dumps({'updated': time.time() - 1000, 'capacity': {'cpu_allocated_pct': 1}}))
     assert 'allocated_percent' not in c.get('/metrics', headers=auth).text
+
+
+def test_provider_usage_windows_latency_and_categories():
+    now = 1_000_000.0
+    def req(age, d, err=None):
+        return {'type': 'model_request', 'started': now - age, 'duration': d,
+                'input_tokens': 10, 'output_tokens': 5, **({'error': err} if err else {})}
+    runs = [{'provider_id': 'p1', 'status': 'failed', 'category': 'timeout', 'updated': now - 60,
+             'events': [req(60, 1.0), req(100, 3.0, 'ReadTimeout'), {'type': 'tool_result'}]},
+            {'provider_id': 'p1', 'status': 'completed', 'category': None, 'updated': now - 3 * 86400,
+             'events': [req(3 * 86400, 2.0)]}]
+    stats = health.provider_usage(runs, now)['p1']
+    day, week = stats['24 h'], stats['7 d']
+    assert (day['requests'], day['errors'], day['median'], day['input'], day['output']) == (2, 1, 2.0, 20, 10)
+    assert dict(day['categories']) == {'timeout': 1} and week['requests'] == 3 and week['p95'] == 3.0
+    rows = health.usage_rows(stats)
+    assert rows[0].startswith('24 h: 2 requests · 1 errors (50.0%)') and 'failed runs: timeout 1' in rows[0]
+    assert health.usage_rows(None) == ['24 h: no model requests', '7 d: no model requests']
+
+
+def test_load_provider_usage_bounds_to_seven_days(env):
+    store, _, _ = env
+    now = time.time()
+    for rid, age in (('new', 60), ('old', 8 * 86400)):
+        events = store.seal([{'type': 'model_request', 'started': now - age, 'duration': 1.0}])
+        with store.connect() as conn:
+            conn.execute('PRAGMA foreign_keys=OFF')
+            conn.execute("INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) VALUES(?,?,?,?,?,?,?)",
+                         (rid, 'c', 'completed', 'a1', now - age, now - age, events))
+    assert health.load_provider_usage(store, now)['p1']['7 d']['requests'] == 1
