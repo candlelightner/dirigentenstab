@@ -203,6 +203,7 @@ def build_sidebar(ctx):
                         ctx.autoscroll = ui.switch('Chat autoscroll',
                             value=not ctx.autoscroll_setting or ctx.autoscroll_setting['value'] != 'false',
                             on_change=lambda: protect(ctx.save_autoscroll)).mark('chat_autoscroll')
+                        ctx.theme = ui.toggle(['System', 'Light', 'Dark'], value='System').props('dense no-caps').mark('theme_choice')
                         ctx.notifications = ui.switch('Desktop notifications', on_change=lambda e: protect(lambda: ctx.set_notifications(e.value))).mark('desktop_notifications')
                         if identity.get('type') == 1:
                             ctx.providers_button = ui.button('Model providers', icon='settings').props('flat no-caps align=left').classes('w-full')
@@ -441,6 +442,16 @@ def setup_sidebar(ctx):
             ctx.domains_switch.enable()
             ctx.sort_button.enable()
 
+    dark = ui.dark_mode(None)
+
+    async def restore_theme():
+        saved = await ui.run_javascript('try { return localStorage.getItem("dirigentenstab.theme") } catch (_) { return null }')
+        ctx.theme.set_value(saved if saved in ctx.theme.options else 'System')
+        ctx.theme.on_value_change(lambda e: (setattr(dark, 'value', {'Light': False, 'Dark': True}.get(e.value)), ui.run_javascript(
+            f'try {{ localStorage.setItem("dirigentenstab.theme", {json.dumps(e.value)}) }} catch (_) {{}}')))
+        dark.value = {'Light': False, 'Dark': True}.get(ctx.theme.value)
+
+    ui.timer(0.01, lambda: protect(restore_theme), once=True)
     ui.timer(0.01, lambda: protect(restore_sidebar), once=True)
     ui.timer(0.01, lambda: protect(restore_notifications), once=True)
 
