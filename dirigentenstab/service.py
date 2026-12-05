@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from datetime import datetime
 import hashlib
 import ipaddress
 import json
@@ -111,6 +112,24 @@ def first(response, key):
 def is_workspace(cs_vm):
     """A CloudStack VM is an agent workspace when tagged `dirigentenstab-workspace` or run by the External hypervisor."""
     return cs_vm.get('hypervisor') == 'External' or any(t.get('key') == 'dirigentenstab-workspace' for t in cs_vm.get('tags') or [])
+
+
+def merge_activity(events, audits, limit, redact=lambda value: value):
+    rows = []
+    for event in events:
+        try:
+            when = datetime.strptime(event['created'], '%Y-%m-%dT%H:%M:%S%z').timestamp()
+        except (KeyError, TypeError, ValueError):
+            when = 0
+        rows.append({'time': when, 'source': 'CloudStack', 'level': event.get('level', ''),
+                     'text': redact(' · '.join(str(event[key]) for key in ('type', 'username', 'description', 'state')
+                                               if event.get(key)))})
+    for row in audits:
+        rows.append({'time': row['created'], 'source': 'Hub', 'level': row['status'],
+                     'text': redact(f"{row['operation']} {row['actor']} -> {row['target']}" if row['target']
+                                    else f"{row['operation']} {row['actor']}")})
+    rows.sort(key=lambda row: row['time'], reverse=True)
+    return rows[:limit], len(rows) > limit
 
 
 class Service:
@@ -1547,6 +1566,20 @@ class Service:
         self.store.execute("INSERT INTO platform_settings VALUES('owner_ssh_public_key',?) "
                            'ON CONFLICT(name) DO UPDATE SET value=excluded.value', (value,))
         self.store.audit(identity['userid'], 'configure-owner-ssh-key')
+
+    async def activity(self, identity, agent_id, level='', limit=50):
+        """Newest-first CloudStack events of the agent's own domain (not subdomains) merged with hub audit rows
+        naming the agent as actor or target. CloudStack stays the source of truth: events are read live with the
+        human's own session, which authorize() has already shown can see the domain; nothing is copied."""
+        agent = await self.authorize(identity, agent_id)
+        params = {'domainid': agent['domain_id'], 'isrecursive': 'false', 'listall': 'true',
+                  'page': 1, 'pagesize': limit + 1}
+        if level:
+            params['level'] = level
+        events = (await self.human_call(identity, 'listEvents', params)).get('event', [])
+        audits = self.store.all('SELECT * FROM audit WHERE actor=? OR target=? ORDER BY created DESC,id DESC LIMIT ?',
+                                (agent_id, agent_id, limit + 1))
+        return merge_activity(events, audits, limit, self.redact)
 
     async def vm_overview(self, identity, agent_id):
         agent = await self.authorize(identity, agent_id)

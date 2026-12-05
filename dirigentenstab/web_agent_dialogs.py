@@ -1,3 +1,5 @@
+import time
+
 import httpx
 from nicegui import ui
 
@@ -666,6 +668,35 @@ def setup_agent_dialogs(ctx):
                 save_button.disable()
         dialog.open()
     ctx.configure_agent = configure_agent
+
+    async def activity_dialog():
+        ctx.details_menu.close()
+        agent_id = state['agent']
+        view = {'limit': 50, 'level': ''}
+        with ui.dialog() as dialog, ui.card().classes('w-full max-w-2xl min-w-0 gap-3'):
+            ui.label('Activity').classes('text-xl font-semibold')
+            ui.select({'': 'All', 'INFO': 'INFO', 'WARN': 'WARN', 'ERROR': 'ERROR'}, value='', label='CloudStack level',
+                      on_change=lambda event: protect(lambda: load(level=event.value))).classes('w-full')
+            rows = ui.column().classes('w-full min-w-0 gap-1')
+            more = ui.button('Load more', on_click=lambda: protect(lambda: load(grow=True))).props('flat')
+            ui.button('Close', on_click=dialog.close).props('flat').classes('self-end')
+
+            async def load(level=None, grow=False):
+                view['level'] = view['level'] if level is None else level
+                view['limit'] = view['limit'] + 50 if grow else 50
+                found, has_more = await service.activity(await actor(), agent_id, view['level'], view['limit'])
+                rows.clear()
+                with rows:
+                    if not found:
+                        ui.label('No activity.').classes('text-sm')
+                    for row in found:
+                        stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(row['time']))
+                        ui.label(f"{stamp} · {row['source']} {row['level']} · {row['text']}").classes(
+                            'text-sm break-words min-w-0 w-full')
+                more.set_visibility(has_more)
+            await load()
+        dialog.open()
+    ctx.activity_dialog = activity_dialog
 
     async def subgroup_dialog():
         ctx.details_menu.close()

@@ -136,6 +136,12 @@ ws.onmessage = e => document.getElementById('status').textContent = e.data;
                                              'displayname': 'Research Worker',
                                              'state': 'Running'},
                                             {'id': SHELL_HOST, 'name': 'agent-shell-host', 'state': 'Running'}]}
+            elif command == 'listEvents':
+                events = [{'id': f'event-{i}', 'type': 'VM.START', 'level': 'ERROR' if i == 2 else 'INFO',
+                           'description': 'Starting VM research-vm ' + 'long-description-word ' * 12,
+                           'username': 'agent', 'created': f'2026-11-01T{i // 60:02d}:{i % 60:02d}:00+0000', 'state': 'Completed'}
+                          for i in range(min(int(params.get('pagesize', 20)), 120))]
+                value = {'event': [e for e in events if not params.get('level') or e['level'] == params['level']]}
             elif command == 'createConsoleEndpoint':
                 count_file = state / 'console-count'
                 count = int(count_file.read_text()) + 1 if count_file.exists() else 1
