@@ -278,7 +278,7 @@ async def test_real_ui_direct_chat_and_callback_reauthentication(monkeypatch, ca
         assert {element.text for element in labels if isinstance(element, (ui.label, ui.badge))} == {
             'Research agent', 'Domain administrator'}
         actions = list(details.default_slot.children[1].descendants())
-        assert {element.text for element in actions if isinstance(element, ui.button)} == {'Configure', 'Activity', 'Create subgroup'}
+        assert {element.text for element in actions if isinstance(element, ui.button)} == {'Configure', 'Create subgroup'}
         user.find('Message').type('Hello research')
         user.find('Send').click()
         user.find('Send').trigger('click')
