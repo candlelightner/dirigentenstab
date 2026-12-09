@@ -2135,20 +2135,24 @@ async def test_browser_rename_pin_filter_search_and_recent_conversations(browser
         await page.get_by_role('option', name=conversation_name(second)).wait_for()
         assert await page.get_by_role('option', name=conversation_name(first)).count() == 0
         await page.keyboard.press('Escape')
+        # A closing popup or dialog still swallows the next click: wait until each is gone before opening the menu.
+        await page.get_by_role('option').first.wait_for(state='hidden')
         # Rename.
         renamed = f'Renamed topic {width}'
         await menu_button.click()
-        await page.get_by_role('button', name='Rename', exact=True).click()
+        await click_settled(page.get_by_role('button', name='Rename', exact=True))
         rename = page.get_by_role('dialog')
         await rename.wait_for()
         await rename.get_by_label('Title', exact=True).fill(renamed)
         await rename.get_by_role('button', name='Rename', exact=True).click()
+        await rename.wait_for(state='hidden')
         await selector.click()
         await page.get_by_role('option', name=conversation_name(renamed)).wait_for()
         await page.keyboard.press('Escape')
+        await page.get_by_role('option').first.wait_for(state='hidden')
         # Search messages jumps to the matching conversation.
         await menu_button.click()
-        await page.get_by_role('button', name='Search messages', exact=True).click()
+        await click_settled(page.get_by_role('button', name='Search messages', exact=True))
         dialog = page.get_by_role('dialog')
         await dialog.wait_for()
         await dialog.get_by_label('Search messages', exact=True).fill('bravo topic')
@@ -2886,7 +2890,9 @@ async def test_browser_vm_state_dot_and_usage_sparklines(browser_app, width, hei
         await wait_ready(page)
         await ensure_navigation_open(page)
         await playwright.expect(page.locator('.q-drawer [aria-label="VM Running"]').first).to_be_visible()
-        await page.keyboard.press('Escape')
+        if width < 900:  # Escape does not close the mobile drawer; it covers the header while open
+            await page.get_by_role('button', name='Close agent hierarchy', exact=True).click()
+            await page.get_by_label('Search agents and domains', exact=True).wait_for(state='hidden')
         await page.get_by_role('button', name='Agent details', exact=True).click()
         for label in ('CPU', 'Memory', 'Network'):
             await playwright.expect(page.locator(f'svg[aria-label="{label} last 6 hours"] polyline')).to_have_attribute('points', re.compile(r'^[\d.]+,[\d.]+ '))
