@@ -1206,6 +1206,7 @@ async def test_browser_independent_conversations_interrupt_and_logout(browser_ap
         assert sorted(await conversation_options()) == sorted(options_before_stop)
         await choose('stop fixture second independent conversation')
         await send('Inspect resources after interrupting this conversation')
+        await page.locator('.queued-message').get_by_role('button', name='Send now', exact=True).click()
         await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).wait_for()
         assert run('stop fixture first independent conversation')['status'] == 'interrupted'
         assert run('stop fixture second independent conversation')['status'] == 'completed'
@@ -2890,4 +2891,79 @@ async def test_browser_vm_state_dot_and_usage_sparklines(browser_app, width, hei
         for label in ('CPU', 'Memory', 'Network'):
             await playwright.expect(page.locator(f'svg[aria-label="{label} last 6 hours"] polyline')).to_have_attribute('points', re.compile(r'^[\d.]+,[\d.]+ '))
         assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await browser.close()
+
+
+async def test_browser_messages_queue_while_agent_works_and_send_now_interrupts(browser_app):
+    from dirigentenstab.store import Store
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await (await browser.new_context(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})).new_page()
+        await login(page, url)
+        await select_agent(page, 'Research Admin')
+        message = page.get_by_label('Message', exact=True)
+        queued = page.locator('.queued-message')
+        def statuses():
+            return [row['status'] for row in store.all('SELECT status FROM chat_runs ORDER BY created')]
+        async def running_send(text):  # a follow-up while the agent works, once the first send has fully settled
+            await page.get_by_role('button', name='Stop conversation', exact=True).wait_for()
+            await send(text)
+        async def send(text):  # Send is disabled while a send is still being processed
+            await message.fill(text)
+            await playwright.expect(page.get_by_role('button', name='Send', exact=True)).to_be_enabled()
+            await message.press('Control+Enter')
+        async def no_overflow():  # waits out the reflow after a viewport change
+            await page.wait_for_function('''() => document.documentElement.scrollWidth <= document.documentElement.clientWidth
+                && document.querySelector(".messages").scrollWidth <= document.querySelector(".messages").clientWidth
+                && [...document.querySelectorAll(".queued-message")].every(el => el.scrollWidth <= el.clientWidth
+                    && el.getBoundingClientRect().right <= innerWidth)''', timeout=5000)
+
+        await send('stop fixture queue')
+        await page.get_by_text('Partial reply retained', exact=True).wait_for()
+        await running_send('Queued follow-up ' + 'with a very long preview ' * 20)
+        await playwright.expect(queued).to_have_count(1)
+        await playwright.expect(message).to_have_value('')
+        await playwright.expect(page.get_by_role('button', name='Stop conversation', exact=True)).to_be_visible()
+        assert statuses() == ['running']  # queued, not interrupted
+        await no_overflow()
+        await page.set_viewport_size({'width': 390, 'height': 844})
+        await no_overflow()
+        await page.emulate_media(color_scheme='dark')
+        await page.screenshot(path=str(state / 'queued-message-mobile-dark.png'))
+        await page.emulate_media(color_scheme='light')
+        await page.set_viewport_size({'width': 1440, 'height': 900})
+        await page.reload()  # the queue survives reloads
+        await playwright.expect(queued).to_have_count(1)
+        await queued.get_by_role('button', name='Send now', exact=True).click()
+        await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).wait_for()
+        await playwright.expect(queued).to_have_count(0)
+        assert statuses() == ['interrupted', 'completed']
+
+        await page.get_by_role('button', name='New conversation', exact=True).click()
+        await send('stop fixture remove')
+        await page.get_by_text('Partial reply retained', exact=True).wait_for()
+        await running_send('Discard me')
+        await playwright.expect(queued).to_have_count(1)
+        await queued.get_by_role('button', name='Remove queued message', exact=True).click()
+        await playwright.expect(queued).to_have_count(0)
+        assert store.one('SELECT COUNT(*) n FROM queued_messages')['n'] == 0
+
+        await page.get_by_role('button', name='Settings', exact=True).click()
+        toggle = page.get_by_role('switch', name='Queue messages while agent works', exact=True)
+        await toggle.click()
+        await page.keyboard.press('Escape')
+        await page.get_by_role('button', name='Stop conversation', exact=True).click()
+        await page.get_by_role('button', name='New conversation', exact=True).click()
+        await send('stop fixture interrupt')
+        await page.get_by_text('Partial reply retained', exact=True).wait_for()
+        await running_send('Interrupt immediately')  # setting off: the old interrupt-by-sending behavior
+        await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).wait_for()
+        await playwright.expect(queued).to_have_count(0)
+        await page.reload()
+        await page.get_by_role('button', name='Settings', exact=True).click()
+        await playwright.expect(page.get_by_role('switch', name='Queue messages while agent works', exact=True)).to_have_attribute(
+            'aria-checked', 'false')
         await browser.close()

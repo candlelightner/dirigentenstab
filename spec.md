@@ -162,9 +162,17 @@ account or registration system; roles come solely from CloudStack.
 - Retain practical output bounds, network timeouts, and finite simultaneous
   request capacity. These protect the application and cause waiting or recoverable
   errors, not termination because an overall task budget expired.
-- A new message in an active conversation interrupts that conversation's current
-  execution, preserves its progress, and becomes its next instruction. This
-  must not interrupt any other conversation.
+- A message sent while its conversation is running is queued, not interrupting (default; Settings
+  switch **Queue messages while agent works**, per user, persisted like **Chat autoscroll**). The
+  queue is stored encrypted per conversation, so it survives reloads, other tabs and restarts. When
+  the run next finishes a tool call it appends all queued messages (text and images) as human
+  messages to that model request; they are persisted with the run's messages and shown in the chat
+  history in that position. Messages still queued when the run completes are sent together as one
+  new instruction; after Stop, a failure or a pause they stay queued. Queued messages show above the
+  composer as quiet items (text preview, image count) with **Send now** and a remove button; **Send now**
+  is the interrupt-by-sending path: it removes the item, cancels the current execution, preserves its
+  progress, and sends that message as the next instruction. With the switch off, every message sent
+  to a running conversation interrupts it that way. Interruption never affects any other conversation.
   Ctrl+Enter (Cmd+Enter on macOS) in the message field sends, like Send; plain
   Enter inserts a newline.
   The unsent message text is kept in the browser's localStorage per user and conversation (or per
@@ -175,8 +183,8 @@ account or registration system; roles come solely from CloudStack.
   subtly visible on touch; reserved height, so no layout shift): a relative time from the stored
   message timestamp (absolute local time as tooltip), **Copy** (raw text/markdown), **Edit** on the
   last human message only and **Retry** on the last message only when it is an agent reply. Edit only
-  puts the text into the composer; the owner sends it normally (existing interrupt-by-sending path,
-  history is not rewritten). Retry re-sends the preceding human message's text through that same
+  puts the text into the composer; the owner sends it normally (the normal send path, queued while the
+  agent works unless the setting is off; history is not rewritten). Retry re-sends the preceding human message's text through that same
   send path (it appends a new human message; images are not re-sent) without touching the composer
   draft. Fenced code blocks get a copy button.
 - Chat messages may carry images: an icon-only **Attach image** button, pasting an image into the
