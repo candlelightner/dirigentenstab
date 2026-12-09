@@ -134,8 +134,7 @@ async def test_browser_vm_file_browser_lists_downloads_uploads_and_restores(brow
 
 
 async def wait_ready(page):
-    """Socket connected and, on the app page, the sidebar restored. restore_sidebar enables the view select when
-    it finishes; it re-renders the whole tree, which detaches nodes a test grabbed just before."""
+    """Socket connected and, on the app page, the sidebar restored."""
     await page.wait_for_function(
         """() => window.socket?.connected && window.did_handshake
             && !document.querySelector('.sidebar-view-select.q-field--disabled')""")
@@ -235,7 +234,7 @@ async def ensure_navigation_open(page):
     # After a reload the drawer follows show-if-above: open on desktop, closed on mobile.
     close = page.get_by_role('button', name='Close agent hierarchy', exact=True)
     if not await close.is_visible():
-        await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+        await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
     await close.wait_for()
 
 
@@ -291,7 +290,7 @@ async def test_browser_secure_login_direct_chat_history_provider_and_logout(brow
         assert not errors
         assert await page.locator('.q-header').get_by_role('button', name='Sign out').count() == 0
         assert await page.locator('[data-mark="hub_activity"]').count() == 0
-        await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+        await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         await page.get_by_role('button', name='Settings', exact=True).click()
         await page.get_by_role('button', name='Sign out', exact=True).click()
         await page.get_by_role('button', name='Sign in', exact=True).wait_for()
@@ -548,7 +547,7 @@ async def test_mobile_deep_agent_switch_markdown_keyboard_and_models(browser_app
             viewport:visualViewport.height, elements:[...document.querySelectorAll('.q-header,.nicegui-content,.workspace,.conversation,.composer')]
             .map(el=>({class:el.className,rect:el.getBoundingClientRect().toJSON(),min:getComputedStyle(el).minHeight}))})''')
         await page.set_viewport_size({'width': 390, 'height': 844})
-        await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+        await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         await page.get_by_label('Search agents and domains', exact=True).fill('Team')
         await page.locator('.q-tree').get_by_text('Research Admin', exact=True).wait_for()
         await page.screenshot(path=str(state / 'mobile-drawer.png'), full_page=True)
@@ -603,11 +602,11 @@ async def test_cloudstack_dashboard_header_mobile_and_platform_configuration(bro
         await page.set_viewport_size({'width': 390, 'height': 844})
         await page.locator('.q-drawer--mobile').wait_for(state='attached')
         await page.get_by_label('Search agents and domains', exact=True).wait_for(state='hidden')
-        await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+        await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         await page.get_by_label('Search agents and domains', exact=True).wait_for()
         await page.get_by_role('button', name='Close agent hierarchy', exact=True).click()
         await page.get_by_label('Search agents and domains', exact=True).wait_for(state='hidden')
-        await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+        await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         await link.wait_for()
         await page.get_by_role('button', name='Settings', exact=True).click()
         await page.get_by_role('button', name='Platform settings', exact=True).click()
@@ -620,7 +619,7 @@ async def test_cloudstack_dashboard_header_mobile_and_platform_configuration(bro
         assert await link.get_attribute('href') == 'https://another.tailnet.invalid/client/'
         await page.reload()
         await wait_ready(page)
-        await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+        await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         await link.wait_for()
         assert await link.get_attribute('href') == 'https://another.tailnet.invalid/client/'
         await page.get_by_role('button', name='Settings', exact=True).click()
@@ -635,7 +634,7 @@ async def test_owner_sets_and_deletes_write_only_secret_on_mobile(browser_app):
         browser = await p.chromium.launch()
         page = await browser.new_page(ignore_https_errors=True, viewport={'width': 390, 'height': 844})
         await login(page, url)
-        await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+        await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         await page.get_by_role('button', name='Settings', exact=True).click()
         await page.get_by_role('button', name='Platform settings', exact=True).click()
         name = page.get_by_label('Secret name', exact=True)
@@ -917,7 +916,7 @@ async def test_browser_global_admin_separate_entry_and_configuration(browser_app
                 await page.locator('.q-drawer--mobile').wait_for(state='attached')
             search = page.get_by_label('Search agents and domains', exact=True)
             if not await search.is_visible():
-                await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+                await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
             await search.fill('')
             global_node = page.locator('.q-tree').get_by_text('Global Admin', exact=True)
             # One atomic in-page check: selecting the opening agent re-renders the node headers a moment after
@@ -1480,7 +1479,7 @@ async def test_sidebar_hierarchy_selector_and_vm_terminal_pane(browser_app, widt
         await playwright.expect(sidebar_select).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
         await page.get_by_role('button', name='Agent details', exact=True).wait_for()
         if not await search.is_visible():
-            await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+            await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         await alias_node.wait_for()
         await playwright.expect(alias_switch).to_have_attribute('aria-checked', 'true')
         await playwright.expect(sidebar_select).to_contain_text('VMs')
@@ -1492,7 +1491,7 @@ async def test_sidebar_hierarchy_selector_and_vm_terminal_pane(browser_app, widt
         await playwright.expect(sidebar_select).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
         await page.get_by_role('button', name='Agent details', exact=True).wait_for()
         if not await search.is_visible():
-            await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+            await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         await vm_node.wait_for()
         await playwright.expect(alias_switch).to_have_attribute('aria-checked', 'false')
         # Persist Agents alone, then both views, while retaining aliases off.
@@ -1509,7 +1508,7 @@ async def test_sidebar_hierarchy_selector_and_vm_terminal_pane(browser_app, widt
             await playwright.expect(sidebar_select).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
             await page.get_by_role('button', name='Agent details', exact=True).wait_for()
             if not await search.is_visible():
-                await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+                await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
             for label in expected:
                 await playwright.expect(sidebar_select).to_contain_text(label)
             if expected == ('Agents',):
@@ -1603,7 +1602,7 @@ async def test_sidebar_hierarchy_selector_and_vm_terminal_pane(browser_app, widt
         await terminal_pane.get_by_role('button', name='Console', exact=True).click()
         await frame.content_frame.get_by_text('Connected through console proxy', exact=True).wait_for()
         # Selecting an agent tears down the iframe, even without using Close.
-        await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+        await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         await search.fill('Research Admin')
         await click_tree_node(page, 'Research Admin')
         if page.viewport_size['width'] < 900:
@@ -1654,12 +1653,12 @@ async def test_sidebar_skills_editor_sharing_and_revision_approval(browser_app, 
         await login(page, url)
         search = page.get_by_label('Search agents and domains', exact=True)
         if not await search.is_visible():
-            await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+            await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         sidebar = page.locator('.q-drawer .sidebar-view-select')
         await playwright.expect(sidebar).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
         async def select_views(expected):
             if not await search.is_visible():
-                await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+                await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
             current = await page.evaluate(
                 'JSON.parse(localStorage.getItem("dirigentenstab.sidebar.00000000-0000-0000-0000-000000000003"))?.view || ["Agents"]')
             await sidebar.click()
@@ -1686,7 +1685,7 @@ async def test_sidebar_skills_editor_sharing_and_revision_approval(browser_app, 
             await playwright.expect(page.get_by_label('Full text', exact=True)).to_have_value(existing_text)
             await page.get_by_role('dialog').get_by_role('button', name='Close', exact=True).click()
             await playwright.expect(page.get_by_role('dialog')).to_have_count(0)
-            await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+            await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
             await tree_settled(page)
             await existing.click()
             existing_text += f' Edit {index}.'
@@ -1707,7 +1706,7 @@ async def test_sidebar_skills_editor_sharing_and_revision_approval(browser_app, 
         await playwright.expect(sidebar).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
         assert full_text not in await page.content()
         if not await search.is_visible():
-            await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+            await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         await playwright.expect(sidebar).to_contain_text('Skills')
         await playwright.expect(sidebar).not_to_contain_text('Agents')
         await click_tree_node(page, 'GPU checklist')
@@ -1718,7 +1717,7 @@ async def test_sidebar_skills_editor_sharing_and_revision_approval(browser_app, 
         await page.keyboard.press('Escape')
         await page.get_by_role('button', name='Save skill', exact=True).click()
         await playwright.expect(page.get_by_role('dialog')).to_have_count(0)
-        await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+        await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         await click_tree_node(page, 'GPU checklist')
         await playwright.expect(sharing).to_have_value('Research Admin')
         await page.get_by_role('button', name='Approve global sharing', exact=True).click()
@@ -1726,13 +1725,13 @@ async def test_sidebar_skills_editor_sharing_and_revision_approval(browser_app, 
         await playwright.expect(review.get_by_text(full_text, exact=True)).to_be_visible()
         await review.get_by_role('button', name='Approve', exact=True).click()
         await playwright.expect(page.get_by_role('dialog')).to_have_count(0)
-        await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+        await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         await click_tree_node(page, 'GPU checklist')
         await page.get_by_text('This revision is shared globally. Editing requires approval again.', exact=True).wait_for()
         await page.get_by_label('Full text', exact=True).fill(full_text + ' Updated.')
         await page.get_by_role('button', name='Save skill', exact=True).click()
         await playwright.expect(page.get_by_role('dialog')).to_have_count(0)
-        await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
+        await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         await click_tree_node(page, 'GPU checklist')
         await page.get_by_role('button', name='Approve global sharing', exact=True).wait_for()
         assert await page.get_by_text('This revision is shared globally. Editing requires approval again.', exact=True).count() == 0
@@ -2135,24 +2134,20 @@ async def test_browser_rename_pin_filter_search_and_recent_conversations(browser
         await page.get_by_role('option', name=conversation_name(second)).wait_for()
         assert await page.get_by_role('option', name=conversation_name(first)).count() == 0
         await page.keyboard.press('Escape')
-        # A closing popup or dialog still swallows the next click: wait until each is gone before opening the menu.
-        await page.get_by_role('option').first.wait_for(state='hidden')
         # Rename.
         renamed = f'Renamed topic {width}'
         await menu_button.click()
-        await click_settled(page.get_by_role('button', name='Rename', exact=True))
+        await page.get_by_role('button', name='Rename', exact=True).click()
         rename = page.get_by_role('dialog')
         await rename.wait_for()
         await rename.get_by_label('Title', exact=True).fill(renamed)
         await rename.get_by_role('button', name='Rename', exact=True).click()
-        await rename.wait_for(state='hidden')
         await selector.click()
         await page.get_by_role('option', name=conversation_name(renamed)).wait_for()
         await page.keyboard.press('Escape')
-        await page.get_by_role('option').first.wait_for(state='hidden')
         # Search messages jumps to the matching conversation.
         await menu_button.click()
-        await click_settled(page.get_by_role('button', name='Search messages', exact=True))
+        await page.get_by_role('button', name='Search messages', exact=True).click()
         dialog = page.get_by_role('dialog')
         await dialog.wait_for()
         await dialog.get_by_label('Search messages', exact=True).fill('bravo topic')
