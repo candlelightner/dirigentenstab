@@ -1814,3 +1814,89 @@ async def test_conversation_rename_pin_order_and_message_search_are_owner_scoped
     with pytest.raises(PermissionError):
         await manager.search_messages({'userid': 'other'}, 'parent', 'needle')
     assert len(await manager.search_messages(owner, 'parent', 'e', limit=1)) == 1
+
+
+async def test_queued_messages_inject_at_tool_boundary_and_persist(service, monkeypatch):
+    manager = runtime.Runtime(service)
+    human, seen = {'userid': 'human'}, []
+
+    async def model(messages, info):
+        seen.append(messages[-1])
+        if len(seen) == 1:
+            await manager.enqueue(human, 'parent', 'c1', 'Also check B')
+            await manager.enqueue(human, 'parent', 'c1', 'And C')
+            yield {0: DeltaToolCall(name='execution_state', json_args='{}', tool_call_id='skills')}
+        else:
+            yield 'Done'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                          ('c1', 'parent', 'human', 'T', 1, service.store.seal([])))
+    started = await manager.submit(human, 'parent', 'c1', 'Check A')
+    result = await manager.active[started['operation_id']]
+    assert result['status'] == 'completed'
+    assert [p.part_kind for p in seen[1].parts] == ['tool-return', 'user-prompt', 'user-prompt']
+    assert [p.content for p in seen[1].parts[1:]] == ['Also check B', 'And C']
+    assert manager.queue('c1') == []
+    assert service.store.one('SELECT COUNT(*) n FROM chat_runs')['n'] == 1  # no cancellation, no extra run
+    stored = ModelMessagesTypeAdapter.validate_python(
+        service.store.open(service.store.one('SELECT messages FROM conversations')['messages']))
+    request = next(m for m in stored if isinstance(m, ModelRequest) and any(p.part_kind == 'tool-return' for p in m.parts))
+    assert [p.content for p in request.parts if p.part_kind == 'user-prompt'] == ['Also check B', 'And C']
+    from dirigentenstab.web_chat import history_parts
+    shown = list(history_parts({'messages': json.loads(ModelMessagesTypeAdapter.dump_json(stored))}))
+    assert [text for kind, text in shown if kind == 'human'] == ['Check A', 'Also check B', 'And C']
+
+
+async def test_queue_is_sent_after_completion_kept_on_stop_and_send_now_interrupts(service, monkeypatch):
+    import asyncio
+
+    manager = runtime.Runtime(service)
+    human, prompts, release = {'userid': 'human'}, [], asyncio.Event()
+
+    async def model(messages, info):
+        latest = [p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart)][-1]
+        prompts.append(latest)
+        if latest == 'First':
+            await manager.enqueue(human, 'parent', 'c2', 'Second')
+            await manager.enqueue(human, 'parent', 'c2', 'Third')
+            yield 'ok'
+        elif latest.startswith('Second'):
+            yield 'ok'
+        else:
+            await release.wait()
+            yield 'late'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                          ('c2', 'parent', 'human', 'T', 1, service.store.seal([])))
+    # Idle conversation: enqueue sends like submit.
+    idle = await manager.enqueue(human, 'parent', 'c2', 'First')
+    assert idle['status'] == 'running'
+    await asyncio.wait_for(manager.active[idle['operation_id']], 2)
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if not manager.running and len(prompts) == 2:
+            break
+    assert prompts == ['First', 'Second\n\nThird'] and manager.queue('c2') == []
+    # Stop keeps the queue; Send now interrupts and submits that one message.
+    blocked = await manager.submit(human, 'parent', 'c2', 'Blocker')
+    await asyncio.sleep(0.05)
+    await manager.enqueue(human, 'parent', 'c2', 'Urgent')
+    await manager.enqueue(human, 'parent', 'c2', 'Later')
+    await manager.stop(human, blocked['operation_id'])
+    await asyncio.sleep(0.05)
+    assert [q['text'] for q in manager.queue('c2')] == ['Urgent', 'Later'] and not manager.running
+    running = await manager.submit(human, 'parent', 'c2', 'Blocker 2')
+    await asyncio.sleep(0.05)
+    urgent = manager.queue('c2')[0]
+    task = manager.active[running['operation_id']]
+    sent = await manager.send_now(human, 'parent', 'c2', urgent['id'])
+    assert task.cancelled() and sent['status'] == 'running'
+    assert [q['text'] for q in manager.queue('c2')] == ['Later']
+    manager.dequeue(human, manager.queue('c2')[0]['id'])
+    assert manager.queue('c2') == []
+    with pytest.raises(PermissionError):
+        manager.dequeue(human, urgent['id'])
+    release.set()
+    await asyncio.gather(*manager.active.values(), return_exceptions=True)

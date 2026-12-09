@@ -283,6 +283,8 @@ def build_chat_view(ctx):
                     state, 'indicator', lambda text: text == 'Thinking…'):
                 for dot in range(3):
                     ui.element('span').classes('thinking-dot').style(f'animation-delay:{dot * .15}s')
+        ctx.queue_column = ui.column().classes('w-full gap-1')
+        ctx.queue_column.shown = None
         ctx.attachment_row = ui.row().classes('w-full items-center gap-1')
         ctx.attachment_row.shown = None
         ctx.image_upload = ui.upload(multiple=True, auto_upload=True, max_file_size=MAX_IMAGE_BYTES,
@@ -344,6 +346,36 @@ def setup_chat(ctx):
                             'w-8 h-8 object-cover rounded')
         ctx.attachment_row.set_visibility(bool(images))
         ctx.prompt.props(f'placeholder="{"Read-only log of MCP calls" if readonly else "Give this agent a task"}"')
+
+    def render_queue():
+        items = runtime.queue(state['conversation']) if state['conversation'] else []
+        shown = [(item['id'], item['text'], item['images']) for item in items]
+        if shown != ctx.queue_column.shown:
+            ctx.queue_column.shown = shown
+            ctx.queue_column.clear()
+            with ctx.queue_column:
+                for item in items:
+                    with ui.row().classes('queued-message w-full items-center no-wrap gap-1 pl-3 pr-1 rounded bg-stone-50 text-stone-600 text-sm'):
+                        ui.label(item['text'].strip() or 'Image').classes('flex-1 min-w-0 ellipsis')
+                        if item['images']:
+                            ui.label(f'{item["images"]} image{"s" * (item["images"] > 1)}').classes('shrink-0')
+                        ui.button('Send now', on_click=lambda _, item=item: protect(lambda: queued_now(item))).props(
+                            'flat dense no-caps size=sm').mark('send_queued')
+                        ui.button(icon='close', on_click=lambda _, item=item: protect(lambda: remove_queued(item))).props(
+                            'flat round dense size=sm aria-label="Remove queued message"').mark('remove_queued')
+        ctx.queue_column.set_visibility(bool(items))
+
+    async def remove_queued(item):
+        runtime.dequeue(await actor(), item['id'])
+        render_queue()
+
+    async def queued_now(item):
+        agent_id, conversation_id = state['agent'], state['conversation']
+        current = await actor()
+        await runtime.send_now(current, agent_id, conversation_id, item['id'])
+        state['activity_token'] = None
+        await ctx.render_history(await runtime.restore(current, conversation_id))
+        await histories()
 
     def remove_image(item):
         images = state['attachments'].get((state['agent'], state['conversation']), [])
@@ -685,6 +717,7 @@ def setup_chat(ctx):
         elif state['imported']:
             ctx.status_label.set_text('Imported history is read-only. Sending starts a new conversation.')
         sync_composer()
+        render_queue()
         ctx.sync_run_details()
         requests = service.store.all(
             'SELECT id,run_id,call_id,status FROM escalation_requests WHERE conversation_id=? ORDER BY created',
@@ -773,7 +806,8 @@ def setup_chat(ctx):
                 decisions = tuple((row['id'], row['status'], row['updated']) for row in ctx.escalation_rows
                                   if row['conversation_id'] == conversation_id)
                 activity_token = (selected['operation_id'], selected['status'], selected['updated'], decisions,
-                                  selected['operation_id'] in runtime.queued)
+                                  selected['operation_id'] in runtime.queued,
+                                  tuple(item['id'] for item in runtime.queue(conversation_id)))
                 if activity_token != state['activity_token']:
                     restored = await runtime.restore(current, conversation_id)
                     if state['agent'] == agent_id and state['conversation'] == conversation_id:
@@ -990,8 +1024,9 @@ def setup_chat(ctx):
         try:
             current = await actor()
             await service.authorize(current, agent_id)
-            result = await runtime.submit(current, agent_id, conversation_id, text,
-                                          images=[(i['media_type'], i['data']) for i in images])
+            queueing = state['busy'] and conversation_id and ctx.queue_messages.value
+            result = await (runtime.enqueue if queueing else runtime.submit)(
+                current, agent_id, conversation_id, text, images=[(i['media_type'], i['data']) for i in images])
             if retry_text is None:
                 state['attachments'].pop((agent_id, conversation_id), None)
             if state['agent'] == agent_id and state['conversation'] == conversation_id:

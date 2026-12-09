@@ -159,6 +159,13 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
             await actor()
             save_setting(service.store, autoscroll_key, 'true' if ctx.autoscroll.value else 'false')
         ctx.save_autoscroll = save_autoscroll
+        queue_key = f'queue_messages:{identity["userid"]}'
+        ctx.queue_setting = service.store.one('SELECT value FROM platform_settings WHERE name=?', (queue_key,))
+
+        async def save_queue_messages():
+            await actor()
+            save_setting(service.store, queue_key, 'true' if ctx.queue_messages.value else 'false')
+        ctx.save_queue_messages = save_queue_messages
 
         dashboard_url = service.dashboard_url(identity) if identity.get('type') == 1 else ''
         ctx.dashboard_links = []

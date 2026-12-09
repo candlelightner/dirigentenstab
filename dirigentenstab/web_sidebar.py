@@ -207,6 +207,9 @@ def build_sidebar(ctx):
                         ctx.autoscroll = ui.switch('Chat autoscroll',
                             value=not ctx.autoscroll_setting or ctx.autoscroll_setting['value'] != 'false',
                             on_change=lambda: protect(ctx.save_autoscroll)).mark('chat_autoscroll')
+                        ctx.queue_messages = ui.switch('Queue messages while agent works',
+                            value=not ctx.queue_setting or ctx.queue_setting['value'] != 'false',
+                            on_change=lambda: protect(ctx.save_queue_messages)).mark('queue_messages')
                         with ui.row().classes('items-center no-wrap gap-2 px-3 py-1'):
                             ui.icon('contrast').classes('text-xl')
                             ui.label('Theme')

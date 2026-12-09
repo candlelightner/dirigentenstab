@@ -201,6 +201,7 @@ async def test_real_ui_direct_chat_and_callback_reauthentication(monkeypatch, ca
                 agent['owner_ssh_key_enabled'] = compaction['owner_ssh_key_enabled']
 
     class Runtime:
+        queue = staticmethod(lambda conversation_id: [])
         queued = set()
         async def start(self):
             pass
@@ -387,6 +388,7 @@ async def test_mcp_ui_separates_server_administration_and_agent_assignments(monk
             return []
 
     class Runtime:
+        queue = staticmethod(lambda conversation_id: [])
         queued = set()
         async def start(self):
             pass
@@ -572,6 +574,7 @@ async def test_thinking_selector_uses_reported_levels_preserves_settings_and_ign
             agent.update(provider_id=provider_id, model=model, instructions=instructions, thinking=thinking)
 
     class Runtime:
+        queue = staticmethod(lambda conversation_id: [])
         queued = set()
         async def start(self):
             pass
@@ -661,6 +664,7 @@ async def test_stop_agent_cancels_owned_run_preserves_partial_reply_and_restores
             return []
 
     class Runtime:
+        queue = staticmethod(lambda conversation_id: [])
         queued = set()
         async def start(self):
             pass
@@ -759,6 +763,7 @@ async def test_compaction_configuration_persists_and_context_meter_restores():
             agent.update(provider_id=provider_id, model=model, instructions=instructions, **settings)
 
     class Runtime:
+        queue = staticmethod(lambda conversation_id: [])
         queued = set()
         async def start(self):
             pass
@@ -912,6 +917,7 @@ async def test_polling_preserves_conversation_option_values_when_activity_reorde
             return []
 
     class Runtime:
+        queue = staticmethod(lambda conversation_id: [])
         queued = set()
         rows = [{'id': 'second', 'title': 'Second task', 'pinned': 0, 'activity': 1}, {'id': 'first', 'title': 'First task', 'pinned': 0, 'activity': 1}]
         restored = []
@@ -967,6 +973,7 @@ async def test_poll_tick_never_renews_session():
             return []
 
     class Runtime:
+        queue = staticmethod(lambda conversation_id: [])
         queued = set()
 
         async def conversations(self, current, agent_id):
@@ -1009,6 +1016,7 @@ async def test_polling_updates_text_and_tool_status_without_replacing_history(mo
             return []
 
     class Runtime:
+        queue = staticmethod(lambda conversation_id: [])
         queued = set()
         version = 0
         async def conversations(self, current, agent_id):
@@ -1154,6 +1162,7 @@ async def test_unknown_main_pane_query_ids_fall_back_to_default_agent():
             return []
 
     class Runtime:
+        queue = staticmethod(lambda conversation_id: [])
         queued = set()
         async def conversations(self, current, agent_id):
             return []
@@ -1187,6 +1196,7 @@ async def test_vm_heading_uses_display_name_and_details_list_name_and_id():
             return []
 
     class Runtime:
+        queue = staticmethod(lambda conversation_id: [])
         queued = set()
         async def conversations(self, current, agent_id):
             return []
@@ -1223,6 +1233,7 @@ async def test_outage_on_page_load_shows_retry_state_not_login():
             raise self.error
 
     class Runtime:
+        queue = staticmethod(lambda conversation_id: [])
         async def start(self):
             pass
 
