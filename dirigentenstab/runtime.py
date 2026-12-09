@@ -1,6 +1,7 @@
 """Pydantic AI agents with persistent, human-owned conversations."""
 
 import asyncio
+import base64
 import json
 import hashlib
 import copy
@@ -8,6 +9,7 @@ import secrets
 import time
 import uuid
 from contextvars import ContextVar
+from dataclasses import replace
 
 import httpx
 import openai
@@ -181,6 +183,10 @@ def deletion_block(store, conversation_id):
         return 'Stop the conversation first'
 
 
+def user_content(prompt, images):
+    return [*([prompt] if prompt.strip() else []), *(BinaryContent(data=data, media_type=kind) for kind, data in images)] if images else prompt
+
+
 class Runtime:
     def __init__(self, service):
         self.service = service
@@ -218,6 +224,10 @@ class Runtime:
             saved = self.service.store.open(run['checkpoint']) if run['checkpoint'] else {}
             if saved.get('reason') in {'restart', 'configuration'} and run['id'] not in self.active:
                 self._launch(run)
+        for row in self.service.store.all(  # a completed run whose queue was not yet sent when the app stopped
+                'SELECT DISTINCT q.conversation_id FROM queued_messages q WHERE (SELECT status FROM chat_runs '
+                "WHERE conversation_id=q.conversation_id ORDER BY created DESC LIMIT 1)='completed'"):
+            await self.submit_queued(row['conversation_id'])
 
     def _launch(self, run, on_event=None):
         task = asyncio.create_task(self._execute(run, on_event))
@@ -706,6 +716,14 @@ class Runtime:
                 allowed = await self.service.providers(identity)
                 if not any(row['id'] == record['provider_id'] for row in allowed):
                     raise PermissionError('Provider is unavailable')
+            last = messages[-1] if messages else None
+            if (conversation_id and not export and isinstance(last, ModelRequest)
+                    and any(isinstance(part, ToolReturnPart) for part in last.parts)
+                    and (waiting := self._queued(conversation_id, budget['injected']))):
+                # The processed history replaces the run's message list, so these persist with the run.
+                budget['injected'] += [item['id'] for item in waiting]
+                parts = [UserPromptPart(user_content(self.service.redact(item['text']), item['images'])) for item in waiting]
+                return [*messages[:-1], replace(last, parts=[*last.parts, *parts])]
             return messages
 
         async def invoke(operation, *args, call_id=None, **kwargs):
@@ -1062,18 +1080,9 @@ class Runtime:
         return agent
 
     async def submit(self, identity, agent_id, conversation_id, prompt, on_event=None, images=()):
-        images = validate_images(images)
-        if not isinstance(prompt, str) or len(prompt) > 32768 or not (prompt.strip() or images):
-            raise ValueError('Message must contain 1–32768 characters')
-        await self.service.authorize(identity, agent_id)
-        if conversation_id:
-            conversation = await self.restore(identity, conversation_id)
-            if conversation['agent_id'] != agent_id:
-                raise PermissionError('Conversation belongs to a different agent')
-            if conversation['mcp']:
-                raise PermissionError('MCP conversations are read-only logs of external tool calls')
-            if conversation['imported']:
-                conversation_id = None
+        images, conversation = await self._accept(identity, agent_id, conversation_id, prompt, images)
+        if conversation and conversation['imported']:
+            conversation_id = None
         conversation_id = conversation_id or str(uuid.uuid4())
         async with self.locks.setdefault(conversation_id, asyncio.Lock()):
             for operation_id, task in list(self.active.items()):
@@ -1082,27 +1091,101 @@ class Runtime:
                     self.stop_reasons[operation_id] = 'new_message'
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
-            row = self.service.store.one('SELECT messages FROM conversations WHERE id=?', (conversation_id,))
-            history = load_history(self.service.store.open(row['messages'])) if row else []
-            prompt = self.service.redact(prompt)
-            history.append(ModelRequest(parts=[UserPromptPart(
-                [*([prompt] if prompt.strip() else []), *(BinaryContent(data=data, media_type=kind) for kind, data in images)]
-                if images else prompt)]))
-            saved = self.service.redact(json.loads(ModelMessagesTypeAdapter.dump_json(history)))
-            now = time.time()
-            with self.service.store.connect() as conn:
-                if row:
-                    conn.execute('UPDATE conversations SET messages=? WHERE id=?',
-                                 (self.service.store.seal(saved), conversation_id))
-                else:
-                    conn.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
-                                 (conversation_id, agent_id, identity['userid'], prompt[:80] or 'Image', now, self.service.store.seal(saved)))
-                operation_id = self._new_run(conn, agent_id, conversation_id, now)
-            run = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
-            self._launch(run, on_event)
-            if not row and prompt.strip():
-                asyncio.create_task(self._summarize_title(conversation_id, prompt))
+            operation_id = self._start(conversation_id, agent_id, identity['userid'], prompt, images, on_event)
         return {'conversation_id': conversation_id, 'operation_id': operation_id, 'status': 'running'}
+
+    async def _accept(self, identity, agent_id, conversation_id, prompt, images):
+        """Validate a message for this caller and conversation; return its validated images and the conversation."""
+        images = validate_images(images)
+        if not isinstance(prompt, str) or len(prompt) > 32768 or not (prompt.strip() or images):
+            raise ValueError('Message must contain 1–32768 characters')
+        await self.service.authorize(identity, agent_id)
+        conversation = await self.restore(identity, conversation_id) if conversation_id else None
+        if conversation and conversation['agent_id'] != agent_id:
+            raise PermissionError('Conversation belongs to a different agent')
+        if conversation and conversation['mcp']:
+            raise PermissionError('MCP conversations are read-only logs of external tool calls')
+        return images, conversation
+
+    def _start(self, conversation_id, agent_id, human_id, prompt, images, on_event=None):
+        """Append a human message to the conversation (creating it if new) and launch its run. Caller holds the lock."""
+        row = self.service.store.one('SELECT messages FROM conversations WHERE id=?', (conversation_id,))
+        history = load_history(self.service.store.open(row['messages'])) if row else []
+        prompt = self.service.redact(prompt)
+        history.append(ModelRequest(parts=[UserPromptPart(user_content(prompt, images))]))
+        saved = self.service.redact(json.loads(ModelMessagesTypeAdapter.dump_json(history)))
+        now = time.time()
+        with self.service.store.connect() as conn:
+            if row:
+                conn.execute('UPDATE conversations SET messages=? WHERE id=?',
+                             (self.service.store.seal(saved), conversation_id))
+            else:
+                conn.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                             (conversation_id, agent_id, human_id, prompt[:80] or 'Image', now, self.service.store.seal(saved)))
+            operation_id = self._new_run(conn, agent_id, conversation_id, now)
+        self._launch(self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,)), on_event)
+        if not row and prompt.strip():
+            asyncio.create_task(self._summarize_title(conversation_id, prompt))
+        return operation_id
+
+    async def enqueue(self, identity, agent_id, conversation_id, prompt, images=(), on_event=None):
+        """Queue a message for the conversation's active run (delivered at its next tool boundary or when it
+        completes); with no active run it is sent as usual."""
+        images, _ = await self._accept(identity, agent_id, conversation_id, prompt, images)
+        if conversation_id:
+            async with self.locks.setdefault(conversation_id, asyncio.Lock()):
+                if conversation_id in self.running:
+                    self._store_queued(str(uuid.uuid4()), conversation_id, prompt, images)
+                    return {'conversation_id': conversation_id, 'status': 'queued'}
+        return await self.submit(identity, agent_id, conversation_id, prompt, on_event, images)
+
+    def _store_queued(self, queue_id, conversation_id, text, images):
+        content = {'text': text, 'images': [[kind, base64.b64encode(data).decode()] for kind, data in images]}
+        self.service.store.execute('INSERT INTO queued_messages(id,conversation_id,created,content) VALUES(?,?,?,?)',
+                                   (queue_id, conversation_id, time.time(), self.service.store.seal(content)))
+
+    def _queued(self, conversation_id, skip=()):
+        return [{'id': row['id'], 'text': item['text'], 'images': [(k, base64.b64decode(d)) for k, d in item['images']]}
+                for row in self.service.store.all('SELECT id,content FROM queued_messages WHERE conversation_id=? '
+                                                  'ORDER BY created,rowid', (conversation_id,))
+                if row['id'] not in skip for item in [self.service.store.open(row['content'])]]
+
+    def queue(self, conversation_id):
+        """Queue entries for display: id, text, image count."""
+        return [{'id': item['id'], 'text': item['text'], 'images': len(item['images'])}
+                for item in self._queued(conversation_id)]
+
+    def dequeue(self, identity, queue_id):
+        """Remove one of the caller's queued messages and return it (id, text, images)."""
+        row = self.service.store.one('SELECT q.conversation_id FROM queued_messages q JOIN conversations c ON c.id=q.conversation_id '
+                                     'WHERE q.id=? AND c.human_id=?', (queue_id, identity['userid']))
+        item = next((i for i in self._queued(row['conversation_id']) if i['id'] == queue_id), None) if row else None
+        if not item or not self.service.store.execute('DELETE FROM queued_messages WHERE id=?', (queue_id,)):
+            raise PermissionError('Queued message is not available')
+        return item
+
+    async def send_now(self, identity, agent_id, conversation_id, queue_id, on_event=None):
+        """Interrupt the active run with one queued message (the interrupt-by-sending path)."""
+        item = self.dequeue(identity, queue_id)
+        try:
+            return await self.submit(identity, agent_id, conversation_id, item['text'], on_event, item['images'])
+        except BaseException:
+            self._store_queued(item['id'], conversation_id, item['text'], item['images'])
+            raise
+
+    async def submit_queued(self, conversation_id):
+        """After a completed run, send everything queued for the conversation as one new instruction."""
+        async with self.locks.setdefault(conversation_id, asyncio.Lock()):
+            conversation = self.service.store.one('SELECT * FROM conversations WHERE id=?', (conversation_id,))
+            items = self._queued(conversation_id)
+            if not (items and conversation and conversation_id not in self.running
+                    and not conversation['mcp_key_id'] and not conversation['imported']):
+                return
+            self._start(conversation_id, conversation['agent_id'], conversation['human_id'],
+                        '\n\n'.join(item['text'] for item in items if item['text'].strip()),
+                        [image for item in items for image in item['images']])
+            with self.service.store.connect() as conn:  # no await since _start: the new run cannot inject these first
+                conn.executemany('DELETE FROM queued_messages WHERE id=?', [(item['id'],) for item in items])
 
     async def deliver_escalation_decisions(self):
         """Deliver each accepted command outcome once the originating conversation is idle."""
@@ -1242,7 +1325,7 @@ class Runtime:
         history = load_history(self.service.store.open(conversation['messages']))
         messages, captured = history, []
         events_log = self.service.store.open(run['events'])
-        budget = {'usage': RunUsage(), 'state': state, 'operation_id': operation_id, 'events': events_log}
+        budget = {'usage': RunUsage(), 'state': state, 'operation_id': operation_id, 'events': events_log, 'injected': []}
         started, targets, call_started = {}, {}, {}
         run_began = time.monotonic()
         accounted_requests = accounted_tools = 0
@@ -1267,6 +1350,10 @@ class Runtime:
             self.service.store.execute('UPDATE chat_runs SET events=?,tool=?,updated=?,checkpoint=? WHERE id=?',
                                        (self.service.store.seal(events_log), active_tool, time.time(),
                                         self.service.store.seal(state), operation_id))
+            if budget['injected']:  # injected queue items leave the queue only once the run's messages hold them
+                with self.service.store.connect() as conn:
+                    conn.executemany('DELETE FROM queued_messages WHERE id=?', [(i,) for i in budget['injected']])
+                budget['injected'] = []
             last_checkpoint = time.monotonic()
 
         async def emit(event):
@@ -1371,4 +1458,6 @@ class Runtime:
                 self.active.pop(operation_id, None)
                 self.config_changed.discard(operation_id)
                 CURRENT_RUN.reset(context_token)
+                if status == 'completed':
+                    asyncio.create_task(self.submit_queued(conversation_id))
                 asyncio.create_task(self.deliver_escalation_decisions())
