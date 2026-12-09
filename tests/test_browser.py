@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -25,6 +26,10 @@ def start_fixture(tmp_path):
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith(('PYTEST_', 'NICEGUI_'))}
     for attempt in range(5):
+        # A failed attempt has already seeded the database and master key: start from an empty state directory,
+        # or the retry dies on 'UNIQUE constraint failed: providers.name'.
+        for leftover in tmp_path.iterdir():
+            shutil.rmtree(leftover) if leftover.is_dir() else leftover.unlink()
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
@@ -37,8 +42,9 @@ def start_fixture(tmp_path):
         url = f'https://localhost:{port}'
         started = time.monotonic()
         last_error = None
-        # Imports, migrations and TLS setup can exceed 12 seconds on shared CI storage.
-        while time.monotonic() - started < 30:
+        # Imports, migrations and TLS setup can exceed 12 seconds on shared CI storage, and 30 seconds on a CPU-starved
+        # machine (4 xdist workers plus Chromium on 4 vCPUs). The loop leaves as soon as the server answers or dies.
+        while time.monotonic() - started < 60:
             if process.poll() is not None:
                 text = (tmp_path / 'browser-server.log').read_text()
                 if 'address already in use' in text.lower() and attempt < 4:
@@ -121,10 +127,17 @@ async def test_browser_vm_file_browser_lists_downloads_uploads_and_restores(brow
         await page.screenshot(path=str(state / f'files-{width}x{height}.png'), full_page=True)
         await page.wait_for_function('location.search.endsWith("&mode=files")')
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await files.get_by_text('docs', exact=True).wait_for()
         await playwright.expect(pane.get_by_role('button', name='Files', exact=True)).to_have_attribute('aria-pressed', 'true')
         await browser.close()
+
+
+async def wait_ready(page):
+    """Socket connected and, on the app page, the sidebar restored."""
+    await page.wait_for_function(
+        """() => window.socket?.connected && window.did_handshake
+            && !document.querySelector('.sidebar-view-select.q-field--disabled')""")
 
 
 async def login(page, url):
@@ -133,7 +146,7 @@ async def login(page, url):
     await page.get_by_label('Password', exact=True).fill('browser-fixture-password')
     await page.get_by_role('button', name='Sign in', exact=True).click()
     await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Main Agent', exact=True).wait_for()
-    await page.wait_for_function('window.socket?.connected && window.did_handshake')
+    await wait_ready(page)
 
 
 def conversation_name(title):
@@ -470,7 +483,7 @@ async def test_mobile_deep_agent_switch_markdown_keyboard_and_models(browser_app
         await page.get_by_role('button', name='Save', exact=True).click()
         await page.get_by_role('dialog').wait_for(state='hidden')
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Team 2 Level 3', exact=True).wait_for()
         await open_configuration(page)
         await page.get_by_label('Model ID', exact=True).wait_for()
@@ -566,7 +579,7 @@ async def test_browser_long_task_completes_without_budget_pause_and_restores(bro
         await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).wait_for()
         await page.get_by_text('Bounded lifecycle complete', exact=True).wait_for()
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await page.get_by_label('Conversation', exact=True).fill('bounded lifecycle')
         await page.get_by_role('option', name=conversation_name('bounded lifecycle')).click()
         await page.get_by_text('Bounded lifecycle complete', exact=True).wait_for()
@@ -605,7 +618,7 @@ async def test_cloudstack_dashboard_header_mobile_and_platform_configuration(bro
         await page.get_by_role('dialog').wait_for(state='hidden')
         assert await link.get_attribute('href') == 'https://another.tailnet.invalid/client/'
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         await link.wait_for()
         assert await link.get_attribute('href') == 'https://another.tailnet.invalid/client/'
@@ -752,7 +765,7 @@ async def test_browser_agent_system_prompt_and_mcp_settings_persist(browser_app)
 
         await page.set_viewport_size({'width': 390, 'height': 844})
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await open_configuration(page)
         await playwright.expect(page.get_by_label('System prompt', exact=True)).to_have_value(prompt)
         await playwright.expect(owner_access).not_to_be_checked()
@@ -906,10 +919,13 @@ async def test_browser_global_admin_separate_entry_and_configuration(browser_app
                 await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
             await search.fill('')
             global_node = page.locator('.q-tree').get_by_text('Global Admin', exact=True)
-            main_node = page.locator('.q-tree').get_by_text('Main Agent', exact=True)
-            await playwright.expect(global_node).to_be_visible()
-            global_box, main_box = await global_node.bounding_box(), await main_node.bounding_box()
-            assert global_box and main_box and global_box['y'] < main_box['y']
+            # One atomic in-page check: selecting the opening agent re-renders the node headers a moment after
+            # login, and a node's bounding_box() is None while its header content is being replaced.
+            await page.wait_for_function(
+                """() => { const y = name => [...document.querySelectorAll('.q-tree span')]
+                        .find(e => e.textContent.trim() === name && e.getClientRects().length)?.getBoundingClientRect().y;
+                    const global = y('Global Admin'), main = y('Main Agent');
+                    return global !== undefined && main !== undefined && global < main; }""")
             await global_node.click()
             if width < 900:
                 await search.wait_for(state='hidden')
@@ -944,7 +960,7 @@ async def test_browser_thinking_settings_follow_model_metadata_and_pending_anima
         store = Store(str(state / 'browser.db'), str(state / 'master'))
         assert store.one("SELECT thinking FROM agents WHERE id='research'")['thinking'] == 'max'
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
         await open_configuration(page)
         await page.get_by_text('Levels advertised by the provider model API.', exact=True).wait_for()
@@ -977,7 +993,7 @@ async def test_browser_thinking_settings_follow_model_metadata_and_pending_anima
         await page.get_by_text('Pending response complete.', exact=True).wait_for()
         await indicator.wait_for(state='hidden')
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         assert not await indicator.is_visible()
         await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
         await page.get_by_label('Conversation', exact=True).fill('thinking indicator')
@@ -1006,7 +1022,7 @@ async def test_browser_stop_agent_current_and_restored_running_conversation(brow
             await page.get_by_role('button', name='Stop conversation', exact=True).wait_for()
             if restored:
                 await page.reload()
-                await page.wait_for_function('window.socket?.connected && window.did_handshake')
+                await wait_ready(page)
                 await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
                 await page.get_by_label('Conversation', exact=True).fill(title)
                 await page.get_by_role('option', name=conversation_name(title)).click()
@@ -1065,7 +1081,7 @@ async def test_browser_compaction_configuration_and_context_meter_persist(browse
         assert settings == {'compaction_provider_id': 'fixture', 'compaction_model': 'second-model',
                             'auto_compact_percent': 75, 'context_window': 65536}
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
         await open_configuration(page)
         await page.get_by_text('Manual context-window override.', exact=False).wait_for()
@@ -1094,7 +1110,7 @@ async def test_browser_compaction_configuration_and_context_meter_persist(browse
         assert type(tool_budget['estimated_tokens']) is int and tool_budget['estimated_tokens'] > 0
         assert tool_budget['usable_tokens'] == 57344
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
         await page.get_by_label('Conversation', exact=True).fill(title)
         await page.get_by_role('option', name=conversation_name(title)).click()
@@ -1117,7 +1133,7 @@ async def test_browser_compaction_configuration_and_context_meter_persist(browse
         checkpoint['context'].update(estimated_tokens='[redacted]', usable_tokens='[redacted]')
         store.execute('UPDATE chat_runs SET checkpoint=? WHERE id=?', (store.seal(checkpoint), run['id']))
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
         await page.get_by_label('Conversation', exact=True).fill(title)
         await page.get_by_role('option', name=conversation_name(title)).click()
@@ -1255,7 +1271,7 @@ async def test_browser_large_running_history_keeps_socket_and_transcript_nodes(b
         assert await page.evaluate('window.retainedMessage.isConnected')
         # Reopening an active conversation must use the same incremental refresh path.
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await page.get_by_label('Conversation', exact=True).fill('Large history fixture')
         await page.get_by_role('option', name=conversation_name('Large history fixture')).click()
         await page.get_by_text('Heartbeat 0.', exact=False).wait_for()
@@ -1327,7 +1343,7 @@ async def test_escalation_requests_review_approve_dismiss_and_inheritance(browse
         await page.get_by_role('button', name='Close', exact=True).click()
         await page.get_by_text('Escalation result available.', exact=True).wait_for()
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
         await page.get_by_text('Escalation result available.', exact=True).wait_for()
         await page.get_by_role('button', name='New conversation', exact=True).click()
@@ -1755,7 +1771,7 @@ async def test_browser_chat_autoscroll_setting_persists_and_controls_tool_update
         await playwright.expect(toggle).not_to_be_checked()
         await page.keyboard.press('Escape')
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
         await page.locator('.messages table').wait_for()
         await ensure_navigation_open(page)
@@ -1880,7 +1896,7 @@ async def test_browser_escalation_badge_counts_pending_and_opens_conversation(br
                       "'Inbox reason',?,'pending',?,?)", (conversation['id'], run['id'], conversation['human_id'], store.seal({}), now - 120, now))
         await playwright.expect(badge).to_have_text('1')
         await page.goto(url)
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await playwright.expect(badge).to_have_text('1')
         await page.get_by_role('button', name='Escalation requests: 1 pending', exact=True).click()
         summary = page.get_by_role('dialog').locator('.escalation-summary').first
@@ -1914,7 +1930,7 @@ async def test_browser_reload_restores_open_agent_vm_mode_and_skill(browser_app,
 
         async def reloaded():
             await page.reload()
-            await page.wait_for_function('window.socket?.connected && window.did_handshake')
+            await wait_ready(page)
 
         async def open_node(label):
             search = page.get_by_label('Search agents and domains', exact=True)
@@ -2225,7 +2241,7 @@ async def test_sidebar_domain_toggle_and_add_agent_entry_point(browser_app, widt
         await page.wait_for_function('''() => JSON.parse(localStorage.getItem(Object.keys(localStorage)
             .find(k => k.startsWith("dirigentenstab.sidebar.")))).all_domains === true''')
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await open_sidebar(page)
         await page.get_by_label('Search agents and domains', exact=True).fill('Foreign')
         await tree.get_by_text('Foreign Empty', exact=True).wait_for()
@@ -2265,7 +2281,7 @@ async def test_browser_provider_headers_persist_stay_masked_and_can_be_removed(b
         assert store.open(store.one("SELECT extra_headers FROM providers WHERE id='fixture'")['extra_headers']) == {
             'x-session': '{{conversation_id}}'}
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await open_provider()
         assert await page.get_by_label('Header name', exact=True).input_value() == 'x-session'
         value = page.get_by_label('Header value', exact=True)
@@ -2452,7 +2468,7 @@ async def test_agent_shell_toggle_switches_chat_and_terminal_with_key_bar(browse
         else:
             await playwright.expect(key_bar).to_be_hidden()
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await pane.get_by_text('Connected: Main Agent', exact=True).wait_for()
         await view.get_by_text('Chat', exact=True).click()
         await playwright.expect(pane).to_be_hidden()
@@ -2545,7 +2561,7 @@ async def test_chat_attach_paste_remove_send_and_view_images(browser_app, width,
         await page.keyboard.press('Escape')
         # The conversation survives a reload with its image.
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await page.locator('.chat-image').first.wait_for()
         await browser.close()
 
@@ -2694,12 +2710,12 @@ async def test_browser_resources_panel_persists_state_and_shows_domain_usage(bro
             await playwright.expect(panel).to_contain_text('vCPU 4')
             assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
             await page.reload()
-            await page.wait_for_function('window.socket?.connected && window.did_handshake')
+            await wait_ready(page)
             await ensure_navigation_open(page)
             await playwright.expect(panel.get_by_text('kvm1 Up since', exact=False)).to_be_visible()
             await panel.get_by_text('Resources', exact=True).click()
             await page.reload()
-            await page.wait_for_function('window.socket?.connected && window.did_handshake')
+            await wait_ready(page)
             await ensure_navigation_open(page)
             await playwright.expect(panel).to_contain_text('CPU 90% · RAM 43% · Disk 15%')
         await browser.close()
@@ -2772,7 +2788,7 @@ async def test_sidebar_remembers_expansion_sort_and_shows_status(browser_app, wi
         await page.wait_for_function(f'({saved})().expanded && !({saved})().expanded.includes("agent:00000000-0000-0000-0000-000000000001")')
         # Reload and search then clear: the collapsed node stays collapsed.
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await open_sidebar(page)
         await tree_settled(page)
         await tree.get_by_text('Main Agent', exact=True).wait_for()
@@ -2786,7 +2802,7 @@ async def test_sidebar_remembers_expansion_sort_and_shows_status(browser_app, wi
         await page.locator('.q-menu .q-item').filter(has_text='Recent activity').click()
         await page.wait_for_function(f'({saved})().sort === "Recent activity"')
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await open_sidebar(page)
         await sort.click()
         await playwright.expect(page.locator('.q-menu .q-item').filter(has_text='Recent activity').locator('.q-icon')).not_to_have_class(re.compile('invisible'))
@@ -2845,7 +2861,7 @@ async def test_browser_theme_choice_persists_and_dark_mode_is_readable(browser_a
         await page.keyboard.press('Escape')
         await page.emulate_media(color_scheme='light')
         await page.reload()
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await playwright.expect(body).to_have_class(re.compile('body--dark'))  # Dark overrides the browser preference
         await page.locator('.messages table').wait_for()
         assert await page.evaluate('localStorage.getItem("dirigentenstab.theme")') == 'Dark'
@@ -2866,10 +2882,12 @@ async def test_browser_vm_state_dot_and_usage_sparklines(browser_app, width, hei
             'localStorage.setItem("dirigentenstab.sidebar.00000000-0000-0000-0000-000000000003", '
             'JSON.stringify({view: ["Agents", "VMs"], aliases: false}))')
         await page.goto(url + '/?vm=00000000-0000-0000-0000-000000000004&mode=ssh')
-        await page.wait_for_function('window.socket?.connected && window.did_handshake')
+        await wait_ready(page)
         await ensure_navigation_open(page)
         await playwright.expect(page.locator('.q-drawer [aria-label="VM Running"]').first).to_be_visible()
-        await page.keyboard.press('Escape')
+        if width < 900:  # Escape does not close the mobile drawer; it covers the header while open
+            await page.get_by_role('button', name='Close agent hierarchy', exact=True).click()
+            await page.get_by_label('Search agents and domains', exact=True).wait_for(state='hidden')
         await page.get_by_role('button', name='Agent details', exact=True).click()
         for label in ('CPU', 'Memory', 'Network'):
             await playwright.expect(page.locator(f'svg[aria-label="{label} last 6 hours"] polyline')).to_have_attribute('points', re.compile(r'^[\d.]+,[\d.]+ '))
