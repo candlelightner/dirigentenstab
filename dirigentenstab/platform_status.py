@@ -1,4 +1,5 @@
 import json
+import math
 import time
 
 STALE_SECONDS = 300
@@ -11,7 +12,10 @@ def read(path, now=None):
             status = json.load(file)
         if not isinstance(status, dict):
             return None
-        return {**status, 'stale': (time.time() if now is None else now) - float(status['updated']) > STALE_SECONDS}
+        updated = float(status['updated'])
+        if not math.isfinite(updated):
+            return None
+        return {**status, 'stale': (time.time() if now is None else now) - updated > STALE_SECONDS}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -20,14 +24,18 @@ def refusal(status):
     """Message for the first host that is not Up in a fresh status, else None."""
     if not status or status['stale']:
         return None
-    try:
-        for host in status.get('hosts') or []:
-            if host.get('status') != 'Up':
-                since = time.strftime('%H:%M', time.localtime(host['since']))
-                return (f"CloudStack host {host.get('name')} is {host.get('status')} since {since}; managed deployment "
-                        'refused before dispatch. Check platform_status and retry once the host is Up.')
-    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
-        return None
+    for host in status.get('hosts') or []:
+        if not isinstance(host, dict):
+            continue
+        if host.get('status') != 'Up':
+            try:
+                since = time.strftime('%H:%M', time.localtime(float(host['since'])))
+                when = f' since {since}'
+            except (KeyError, TypeError, ValueError, OverflowError, OSError):
+                when = ''
+            return (f"CloudStack host {host.get('name')} is {host.get('status')}{when}; managed deployment "
+                    'refused before dispatch. Check platform_status and retry once the host is Up.')
+    return None
 
 
 def banner(status):

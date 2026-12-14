@@ -145,3 +145,74 @@ def test_use_spool_dir_replaces_tmpfs_tempdir(tmp_path, monkeypatch):
         use_spool_dir(str(link))
     with tempfile.NamedTemporaryFile() as f:
         assert os.path.dirname(f.name) == str(spool)
+    use_spool_dir(str(spool))  # idempotent on existing directory
+
+
+async def test_store_upload_detects_dangling_symlink_as_existing(sftp_server):
+    port, root = sftp_server
+    (root / 'dangling').symlink_to('/nonexistent-target')
+    async with asyncssh.connect('127.0.0.1', port, known_hosts=None, config=None) as conn:
+        sftp = await conn.start_sftp_client()
+        with pytest.raises(FileExistsError):
+            await store_upload(sftp, '/', Upload('dangling', b'payload'))
+
+
+async def test_download_closes_connection_when_cancelled_during_setup():
+    import asyncio
+    from dirigentenstab.files import VMFiles
+
+    closed = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class HangingConn:
+        def close(self):
+            closed.append(True)
+
+        async def start_sftp_client(self):
+            started.set()
+            await release.wait()
+
+    class Service:
+        async def open_vm_connection(self, identity, vm_id, operation=None):
+            return HangingConn(), {}
+
+    files = VMFiles(Service())
+    app = FastAPI()
+    files.install(app)
+
+    async def identity_middleware(scope, receive, send):
+        scope['ds_identity'] = {'userid': 'u', '_session': 'sess-1'}
+        await app(scope, receive, send)
+
+    url = files.grant({'_session': 'sess-1'}, 'vm-1', '/file')
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=identity_middleware), base_url='http://test') as http:
+        task = asyncio.create_task(http.get(url))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert closed == [True]
+
+
+async def test_store_paste_sets_0600_and_rejects_symlink_dir(tmp_path, monkeypatch):
+    import stat
+    from dirigentenstab import files as files_module
+    from dirigentenstab.files import store_paste
+
+    png = b'\x89PNG\r\n\x1a\n' + b'\x00' * 16
+
+    class Server(asyncssh.SSHServer):
+        def begin_auth(self, username):
+            return False
+
+    monkeypatch.setattr(files_module, 'PASTE_DIR', '/pastes')
+    async with asyncssh.create_server(Server, '127.0.0.1', 0, server_host_keys=[asyncssh.generate_private_key('ssh-ed25519')],
+                                      sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=str(tmp_path))) as server:
+        async with asyncssh.connect('127.0.0.1', server.get_port(), known_hosts=None, config=None) as conn:
+            path = await store_paste(conn, 'image/png', png)
+            assert stat.S_IMODE((tmp_path / path.lstrip('/')).stat().st_mode) == 0o600
+            monkeypatch.setattr(files_module, 'PASTE_DIR', '/link-pastes')
+            (tmp_path / 'link-pastes').symlink_to('/pastes')
+            with pytest.raises(OSError, match='not a directory'):
+                await store_paste(conn, 'image/png', png)

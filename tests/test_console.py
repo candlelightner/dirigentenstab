@@ -390,3 +390,23 @@ def test_guard_answers_cloudstack_outage_with_retry_page_not_login():
         page = client.get('/')
         assert page.status_code == 503 and 'retrying' in page.text and 'refresh' in page.text
         assert client.get('/api').status_code == 503
+
+
+def test_websocket_ticket_is_single_use_while_assets_remain_readable(setup, monkeypatch):
+    proxy, app, path, _ = setup
+    ticket = path.split('/')[2]
+    mock_http(monkeypatch, lambda req: httpx.Response(200, content=b'asset', headers={'content-type': 'text/plain'}))
+    with echo_server() as (port, _, closed), TestClient(app, base_url='https://app.example:3001') as client:
+        proxy.grants[ticket].websocket = f'ws://127.0.0.1:{port}/websockify?token=native-secret'
+        client.cookies.set('ds_session', 'one')
+        assert client.get(path).status_code == 200
+        with client.websocket_connect('/vm-console/' + ticket + '/ws', headers={'origin': 'https://app.example:3001'},
+                                     subprotocols=['binary']) as ws:
+            ws.send_bytes(b'hi')
+            assert ws.receive_bytes() == b'hi'
+        assert closed.wait(timeout=2)
+        assert client.get(path.split('vnc.html')[0] + 'app/ui.js').status_code == 200
+        with pytest.raises(WebSocketDisconnect) as exc, client.websocket_connect(
+                '/vm-console/' + ticket + '/ws', headers={'origin': 'https://app.example:3001'}):
+            pass
+        assert exc.value.code == 4403

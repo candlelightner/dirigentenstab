@@ -6,7 +6,7 @@ import pytest
 from cryptography.fernet import Fernet
 
 from dirigentenstab.cloud import CloudError
-from dirigentenstab.platform_status import banner, read, summary
+from dirigentenstab.platform_status import banner, read, refusal, summary
 from dirigentenstab.service import Service
 from dirigentenstab.store import Store
 
@@ -22,7 +22,7 @@ def status(path, *, age=0, host='Up', healthy=True, **extra):
 
 def test_reader_missing_invalid_stale_fresh(tmp_path):
     assert read(str(tmp_path / 'missing.json')) is None
-    for text in ('{', '[]', '{"healthy": true}', '{"updated": "x"}'):
+    for text in ('{', '[]', '{"healthy": true}', '{"updated": "x"}', '{"updated": NaN}', '{"updated": Infinity}'):
         (tmp_path / 'bad.json').write_text(text)
         assert read(str(tmp_path / 'bad.json')) is None
     assert read(status(tmp_path / 's.json', age=301))['stale'] is True
@@ -71,3 +71,9 @@ async def test_preflight_proceeds_when_stale_or_missing(service, tmp_path, stale
         status(tmp_path / 'status.json', age=900, host='Disconnected')
     with pytest.raises(AssertionError, match='must not be called'):  # got past pre-flight to the CloudStack catalogue
         await service._deploy_managed({'id': 'parent'}, NoCloud(), {})
+
+
+def test_refusal_handles_missing_or_none_since():
+    for host in ({'name': 'kvm1', 'status': 'Disconnected'}, {'name': 'kvm1', 'status': 'Disconnected', 'since': None}):
+        msg = refusal({'stale': False, 'hosts': [host]})
+        assert msg and 'CloudStack host kvm1 is Disconnected' in msg and 'refused before dispatch' in msg

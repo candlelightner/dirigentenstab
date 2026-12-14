@@ -1791,7 +1791,6 @@ class Service:
 
         The hub's managed key runs fixed docker commands only; the human is authorized for the agent, never the host VM.
         """
-        from .mcp_export import shell_key
         if not isinstance(agent_id, str) or not SHELL_AGENT.fullmatch(agent_id):
             raise ValueError('Invalid agent')
         agent = await self.authorize(identity, agent_id)
@@ -1801,10 +1800,9 @@ class Service:
             raise ValueError('No agent shell host is configured')
         self.store.audit(identity['userid'], 'open-agent-shell', agent_id)
         address, _ = await self.vm_address(await self.agent(record['owner_agent']), host)
-        key_id, token = shell_key(self, agent_id, identity['userid'])
         conn = await self.ssh_connect(address, record)
         try:
-            await self.ensure_agent_shell(conn, agent, key_id, token, progress)
+            await self.ensure_agent_shell(conn, agent, progress=progress, created_by=identity['userid'])
             await self.shell_tunnel.follow(host)
             if reason := await self.shell_tunnel.wait_ready():
                 (progress or (lambda text: None))(f'MCP tunnel unavailable: {reason}; re-run the agent-shell-host setup')
@@ -1813,16 +1811,19 @@ class Service:
             raise
         return conn, f'sudo -n docker exec -it -u dev -w /home/dev ws-{agent_id} bash -l'
 
-    async def ensure_agent_shell(self, conn, agent, key_id, token, progress=None):
+    async def ensure_agent_shell(self, conn, agent, key_id=None, token=None, progress=None, *, created_by=None):
         """Idempotently build the agent's image, create or start its container; the token travels only over SSH stdin.
 
         One lock per agent so two tabs never build or create twice. A container whose image differs from the expected
         one (spec change, base rebuild) is recreated; the home volume stays.
         """
+        from .mcp_export import shell_key
         lock = self._shell_locks.setdefault(agent['id'], asyncio.Lock())
         if lock.locked() and progress:
             progress('Waiting for another build of this agent image…')
         async with lock:
+            if key_id is None:
+                key_id, token = shell_key(self, agent['id'], created_by or agent['id'])
             await self._ensure_agent_shell(conn, agent, key_id, token, progress or (lambda text: None))
 
     async def _ensure_agent_shell(self, conn, agent, key_id, token, progress):

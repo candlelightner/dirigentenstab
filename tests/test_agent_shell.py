@@ -565,3 +565,67 @@ async def test_shell_url_uses_the_tunnel_gateway_and_changes_the_config_label(sv
     stale = FakeConn('true key1 sha256:base ' + old)
     await svc.ensure_agent_shell(stale, agent, 'key1', 'tok')
     assert any(c.startswith('sudo -n docker rm -f') for c in stale.commands)
+
+
+def test_shell_script_preserves_codex_sections_parses_jsonc_and_stays_quiet_noninteractive(tmp_path):
+    script = Path(__file__).parent.parent / 'docker' / 'agent-shell' / 'dirigentenstab.sh'
+    home = tmp_path / 'home'
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    for tool in ('codex', 'opencode'):
+        stub = bin_dir / tool
+        stub.write_text('#!/bin/sh\nexit 0\n')
+        stub.chmod(0o755)
+    (home / '.codex').mkdir(parents=True)
+    (home / '.codex/config.toml').write_text(
+        'model = "o3"\n\n[mcp_servers.dirigentenstab]\nurl = "http://old:3901/mcp/a"\n\n[mcp_servers.other]\ncommand = "echo"\n')
+    (home / '.config/opencode').mkdir(parents=True)
+    (home / '.config/opencode/opencode.json').write_text(
+        '{\n  // JSONC comment with "https://x"\n  "theme": "dark", /* block */\n  "arr": [1, 2,],\n}\n')
+    env = {'HOME': str(home), 'PATH': f"{bin_dir}:{os.environ['PATH']}",
+           'DIRIGENTENSTAB_MCP_URL': URL, 'DIRIGENTENSTAB_MCP_KEY': 'dsk_dummy'}
+    non_interactive = subprocess.run(['bash', '-c', f'. {script}'], env=env, check=True, capture_output=True, text=True)
+    assert non_interactive.stdout == '' and non_interactive.stderr == ''
+    toml = (home / '.codex/config.toml').read_text()
+    assert 'model = "o3"' in toml and '[mcp_servers.other]' in toml and 'command = "echo"' in toml
+    assert 'http://old:3901' not in toml and URL in toml
+    opencode = json.loads((home / '.config/opencode/opencode.json').read_text())
+    assert opencode['theme'] == 'dark' and opencode['mcp']['dirigentenstab']['url'] == URL
+
+    # Broken opencode.json fails gracefully without stack trace or clobbering.
+    (home / '.config/opencode/opencode.json').write_text('{not valid json')
+    broken = subprocess.run(['bash', '-c', f'. {script}'], env=env, check=True, capture_output=True, text=True)
+    assert broken.stderr == '' and (home / '.config/opencode/opencode.json').read_text() == '{not valid json'
+
+    # Interactive shell prints the login banner.
+    interactive = subprocess.run(['bash', '-ic', f'. {script}'], env=env, check=True, capture_output=True, text=True)
+    assert 'Hub MCP registered.' in interactive.stdout
+
+
+def test_dockerfile_and_host_skill_harden_sudoers_and_default_docker_bridge():
+    dockerfile = (Path(__file__).parent.parent / 'docker' / 'agent-shell' / 'Dockerfile').read_text()
+    assert 'chmod 0440 /etc/sudoers.d/dev' in dockerfile
+    skill = (Path(__file__).parent.parent / 'dirigentenstab' / 'skills' / 'agent-shell-host.md').read_text()
+    assert '172.17.0.0/16' in skill and 'docker0' in skill
+
+
+async def test_concurrent_open_agent_shell_mints_only_one_shell_key(svc, monkeypatch):
+    import asyncio
+    svc.save_agent_shell_host(OWNER, 'vm-main')
+
+    async def authorize(identity, agent_id, **kwargs):
+        return await svc.agent(agent_id)
+
+    async def vm_address(owner_agent, host):
+        return '10.50.0.2', {}
+
+    async def ssh_connect(address, record):
+        return FakeConn()
+
+    monkeypatch.setattr(svc, 'authorize', authorize)
+    monkeypatch.setattr(svc, 'vm_address', vm_address)
+    monkeypatch.setattr(svc, 'ssh_connect', ssh_connect)
+    monkeypatch.setattr(svc.shell_tunnel, 'follow', lambda host: asyncio.sleep(0))
+    monkeypatch.setattr(svc.shell_tunnel, 'wait_ready', lambda: asyncio.sleep(0, result=''))
+    await asyncio.gather(svc.open_agent_shell(OWNER, AGENT), svc.open_agent_shell(OWNER, AGENT))
+    assert svc.store.one("SELECT COUNT(*) AS n FROM mcp_export_keys WHERE agent_id=? AND label='shell'", (AGENT,))['n'] == 1

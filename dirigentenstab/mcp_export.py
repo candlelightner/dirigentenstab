@@ -8,6 +8,7 @@ import ipaddress
 import re
 import secrets
 import socket
+import threading
 import time
 import uuid
 from urllib.parse import urlsplit
@@ -56,13 +57,20 @@ def _digest(secret):
     return hashlib.sha256(secret.encode()).hexdigest()
 
 
-def _mint(service, agent_id, label, created_by, *, seal=False):
+_MINT_LOCK = threading.Lock()
+
+
+def _mint(service, agent_id, label, created_by, *, seal=False, conn=None):
     key_id, secret = secrets.token_hex(8), secrets.token_urlsafe(32)
     token = f'dsk_{key_id}_{secret}'
     service._remember_secret(token)
-    service.store.execute('INSERT INTO mcp_export_keys(id,agent_id,label,hash,sealed,created_by,created) VALUES(?,?,?,?,?,?,?)',
-                          (key_id, agent_id, label, _digest(secret), service.store.seal(token) if seal else None,
-                           created_by, time.time()))
+    sql = 'INSERT INTO mcp_export_keys(id,agent_id,label,hash,sealed,created_by,created) VALUES(?,?,?,?,?,?,?)'
+    args = (key_id, agent_id, label, _digest(secret), service.store.seal(token) if seal else None,
+            created_by, time.time())
+    if conn is not None:
+        conn.execute(sql, args)
+    else:
+        service.store.execute(sql, args)
     return key_id, token
 
 
@@ -106,26 +114,30 @@ def vm_key(service, agent_id, vm_id):
     """The agent's reusable export token for one VM, minted on first use so the agent never sees it."""
     from .runtime import CURRENT_RUN
     label = 'vm:' + str(vm_id)
-    row = service.store.one('SELECT sealed FROM mcp_export_keys WHERE agent_id=? AND label=? AND sealed IS NOT NULL '
-                            'AND revoked IS NULL', (agent_id, label))
-    if row:
-        return service.store.open(row['sealed'])
-    run = service.store.one('SELECT c.human_id FROM chat_runs r JOIN conversations c ON c.id=r.conversation_id '
-                            'WHERE r.id=?', (CURRENT_RUN.get(),))
-    if not vm_id or not run:
-        raise PermissionError('{{mcp_key}} is available only to run_vm_command and write_vm_secret_file in a conversation')
-    key_id, token = _mint(service, agent_id, label, run['human_id'], seal=True)
+    with _MINT_LOCK, service.store.connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute('SELECT sealed FROM mcp_export_keys WHERE agent_id=? AND label=? AND sealed IS NOT NULL '
+                           'AND revoked IS NULL', (agent_id, label)).fetchone()
+        if row:
+            return service.store.open(row['sealed'])
+        run = conn.execute('SELECT c.human_id FROM chat_runs r JOIN conversations c ON c.id=r.conversation_id '
+                           'WHERE r.id=?', (CURRENT_RUN.get(),)).fetchone()
+        if not vm_id or not run:
+            raise PermissionError('{{mcp_key}} is available only to run_vm_command and write_vm_secret_file in a conversation')
+        key_id, token = _mint(service, agent_id, label, run['human_id'], seal=True, conn=conn)
     service.store.audit(agent_id, 'mcp-key-create', key_id)
     return token
 
 
 def shell_key(service, agent_id, created_by):
     """The agent's reusable export token for its shell container as (key id, token); minted on first use or after revocation."""
-    row = service.store.one("SELECT id,sealed FROM mcp_export_keys WHERE agent_id=? AND label='shell' AND sealed IS NOT NULL "
-                            'AND revoked IS NULL', (agent_id,))
-    if row:
-        return row['id'], service.store.open(row['sealed'])
-    key_id, token = _mint(service, agent_id, 'shell', created_by, seal=True)
+    with _MINT_LOCK, service.store.connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute("SELECT id,sealed FROM mcp_export_keys WHERE agent_id=? AND label='shell' AND sealed IS NOT NULL "
+                           'AND revoked IS NULL', (agent_id,)).fetchone()
+        if row:
+            return row['id'], service.store.open(row['sealed'])
+        key_id, token = _mint(service, agent_id, 'shell', created_by, seal=True, conn=conn)
     service.store.audit(created_by, 'mcp-key-create', key_id)
     return key_id, token
 
@@ -137,10 +149,14 @@ async def authenticate(service, authorization, path_agent):
     if not key or not hmac.compare_digest(key['hash'], _digest(match[2])):
         raise Unauthorized()
     acting = path_agent or key['agent_id'] or GLOBAL_ADMIN_AGENT
+    target = await service.agent(acting)
     if key['agent_id'] and acting != key['agent_id']:
-        chain = await service.agent_chain(await service.agent(acting))
-        if key['agent_id'] not in {member['id'] for member in chain[:-1]}:
-            raise PermissionError('This key cannot act as that agent')
+        if key['agent_id'] == GLOBAL_ADMIN_AGENT:
+            await service.agent(GLOBAL_ADMIN_AGENT)
+        else:
+            chain = await service.agent_chain(target)
+            if key['agent_id'] not in {member['id'] for member in chain[:-1]}:
+                raise PermissionError('This key cannot act as that agent')
     service.store.execute('UPDATE mcp_export_keys SET last_used=? WHERE id=?', (time.time(), key['id']))
     return key, acting
 
@@ -162,7 +178,7 @@ class Exports:
 
     async def start(self):
         async with self.starting:
-            if self.task:
+            if self.task and not self.task.done():
                 return
             await self._start()
 
@@ -170,16 +186,24 @@ class Exports:
         ready = asyncio.Event()
 
         async def serve():
-            async with self.manager.run():
+            try:
+                async with self.manager.run():
+                    ready.set()
+                    await asyncio.Event().wait()
+            finally:
                 ready.set()
-                await asyncio.Event().wait()
+
         self.task = asyncio.create_task(serve())
         await ready.wait()
+        if self.task.done():
+            task, self.task = self.task, None
+            await task
 
     async def stop(self):
-        if self.task:
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
+        task, self.task = self.task, None
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def __call__(self, scope, receive, send):
         try:
@@ -261,6 +285,8 @@ class Exports:
             for mutation in state['mutations'].values():
                 if mutation['status'] == 'running':
                     mutation['status'] = 'uncertain'
+            save()
+            store.execute('UPDATE chat_runs SET status=?,updated=? WHERE id=?', (status, time.time(), operation_id))
             raise
         except Exception as exc:
             result = {'error': str(diagnose(exc, operation_id=operation_id, agent_id=acting, tool=name))}

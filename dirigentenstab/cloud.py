@@ -23,26 +23,31 @@ class CloudError(RuntimeError):
 
 AUTH_PARAMS = frozenset({'apikey', 'secretkey', 'signature', 'signatureversion', 'sessionkey',
                          'command', 'response'})
+LOCAL_COMMANDS = frozenset({'help', 'version', 'switch', 'set', 'sync', 'exit', 'api'})
 SENSITIVE_FIELD = re.compile(r'(?i)(password|secret|private.?key|api.?key|sessionkey|cookie|token|userdata)')
 TOKEN_COUNT = re.compile(r'^(?:input|output|cache_write|cache_read|input_audio|cache_audio_read|output_audio|prompt_cache_hit|prompt_cache_miss|reasoning|estimated|usable)_tokens$')
 NAME = re.compile(r'^[a-z][a-zA-Z0-9]{1,80}$')
 PARAM_NAME = re.compile(r'^[a-z][a-z0-9]*(?:\[\d{1,3}\]\.[a-z][a-z0-9]*)?$')
 
 def redact(value, secrets=()):
-    if isinstance(value, dict):
-        return {k: v if TOKEN_COUNT.fullmatch(str(k)) and type(v) is int and v >= 0
-                or k == 'data' and value.get('kind') == 'binary'  # base64 image payload: redaction must not corrupt it
-                else '[redacted]' if SENSITIVE_FIELD.search(str(k)) else redact(v, secrets)
-                for k, v in value.items()}
-    if isinstance(value, list):
-        return [redact(item, secrets) for item in value]
-    if isinstance(value, str):
-        for secret in secrets:
-            if secret and len(secret) >= 8:
-                value = value.replace(secret, '[redacted]')
-        value = re.sub(r'-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----',
-                       '[redacted private key]', value, flags=re.S)
-    return value
+    ordered = sorted((s for s in secrets if s and len(s) >= 8), key=len, reverse=True)
+
+    def walk(item):
+        if isinstance(item, dict):
+            return {k: v if TOKEN_COUNT.fullmatch(str(k)) and type(v) is int and v >= 0
+                    or k == 'data' and item.get('kind') == 'binary'  # base64 image payload: redaction must not corrupt it
+                    else '[redacted]' if SENSITIVE_FIELD.search(str(k)) else walk(v)
+                    for k, v in item.items()}
+        if isinstance(item, list):
+            return [walk(entry) for entry in item]
+        if isinstance(item, str):
+            for secret in ordered:
+                item = item.replace(secret, '[redacted]')
+            item = re.sub(r'-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----',
+                          '[redacted private key]', item, flags=re.S)
+        return item
+
+    return walk(value)
 
 
 def error_detail(detail, params, secrets=()):
@@ -197,13 +202,13 @@ class Cloud:
     async def raw(self, command, params=None):
         if not isinstance(command, str) or not NAME.fullmatch(command):
             raise ValueError('Invalid CloudStack command')
-        if command.lower() in {'help', 'version', 'switch', 'set', 'sync', 'exit'}:
+        if command.lower() in LOCAL_COMMANDS:
             raise ValueError('CloudMonkey local commands are not CloudStack APIs')
         args = []
         for key, value in (params or {}).items():
             if not isinstance(key, str) or not PARAM_NAME.fullmatch(key):
                 raise ValueError('Invalid parameter')
-            if key in AUTH_PARAMS:
+            if key.split('[')[0].lower() in AUTH_PARAMS:
                 raise ValueError('CloudStack authentication is selected by the server')
             if key == 'filepath':
                 raise ValueError('CloudMonkey local file uploads are forbidden')
@@ -268,7 +273,7 @@ class Cloud:
     async def execute(self, command, params):
         if not isinstance(command, str) or not NAME.fullmatch(command):
             raise ValueError('Invalid CloudStack command')
-        if command.lower() in {'help', 'version', 'switch', 'set', 'sync', 'exit'}:
+        if command.lower() in LOCAL_COMMANDS:
             raise ValueError('CloudMonkey local commands are not CloudStack APIs')
         cached = self._metadata is not None and time.monotonic() - self._metadata_time <= 300
         try:

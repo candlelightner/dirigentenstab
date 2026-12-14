@@ -22,7 +22,7 @@ class MCP:
         self.store = service.store
 
     async def _can_manage_servers(self, identity):
-        if identity.get('_agent_id'):
+        if identity.get('_agent_id') or identity.get('type') != 1:
             return False
         try:
             await self.service.authorize(identity, APP_ROOT_AGENT)
@@ -93,14 +93,14 @@ class MCP:
             for server in servers]}
 
     async def save_server(self, identity, name, url, token=None, server_id=None, enabled=True):
-        if identity.get('_agent_id'):
-            raise PermissionError('MCP endpoint configuration requires a human administrator')
+        if identity.get('_agent_id') or identity.get('type') != 1:
+            raise PermissionError('MCP endpoint configuration requires a platform administrator')
         await self.service.authorize(identity, APP_ROOT_AGENT)
         if not isinstance(name, str) or not name.strip() or len(name) > 100 or not name.isprintable():
             raise ValueError('Use a printable MCP server name of 1–100 characters')
         if not isinstance(url, str) or len(url) > 2048 or any(c.isspace() or ord(c) < 32 for c in url):
             raise ValueError('Use an HTTPS MCP endpoint without whitespace')
-        endpoint(url)
+        url = endpoint(url)
         parsed = urlsplit(url)
         if parsed.scheme != 'https' or parsed.port == 0:
             raise ValueError('MCP endpoints must use HTTPS')

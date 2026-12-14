@@ -514,3 +514,41 @@ async def test_global_login_cap_limits_spread_guessing(store):
             await auth.login('', '', 'd%d' % n)
     with pytest.raises(PermissionError, match='Too many'):
         await auth.login('', '', 'fresh')
+
+
+async def test_successful_logins_do_not_consume_global_lockout_and_failed_attempts_persist(store, monkeypatch):
+    from dirigentenstab import auth as auth_module
+
+    def cloud_login(request):
+        return httpx.Response(200, json={'loginresponse': {
+            'userid': 'person', 'username': 'admin', 'domainid': 'root', 'account': 'admin',
+            'type': 1, 'sessionkey': 's'}})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(auth_module.httpx, 'AsyncClient',
+                        lambda **kwargs: client_type(transport=httpx.MockTransport(cloud_login), **kwargs))
+    monkeypatch.setattr(auth_module.time, 'time', lambda: 1000.0)  # identical timestamps must not remove other attempts
+    auth = Auth(SimpleNamespace(store=store, settings=SimpleNamespace(
+        cloudstack_url='https://cloud.invalid/client/api', session_seconds=3600)))
+    # Seed one failed global attempt first, then run 40+ successful logins; the failed row stays, successes clear theirs.
+    with pytest.raises(PermissionError, match='Invalid login'):
+        await auth.login('', '', 'd0')
+    for n in range(GLOBAL_LOGIN_ATTEMPTS + 5):
+        token, _ = await auth.login(f'user{n}', 'pw', '/')
+        assert token
+    assert store.one('SELECT COUNT(*) AS n FROM login_attempts WHERE bucket=?', (auth.digest('all'),))['n'] == 1
+
+
+@pytest.mark.parametrize('variants', [
+    [('', 'Admin'), ('/', 'admin'), (' / ', ' ADMIN ')],
+    [('ROOT', 'Alice'), ('root', 'alice'), ('/Root/', ' ALICE ')],
+])
+async def test_login_rate_limit_normalizes_domain_and_username_casing(store, variants):
+    auth = Auth(SimpleNamespace(store=store))
+    for i in range(USER_LOGIN_ATTEMPTS):
+        domain, user = variants[i % len(variants)]
+        with pytest.raises(PermissionError, match='Invalid login'):
+            await auth.login(user, '', domain)
+    for domain, user in variants:
+        with pytest.raises(PermissionError, match='Too many'):
+            await auth.login(user, '', domain)

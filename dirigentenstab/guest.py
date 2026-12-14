@@ -103,22 +103,17 @@ class Guest:
         )
 
     async def run_vm_command(self, agent_id: str, vm_id: str, command: str, timeout: int = 120,  # noqa: ASYNC109
-                             env: dict | None = None, *, _stdin: str | None = None):
+                             env: dict | None = None, *, _stdin: str | None = None, _target: tuple | None = None):
         if not isinstance(command, str) or not command.strip() or len(command) > 32768 or '\0' in command:
             raise ValueError('Command must contain 1–32768 characters without NUL')
         if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 600:
             raise ValueError('Timeout must be between 1 and 600 seconds')
         if env:
             if (not isinstance(env, dict) or len(env) > 32 or any(
-                    not isinstance(key, str) or not ENV_NAME.fullmatch(key) or not isinstance(value, str)
+                    not isinstance(key, str) or not ENV_NAME.fullmatch(key)
+                    or not isinstance(value, str) or '\0' in value or len(value) > 65536
                     for key, value in env.items())):
-                raise ValueError('env must map up to 32 variable names to strings')
-            # The script travels over stdin, so expanded secrets never appear in a process list on either side.
-            exports = ''
-            for key, value in env.items():
-                exports += f'export {key}={shlex.quote(await self.service.expand_secrets(agent_id, value, vm_id))}\n'
-            _stdin = exports + command
-            command = 'sh -c \'eval "$(cat)"\''
+                raise ValueError('env must map up to 32 variable names to strings without NUL')
         output = {'stdout': bytearray(), 'stderr': bytearray()}
         result = {'exit_code': None, 'stdout': '', 'stderr': '', 'timeout': False, 'error': None, 'executed': False}
         limit = self.service.settings.max_output
@@ -132,7 +127,17 @@ class Guest:
 
         try:
             async with self.slots, asyncio.timeout(timeout):
-                address, record = await self._target(agent_id, vm_id)
+                address, record = _target or await self._target(agent_id, vm_id)
+                if env:
+                    # The script travels over stdin, so expanded secrets never appear in a process list on either side.
+                    exports = ''
+                    for key, value in env.items():
+                        expanded = await self.service.expand_secrets(agent_id, value, vm_id)
+                        if '\0' in expanded:
+                            raise ValueError('env values must not contain NUL')
+                        exports += f'export {key}={shlex.quote(expanded)}\n'
+                    _stdin = exports + command
+                    command = 'if command -v bash >/dev/null 2>&1; then exec bash -c \'eval "$(cat)"\'; else exec sh -c \'eval "$(cat)"\'; fi'
                 async with self._connection(address, record) as connection:
                     async with connection.create_process(command, encoding=None) as process:
                         result['executed'] = True
@@ -170,10 +175,17 @@ class Guest:
         if (not isinstance(path, str) or not isinstance(content, str) or not 1 <= len(path) <= 1024 or '\0' in path
                 or not path.startswith(('/', '~/')) or len(content) > MAX_FILE):
             raise ValueError('Path must be absolute or start with ~/ and content must fit the transfer limit')
+        try:
+            target = await self._target(agent_id, vm_id)
+        except (PermissionError, ValueError):
+            self.service.store.audit(agent_id, 'run_vm_command', vm_id, 'denied')
+            raise
         content = await self.service.expand_secrets(agent_id, content, vm_id)
         script = ('umask 077; p=$1; case $p in "~/"*) p=$HOME/${p#"~/"};; esac; '
-                  'mkdir -p "$(dirname "$p")" && cat > "$p" && chmod 600 "$p"')
-        result = await self.run_vm_command(agent_id, vm_id, f'sh -c {shlex.quote(script)} sh {shlex.quote(path)}', _stdin=content)
+                  'd=$(dirname "$p"); mkdir -p "$d" && t=$(mktemp "$d/.tmp.XXXXXX") && '
+                  '{ cat > "$t" && chmod 600 "$t" && mv -f "$t" "$p" || { rm -f "$t"; exit 1; }; }')
+        result = await self.run_vm_command(agent_id, vm_id, f'sh -c {shlex.quote(script)} sh {shlex.quote(path)}',
+                                           _stdin=content, _target=target)
         return {**result, 'path': path, 'bytes': len(content.encode())} if result['exit_code'] == 0 else result
 
     def _workspace(self, agent_id):
@@ -212,6 +224,8 @@ class Guest:
             local_name = self._filename(source if direction == 'upload' else destination)
             workspace = self._workspace(agent_id)
         maximum = MAX_ASSET if asset else MAX_FILE
+        limit_error = (f'File exceeds the {maximum // 1024 // 1024} MiB transfer limit'
+                       if maximum >= 1024 * 1024 else f'File exceeds the {maximum} B transfer limit')
         transferred = 0
         temporary = '.download-' + secrets.token_hex(16)
         directory = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -227,7 +241,7 @@ class Guest:
                                 if not stat.S_ISREG(os.fstat(local.fileno()).st_mode):
                                     raise ValueError('Upload source must be a regular file')
                                 if os.fstat(local.fileno()).st_size > maximum:
-                                    raise ValueError('File exceeds the 8 MiB transfer limit')
+                                    raise ValueError(limit_error)
                                 if asset:
                                     def verify():
                                         digest = hashlib.file_digest(local, 'sha256').hexdigest()
@@ -239,7 +253,7 @@ class Guest:
                                     while data := local.read(65536):
                                         transferred += len(data)
                                         if transferred > maximum:
-                                            raise ValueError('File exceeds the 8 MiB transfer limit')
+                                            raise ValueError(limit_error)
                                         await remote.write(data)
                         else:
                             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -248,8 +262,8 @@ class Guest:
                                 async with sftp.open(source, 'rb') as remote:
                                     while data := await remote.read(65536):
                                         transferred += len(data)
-                                        if transferred > MAX_FILE:
-                                            raise ValueError('File exceeds the 8 MiB transfer limit')
+                                        if transferred > maximum:
+                                            raise ValueError(limit_error)
                                         local.write(data)
                                 local.flush()
                                 os.fsync(local.fileno())

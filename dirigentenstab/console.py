@@ -35,6 +35,7 @@ class _Grant:
     expires: float
     origin: str
     websocket: str
+    ws_used: bool = False
 
 
 class ConsoleProxy:
@@ -140,6 +141,9 @@ class ConsoleProxy:
                 if duplicate_ticket and duplicate_ticket != ticket:
                     raise PermissionError('Console ticket mismatch')
                 grant = self._grant(socket.scope, ticket)
+                if grant.ws_used:
+                    raise PermissionError('Console ticket already used')
+                grant.ws_used = True
             except PermissionError:
                 await socket.close(code=4403)
                 return

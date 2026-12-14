@@ -306,6 +306,62 @@ async def test_secret_env_and_file_travel_over_stdin_never_the_command_line(gues
             await guest.write_vm_secret_file('agent', 'vm', '/tmp/x', '{{secret:OTHER}}')
         with pytest.raises(ValueError, match='env must'):
             await guest.run_vm_command('agent', 'vm', 'id', env={'bad-name': 'x'})
+        with pytest.raises(ValueError, match='env must'):
+            await guest.run_vm_command('agent', 'vm', 'id', env={'X': 'a\x00b'})
+        with pytest.raises(ValueError, match='env must'):
+            await guest.run_vm_command('agent', 'vm', 'id', env={'X': 'a' * 65537})
         with pytest.raises(ValueError, match='Path must'):
             await guest.write_vm_secret_file('agent', 'vm', 'relative/path', 'x')
         assert len(seen) == count
+        assert 'mktemp' in seen[-1][0] and 'mv -f' in seen[-1][0]
+        assert 'bash -c' in seen[-2][0] and 'sh -c' in seen[-2][0]
+
+
+async def test_unauthorized_vm_never_expands_secrets(guest, monkeypatch):
+    expanded = []
+
+    async def expand(agent_id, text, vm_id=None):
+        expanded.append((agent_id, vm_id, text))
+        return text
+
+    monkeypatch.setattr(guest.service, 'expand_secrets', expand)
+    with pytest.raises(PermissionError, match='not accessible'):
+        await guest.run_vm_command('agent', 'other-vm', 'id', env={'K': '{{mcp_key}}'})
+    with pytest.raises(PermissionError, match='not accessible'):
+        await guest.write_vm_secret_file('agent', 'other-vm', '/tmp/k', '{{mcp_key}}')
+    assert expanded == []
+
+
+async def test_asset_size_limit_error_reports_asset_limit_not_8_mib(guest, tmp_path, monkeypatch):
+    import hashlib
+    from scripts.stage_guest_asset import stage
+
+    assets = tmp_path / 'approved'
+    source = tmp_path / 'bundle'
+    source.write_bytes(b'x' * 32)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    stage(assets, source, 'driver', 'Guest driver', 'agent', digest)
+    guest.service.settings.guest_assets = str(assets)
+    monkeypatch.setattr(guest_module, 'MAX_ASSET', 32)
+    asset_file = assets / (digest + '.bin')
+    assets.chmod(0o755)
+    asset_file.chmod(0o644)
+    asset_file.write_bytes(b'x' * 64)
+
+    host = asyncssh.generate_private_key('ssh-ed25519')
+
+    class Server(asyncssh.SSHServer):
+        def begin_auth(self, username):
+            return False
+
+    async with asyncssh.create_server(Server, '127.0.0.1', 0, server_host_keys=[host],
+                                      sftp_factory=lambda channel: asyncssh.SFTPServer(channel, chroot=str(tmp_path))) as server:
+        _, record = await guest.prepare_vm_config('agent')
+        record.update(host_key=host.export_public_key().decode(), port=server.get_port())
+
+        async def target(*args):
+            return '127.0.0.1', record
+
+        monkeypatch.setattr(guest, '_target', target)
+        with pytest.raises(ValueError, match='32 B transfer limit'):
+            await guest.transfer_vm_file('agent', 'vm', 'asset:driver', '/out', 'upload')

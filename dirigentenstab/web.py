@@ -74,7 +74,9 @@ def build_ui(service, auth, runtime=None):
     console_proxy.install(app)
     vm_files = VMFiles(service)
     vm_files.install(app)
-    Exports(service, runtime).install(app)
+    exports = Exports(service, runtime)
+    exports.install(app)
+    app.on_shutdown(exports.stop)
     app.add_static_file(local_file=SIGNET, url_path='/signet.svg')
 
     @app.get('/login', response_class=HTMLResponse)

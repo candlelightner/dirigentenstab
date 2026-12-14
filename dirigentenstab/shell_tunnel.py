@@ -6,6 +6,7 @@ HTTP over the VM-local bridge while SSH carries it to the hub. Per-agent bearer 
 """
 
 import asyncio
+from contextlib import suppress
 import logging
 import os
 import shutil
@@ -47,7 +48,7 @@ class ShellTunnel:
     async def start(self, app):
         """Serve `app` (restricted) on a private unix socket and start following the designated host."""
         if not self.local:
-            directory = tempfile.mkdtemp(prefix='dirigentenstab-tunnel-')  # mode 0700
+            directory = tempfile.mkdtemp(prefix='dirigentenstab-tunnel-', dir='/tmp')  # mode 0700; short path avoids AF_UNIX 107-byte limit
             self.socket = os.path.join(directory, 'app.sock')
             config = uvicorn.Config(Restricted(app), uds=self.socket, lifespan='off', log_level='warning')
             config.load()
@@ -58,10 +59,13 @@ class ShellTunnel:
             self.supervisor = asyncio.create_task(self._supervise())
 
     async def stop(self):
-        for task in (self.supervisor, self.worker):
-            if task:
-                task.cancel()
+        tasks = [task for task in (self.supervisor, self.worker) if task]
         self.supervisor = self.worker = None
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with suppress(asyncio.CancelledError):
+                await task
         self.host, self.up = '', False
         if self.local:
             self.local.should_exit = True
@@ -71,6 +75,9 @@ class ShellTunnel:
 
     async def pipe(self, reader, writer):
         """Relay one forwarded connection to the restricted local server."""
+        if not self.socket:
+            writer.close()
+            return
         try:
             upstream_reader, upstream_writer = await asyncio.open_unix_connection(self.socket)
         except OSError:
@@ -82,11 +89,17 @@ class ShellTunnel:
                 while data := await source.read(65536):
                     target.write(data)
                     await target.drain()
+                if getattr(target, 'can_write_eof', lambda: False)():
+                    target.write_eof()
+                else:
+                    target.close()
             except (OSError, asyncssh.Error):
-                pass
-            finally:
                 target.close()
-        await asyncio.gather(copy(reader, upstream_writer), copy(upstream_reader, writer))
+        try:
+            await asyncio.gather(copy(reader, upstream_writer), copy(upstream_reader, writer))
+        finally:
+            upstream_writer.close()
+            writer.close()
 
     async def follow(self, host):
         """Hold the tunnel to `host` (restart when it changes or died); stop when empty."""
@@ -147,16 +160,19 @@ class ShellTunnel:
         address, _ = await self.service.vm_address(await self.service.agent(record['owner_agent']), host)
         conn = await self.service.ssh_connect(address, record, keepalive_interval=15, keepalive_count_max=3)
         try:
-            found = await conn.run(f"sudo -n docker network inspect -f '{GATEWAY}' {SHELL_NETWORK}", check=False)
+            async with asyncio.timeout(20):
+                found = await conn.run(f"sudo -n docker network inspect -f '{GATEWAY}' {SHELL_NETWORK}", check=False)
             gateway = found.stdout.strip()
             if found.returncode or not gateway:
                 raise RuntimeError('the shell network does not exist')
             try:
-                await conn.start_server(lambda *_: self.pipe, gateway, SHELL_TUNNEL_PORT)
+                async with asyncio.timeout(20):
+                    await conn.start_server(lambda *_: self.pipe, gateway, SHELL_TUNNEL_PORT)
             except asyncssh.ChannelListenError:
                 raise RuntimeError(f'sshd refused to listen on {gateway}:{SHELL_TUNNEL_PORT}') from None
-            bound = await conn.run(f"ss -H -ltn 'sport = :{SHELL_TUNNEL_PORT}'", check=False)
-            if not bound.returncode and gateway not in bound.stdout:
+            async with asyncio.timeout(20):
+                bound = await conn.run(f"ss -H -ltn 'sport = :{SHELL_TUNNEL_PORT}'", check=False)
+            if not bound.returncode and f'{gateway}:{SHELL_TUNNEL_PORT}' not in bound.stdout:
                 raise RuntimeError('sshd did not listen on the shell network gateway (GatewayPorts clientspecified missing)')
             self.up, self.error = True, ''
             await conn.wait_closed()

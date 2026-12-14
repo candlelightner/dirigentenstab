@@ -18,7 +18,7 @@ REPO = {'name': 'docker', 'uri': 'https://download.docker.com/linux/ubuntu', 'su
 # ---- validation and rendering -------------------------------------------------------------------------------
 
 @pytest.mark.parametrize('field,bad', [
-    ('apt', 'Upper'), ('apt', '-x'), ('apt', 'a b'), ('apt', 'a;rm -rf /'), ('apt', '$(id)'), ('apt', 'a' * 64), ('apt', 'x\ny'),
+    ('apt', 'Upper'), ('apt', '-x'), ('apt', 'x-'), ('apt', 'a b'), ('apt', 'a;rm -rf /'), ('apt', '$(id)'), ('apt', 'a' * 64), ('apt', 'x\ny'),
     ('npm', 'left pad'), ('npm', 'a;b'), ('npm', '`id`'), ('npm', 'pkg@$(id)'), ('npm', 'https://evil/x.tgz'), ('npm', 'git+ssh://x'),
     ('pip', 'a b'), ('pip', 'x&&id'), ('pip', 'git+https://x/y'), ('pip', '-r/etc/passwd'), ('pip', 'x==1;id'),
     ('harnesses', 'rm'), ('harnesses', 'claude'),
@@ -340,3 +340,12 @@ async def test_url_approval_shows_sha256_and_requires_it(env):
     assert result['request']['status'] == 'pending'
     with pytest.raises(ValueError):
         await set_image(env, 'child', 'child', {'urls': [{'name': 'tool', 'url': 'https://x.example/t'}]}, call='nosha')
+
+
+def test_apt_repo_preserves_gpg_keyring_extension():
+    assert shell_image.normalize({'apt': ['a', 'g++']}) == {'apt': ['a', 'g++']}
+    gpg_repo = {**REPO, 'name': 'nodesource', 'key_url': 'https://deb.nodesource.com/gpgkey/nodesource-repo.gpg?v=1'}
+    rendered = shell_image.render({'apt_repos': [gpg_repo]})
+    assert '/etc/apt/keyrings/nodesource.gpg' in rendered
+    assert 'signed-by=/etc/apt/keyrings/nodesource.gpg]' in rendered
+    assert '/etc/apt/keyrings/nodesource.asc' not in rendered
