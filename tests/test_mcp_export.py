@@ -262,21 +262,33 @@ async def test_cancelled_tool_call_persists_interrupted_status_and_uncertain_mut
     assert [m['status'] for m in checkpoint['mutations'].values()] == ['uncertain']
 
 
-async def test_global_admin_key_acts_as_main_and_descendant_and_invalid_agent_returns_403(e):
+async def test_per_agent_global_admin_key_follows_ancestry_and_invalid_agent_returns_403(e):
     e.store.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials) VALUES(?,?,?,?,?,?)',
                     (APP_ROOT_AGENT, 'Main', 'main-d', 'a', 'u', e.store.seal({})))
+    e.store.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials) VALUES(?,?,?,?,?,?)',
+                    ('ga-child', 'GA Child', 'ga-child-d', 'a', 'u', e.store.seal({})))
     e.store.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials,enabled) VALUES(?,?,?,?,?,?,0)',
                     ('disabled', 'Disabled', 'disabled-d', 'a', 'u', e.store.seal({})))
+    orig_chain = e.service.agent_chain
+
+    async def chain(agent):
+        if agent['id'] == 'ga-child':
+            return [await e.service.agent(GLOBAL_ADMIN_AGENT), agent]
+        return await orig_chain(agent)
+
+    e.service.agent_chain = chain
     ga_key = await mcp_export.create_key(e.service, OWNER, GLOBAL_ADMIN_AGENT, 'ga')
     glob = await mcp_export.create_key(e.service, OWNER, None, 'g')
-    assert json.loads((await call(e, ga_key, 'search_api', {'query': 'q'}, f'/mcp/{APP_ROOT_AGENT}'))['content'][0]['text'])['agent'] == APP_ROOT_AGENT
-    assert json.loads((await call(e, ga_key, 'search_api', {'query': 'q'}, '/mcp/child'))['content'][0]['text'])['agent'] == 'child'
+    assert (await rpc(e, ga_key, 'tools/list', path=f'/mcp/{APP_ROOT_AGENT}')).status_code == 403
+    assert (await rpc(e, ga_key, 'tools/list', path='/mcp/child')).status_code == 403
+    assert json.loads((await call(e, ga_key, 'search_api', {'query': 'q'}, '/mcp/ga-child'))['content'][0]['text'])['agent'] == 'ga-child'
+    assert json.loads((await call(e, glob, 'search_api', {'query': 'q'}, f'/mcp/{APP_ROOT_AGENT}'))['content'][0]['text'])['agent'] == APP_ROOT_AGENT
     assert (await rpc(e, glob, 'tools/list', path='/mcp/nonexistent')).status_code == 403
     assert (await rpc(e, glob, 'tools/list', path='/mcp/disabled')).status_code == 403
     assert (await rpc(e, ga_key, 'tools/list', path='/mcp/disabled')).status_code == 403
     _, ga_shell = mcp_export.shell_key(e.service, GLOBAL_ADMIN_AGENT, 'owner')
     assert (await rpc(e, ga_shell, 'tools/list')).status_code == 200
-    assert (await rpc(e, ga_shell, 'tools/list', path='/mcp/child')).status_code == 403
+    assert (await rpc(e, ga_shell, 'tools/list', path='/mcp/ga-child')).status_code == 403
 
 
 async def test_exports_start_propagates_startup_failure_without_deadlocking(e):

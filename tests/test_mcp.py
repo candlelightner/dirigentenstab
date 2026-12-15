@@ -245,7 +245,7 @@ async def test_tavily_api_key_uses_existing_encrypted_bearer_configuration(envir
     await e.mcp.assign(e.root, APP_ROOT_AGENT, server, ['tavily_search'])
     await e.mcp.assign(e.child, 'middle-agent', server, ['tavily_search'])
     binding = (await e.mcp.bindings(e.child, 'middle-agent'))[0]
-    assert binding['url'] == 'https://mcp.tavily.com/mcp'
+    assert binding['url'] == url
     assert binding['tools'] == ['tavily_search']
     assert e.store.open(binding['token']) == api_key
     assert api_key.encode() not in binding['token']
@@ -292,7 +292,7 @@ async def test_discovery_bootstraps_main_agent_without_assigning_tools(environme
     assert [t['name'] for t in tools] == ['tavily_extract', 'tavily_search']
     assert e.store.all('SELECT * FROM mcp_assignments') == []
     assert remote_catalogue.connections == [{
-        'url': 'https://mcp.tavily.com/mcp', 'headers': {'Authorization': 'Bearer tvly-synthetic-secret'},
+        'url': 'https://mcp.tavily.com/mcp/', 'headers': {'Authorization': 'Bearer tvly-synthetic-secret'},
         'allow_sampling': False, 'include_instructions': False, 'max_retries': 0, 'timeout': 10, 'read_timeout': 60}]
     assert 'tvly-synthetic-secret' not in json.dumps(tools)
 
@@ -739,12 +739,12 @@ async def test_secret_values_are_scrubbed_in_plain_base64_and_url_forms_and_surv
 async def test_domain_admin_in_main_domain_cannot_manage_or_save_mcp_servers(environment):
     e = environment
     server = await e.mcp.save_server(e.root, 'Search', 'https://search.example/mcp/')
-    assert e.store.one('SELECT url FROM mcp_servers WHERE id=?', (server,))['url'] == 'https://search.example/mcp'
+    assert e.store.one('SELECT url FROM mcp_servers WHERE id=?', (server,))['url'] == 'https://search.example/mcp/'
     domain_admin = {'userid': 'domain-admin-in-root', 'type': 2, 'domains': set(e.domains)}
     config = await e.mcp.configuration(domain_admin, APP_ROOT_AGENT)
     assert config['can_manage_servers'] is False
     for kwargs in ({}, {'server_id': server}):
         with pytest.raises(PermissionError, match='administrator'):
             await e.mcp.save_server(domain_admin, 'Hijack', 'https://evil.example/mcp', **kwargs)
-    assert e.store.one('SELECT url FROM mcp_servers WHERE id=?', (server,))['url'] == 'https://search.example/mcp'
+    assert e.store.one('SELECT url FROM mcp_servers WHERE id=?', (server,))['url'] == 'https://search.example/mcp/'
     assert len(e.store.all('SELECT id FROM mcp_servers')) == 1

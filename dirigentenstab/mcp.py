@@ -100,7 +100,7 @@ class MCP:
             raise ValueError('Use a printable MCP server name of 1–100 characters')
         if not isinstance(url, str) or len(url) > 2048 or any(c.isspace() or ord(c) < 32 for c in url):
             raise ValueError('Use an HTTPS MCP endpoint without whitespace')
-        url = endpoint(url)
+        endpoint(url)
         parsed = urlsplit(url)
         if parsed.scheme != 'https' or parsed.port == 0:
             raise ValueError('MCP endpoints must use HTTPS')

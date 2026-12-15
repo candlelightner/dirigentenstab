@@ -149,12 +149,9 @@ async def authenticate(service, authorization, path_agent):
     if key['agent_id'] and acting != key['agent_id']:
         if key['sealed'] is not None:
             raise PermissionError('This key cannot act as that agent')
-        if key['agent_id'] == GLOBAL_ADMIN_AGENT:
-            await service.agent(GLOBAL_ADMIN_AGENT)
-        else:
-            chain = await service.agent_chain(target)
-            if key['agent_id'] not in {member['id'] for member in chain[:-1]}:
-                raise PermissionError('This key cannot act as that agent')
+        chain = await service.agent_chain(target)
+        if key['agent_id'] not in {member['id'] for member in chain[:-1]}:
+            raise PermissionError('This key cannot act as that agent')
     service.store.execute('UPDATE mcp_export_keys SET last_used=? WHERE id=?', (time.time(), key['id']))
     return key, acting
 
