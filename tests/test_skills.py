@@ -442,8 +442,11 @@ async def test_builtin_skills_sync_preserves_ids_and_enforces_readonly(tmp_path)
     shell = next(s for s in builtin_skills if s['name'] == 'agent-shell-host')
     assert shell['id'] == 'legacy-shell-id' and shell['revision'] == 2
 
-    # Idempotent re-sync does not bump revisions when description and text match.
+    # Idempotent re-sync does not bump revisions when description and text match, and retires removed built-ins.
+    store.execute("INSERT INTO skills(id,creator_agent_id,name,description,text,revision,global_revision,builtin,created,updated) "
+                  "VALUES('builtin-retired',?,'retired','old',?,1,1,1,1,1)", (APP_ROOT_AGENT, store.seal('old')))
     service.sync_builtin_skills()
+    assert store.one("SELECT 1 FROM skills WHERE id='builtin-retired'") is None
     assert store.one('SELECT revision FROM skills WHERE id=?', (shell['id'],))['revision'] == 2
     assert (await service.get_skill({'_agent_id': 'child'}, shell['id']))['builtin'] is True
 

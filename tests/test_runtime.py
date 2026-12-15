@@ -2574,6 +2574,8 @@ async def test_pinned_tool_rules_dynamic_tools_and_running_only_saved_state(serv
     assert first['status'] == 'completed'
     first_instr, tool_names = captured[0]
     assert 'Tool rules.' in first_instr
+    assert 'get_skill procedures guide how you work' in first_instr
+    assert 'agent shell env' not in first_instr
     assert '{{mcp_hosts}}' in first_instr
     assert 'Agent shell:' in first_instr
     assert 'request_gpu_profiles' not in first_instr

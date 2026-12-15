@@ -4,8 +4,8 @@
 
 Every hub agent run receives three ordered layers:
 1. **Editable agent prompt** (`agents.instructions`, seeded from `DEFAULT_INSTRUCTIONS` / `GLOBAL_ADMIN_INSTRUCTIONS`) — workflow, CloudStack footguns, retry rules, reporting format. Editable or clearable per agent.
-2. **Always-pinned runtime tool rules** (`TOOL_RULES` in `dirigentenstab/runtime.py`) — trust boundaries, secret sinks, delegation prohibition, `execution_state`/`recover_operation` rules, `managed=True/False` semantics, skill lock-down, plus conditional GPU/MCP/shell clauses. Cannot be cleared by editing an agent prompt.
-3. **Runtime environment context** (`Service.context()` + runtime additions) — `date_utc`, `app_version`, `agent`, `conversation_id`, `human_type`, `cloudstack` (`domain_id`, `domain_name`, `domain_path`, `account_id`, `zones`, `quotas`), `available_api_count`, `skills` metadata, `secret_names`, `tools`, `owner_ssh_public_key`, active-conversation count, pending/uncertain `Saved execution state`, and `Execution recovery`.
+2. **Always-pinned runtime tool rules** (`TOOL_RULES` in `dirigentenstab/runtime.py`) — trust boundaries, secret sinks, delegation prohibition, `execution_state`/`recover_operation` rules, `managed=True/False` semantics, agent-shell rules, skill lock-down, plus conditional GPU request clauses. Cannot be cleared by editing an agent prompt.
+3. **Runtime environment context** (`Service.context()` + runtime additions) — `date_utc`, `app_version`, `agent`, `cloudstack` (`domain_id`, `domain_name`, `domain_path`, `account_id`, `zones`, `quotas` limits), `available_api_count`, `skills` metadata, `secret_names`, `tools`, `owner_ssh_public_key`, active-conversation count, pending/uncertain `Saved execution state`, and `Execution recovery`.
 
 ## 2. Error Categories (`diagnostics.py`) → First Action
 

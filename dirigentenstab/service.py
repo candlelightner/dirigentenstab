@@ -1934,6 +1934,10 @@ class Service:
                     "VALUES(?,?,?,?,?,1,1,'[]',1,?,?)",
                     (skill_id, APP_ROOT_AGENT, name, description, self.store.seal(text), now, now))
             synced.append(self._skill_metadata(self.store.one('SELECT * FROM skills WHERE id=?', (skill_id,)), False))
+        synced_ids = {s['id'] for s in synced}
+        for row in self.store.all('SELECT id FROM skills WHERE builtin=1'):
+            if row['id'] not in synced_ids:
+                self.store.execute('DELETE FROM skills WHERE id=?', (row['id'],))
         return synced
 
     async def install_agent_shell_skill(self, identity):
