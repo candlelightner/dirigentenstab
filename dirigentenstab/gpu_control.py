@@ -1,6 +1,6 @@
 """Policy-scoped GPU host preparation; VM dispatch keeps the agent identity."""
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
 import json
 import os
@@ -11,7 +11,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 
-from .cloud import CloudError, validate
+from .cloud import CloudError, JOB_HOOK, validate
 from .gpu import GPU_COMMANDS, effective_policy, narrows, operation_id, validate_policy
 from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, gpu_count
 
@@ -77,8 +77,10 @@ class NativeHost:
             return stdout.decode()
         finally:
             if proc.returncode is None:
-                proc.kill()
-                await proc.communicate()
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(proc.communicate(), 5)
 
     def profiles(self):
         result = {}
@@ -99,8 +101,10 @@ class NativeHost:
 
     async def attachments(self):
         attached = set()
-        for name in (await self.command('virsh', '-c', 'qemu:///system', 'list', '--all', '--name')).split():
-            xml = ET.fromstring(await self.command('virsh', '-c', 'qemu:///system', 'dumpxml', name))
+        for line in (await self.command('virsh', '-c', 'qemu:///system', 'list', '--all', '--name')).splitlines():
+            if not line.strip():
+                continue
+            xml = ET.fromstring(await self.command('virsh', '-c', 'qemu:///system', 'dumpxml', '--', line))
             for device in xml.findall('.//hostdev'):
                 address = device.find('source/address')
                 if address is None:
@@ -136,6 +140,24 @@ class NativeHost:
             await self.command('mdevctl', 'stop', '--uuid', identifier)
         if (Path('/etc/mdevctl.d') / self.parent / identifier).exists():
             await self.command('mdevctl', 'undefine', '--uuid', identifier)
+
+
+def _scaled_matches(vm, params):
+    checked = False
+    for key, val in params.items():
+        if key in {'id', 'isdynamicallyscalable', 'shrinkok', 'forced'}:
+            continue
+        if key == 'serviceofferingid':
+            if vm.get('serviceofferingid') != val:
+                return False
+            checked = True
+        elif key.startswith('details[') and key.endswith(('].cpunumber', '].cpuspeed', '].memory')):
+            if str(vm.get(key.rsplit('.', 1)[1])) != str(val):
+                return False
+            checked = True
+        else:
+            return False
+    return checked
 
 
 class Controller:
@@ -413,12 +435,41 @@ class Controller:
             vm_id = row['vm_id']
         else:
             vm_id = params['id']
-        values = (await cloud.raw('listVirtualMachines', {'id': vm_id})).get('virtualmachine', [])
+        saved = json.loads(op['result']) if op.get('result') else {}
+        job_id = saved.get('jobid') if isinstance(saved, dict) else None
+        job_complete = False
+        if job_id and command != 'deployVirtualMachine':
+            try:
+                job = await cloud.raw('queryAsyncJobResult', {'jobid': job_id})
+            except CloudError as exc:
+                if not (exc.rejected and 'jobid' in str(exc) and 'does not exist' in str(exc)):
+                    raise
+                job_id = None
+            else:
+                status = job.get('jobstatus')
+                if status == 0:
+                    raise RuntimeError('GPU action job is still pending; administrator reconciliation is required')
+                if status == 2:
+                    failure = job.get('jobresult') if isinstance(job.get('jobresult'), dict) else {}
+                    result = {'rejected': True, 'description': failure.get('errortext') or 'CloudStack rejected the GPU operation.'}
+                    self.journal.phase(op['id'], 'failed', self.service.redact(result))
+                    return result
+                job_complete = status == 1
+        values = (await cloud.raw('listVirtualMachines', {'id': vm_id, 'listall': True})).get('virtualmachine', [])
         vm = next((v for v in values if v['id'] == vm_id), None)
-        done = vm and (command == 'deployVirtualMachine' or
-                       command == 'startVirtualMachine' and vm.get('state') == 'Running' or
-                       command == 'stopVirtualMachine' and vm.get('state') == 'Stopped' or
-                       command == 'changeServiceForVirtualMachine' and vm.get('serviceofferingid') == params['serviceofferingid'])
+        destroyed = {'Destroyed', 'Expunging', 'Expunged'}
+        done = (
+            command == 'deployVirtualMachine' and vm is not None
+            or command == 'startVirtualMachine' and vm is not None and vm.get('state') == 'Running'
+            or command == 'stopVirtualMachine' and vm is not None and vm.get('state') == 'Stopped'
+            or command in {'changeServiceForVirtualMachine', 'scaleVirtualMachine'} and vm is not None and (
+                job_complete or _scaled_matches(vm, params))
+            or command == 'destroyVirtualMachine' and (vm is None or vm.get('state') in destroyed)
+            or command == 'rebootVirtualMachine' and vm is not None and job_complete
+            or command == 'recoverVirtualMachine' and (
+                job_complete or vm is not None and (vm.get('state') or '').lower() in {'stopped', 'running'})
+            or command == 'restoreVirtualMachine' and vm is not None and job_complete
+        )
         if not done:
             raise RuntimeError('GPU action outcome is not proven; administrator reconciliation is required')
         result = self.service.redact({'virtualmachine': vm, 'recovered': True})
@@ -465,7 +516,7 @@ class Controller:
         return {'phase': op['phase'], 'result': json.loads(op['result']) if op['result'] else {'rejected': True},
                 'command': original['command'], 'params': original['params']}
 
-    async def execute(self, request, preflight=False, *, actor=None, recovery_run_id=None):
+    async def execute(self, request, preflight=False, *, actor=None, recovery_run_id=None, admin_resume=False):
         command, params = request['command'], request['params']
         if command not in GPU_COMMANDS:
             raise PermissionError('GPU controller operation is not allowed')
@@ -479,7 +530,7 @@ class Controller:
                                          (recovery_run_id,)) if recovery_run_id else run
         if (not run or run['agent_id'] != request['agent_id'] or not active
                 or active['agent_id'] != run['agent_id'] or active['conversation_id'] != run['conversation_id']
-                or active['status'] not in ({'running'} if recovery_run_id else {'running', 'reconciliation'})):
+                or not admin_resume and active['status'] not in ({'running'} if recovery_run_id else {'running', 'reconciliation'})):
             raise PermissionError('GPU request does not belong to this durable server-side agent execution')
         if actor is not None and run['human_id'] != actor['userid']:
             raise PermissionError('GPU execution does not belong to this human conversation owner')
@@ -492,7 +543,7 @@ class Controller:
         vm = None
         allocation_owner = agent
         if command != 'deployVirtualMachine':
-            vm = next((v for v in (await cloud.raw('listVirtualMachines', {'id': params['id']})).get('virtualmachine', [])
+            vm = next((v for v in (await cloud.raw('listVirtualMachines', {'id': params['id'], 'listall': True})).get('virtualmachine', [])
                        if v['id'] == params['id']), None)
             access = self.service.store.one('SELECT owner_agent FROM vm_access WHERE vm_id=?', (params['id'],))
             if not vm or not access:
@@ -526,9 +577,9 @@ class Controller:
         if vm and vm['domainid'] != agent['domain_id']:
             target_chain = self.chain(await self.domains(), vm['domainid'])
             policy = effective_policy(target_chain, self.journal.policies())
-            await self.quota_enforced(target_chain)
             if profile not in policy['profiles'] or policy['max_allocations'] == 0:
                 raise PermissionError('The subgroup’s effective policy denies this GPU operation')
+            await self.quota_enforced(target_chain)
         if vm:
             for item, allocated in (await self.inventory()).items():
                 if allocated.get('virtualmachineid') == vm['id']:
@@ -587,25 +638,33 @@ class Controller:
             self.journal.phase(identifier, 'dispatching')
             self.service.gpu_deployment_id = identifier if command == 'deployVirtualMachine' else None
             self.service.gpu_local = True
+            hook_token = JOB_HOOK.set(lambda job_id: self.journal.write(
+                'UPDATE operations SET result=?,updated=? WHERE id=? AND phase=?',
+                (json.dumps({'jobid': job_id}), time.time(), identifier, 'dispatching')))
             try:
-                result = await self.service.execute(agent['id'], command, params, managed=command == 'deployVirtualMachine')
-            except CloudError as exc:
-                deployment = (self.service.store.one('SELECT phase FROM vm_deployments WHERE id=? AND agent_id=?',
-                                                     (identifier, agent['id']))
-                              if command == 'deployVirtualMachine' else None)
-                # A polling denial may follow VM submission; only the durable rejection proves no deploy occurred.
-                if exc.rejected and (command != 'deployVirtualMachine' or deployment and deployment['phase'] == 'rejected'):
-                    self.journal.phase(identifier, 'failed', {'rejected': True,
-                                       'description': exc.public_detail or 'CloudStack rejected the operation.'})
-                raise
-            await self.cloud.raw('discoverGpuDevices', {'id': self.host_id})
-            self.journal.phase(identifier, 'completed', result)
-            return result
+                try:
+                    result = await self.service.execute(agent['id'], command, params, managed=command == 'deployVirtualMachine')
+                except CloudError as exc:
+                    deployment = (self.service.store.one('SELECT phase FROM vm_deployments WHERE id=? AND agent_id=?',
+                                                         (identifier, agent['id']))
+                                  if command == 'deployVirtualMachine' else None)
+                    # A polling denial may follow VM submission; only the durable rejection proves no deploy occurred.
+                    if exc.rejected and (command != 'deployVirtualMachine' or deployment and deployment['phase'] == 'rejected'):
+                        self.journal.phase(identifier, 'failed', {'rejected': True,
+                                           'description': exc.public_detail or 'CloudStack rejected the operation.'})
+                    raise
+                await self.cloud.raw('discoverGpuDevices', {'id': self.host_id})
+                self.journal.phase(identifier, 'completed', result)
+                return result
+            finally:
+                JOB_HOOK.reset(hook_token)
         except BaseException as exc:
-            state = self.journal.rows('SELECT phase,changed FROM operations WHERE id=?', (identifier,))[0]
+            state = self.journal.rows('SELECT phase,changed,result FROM operations WHERE id=?', (identifier,))[0]
             phase = state['phase']
             if phase == 'dispatching':
-                self.journal.phase(identifier, 'reconciliation')
+                saved = ({'jobid': exc.job_id} if getattr(exc, 'job_id', None)
+                         else json.loads(state['result']) if state['result'] else None)
+                self.journal.phase(identifier, 'reconciliation', saved)
             elif not state['changed'] and isinstance(exc, (PermissionError, ValueError)):
                 self.journal.phase(identifier, 'failed')
             raise
@@ -653,7 +712,7 @@ class Controller:
                 if action == 'resume':
                     if rows[0]['phase'] != 'preparing':
                         raise PermissionError('Only a saved pre-dispatch GPU plan may be resumed')
-                    return await self.execute(json.loads(rows[0]['request']))
+                    return await self.execute(json.loads(rows[0]['request']), admin_resume=True)
                 return await self.reconcile(rows[0])
             actor = await self.execution_actor(request)
             await self.service.authorize(actor, request['agent_id'])

@@ -137,3 +137,16 @@ async def test_agent_cloud_client_uses_only_its_single_recorded_pair(store, monk
     monkeypatch.setattr(service, 'human_call', forbidden)
     assert await service.cloud_client({'credentials': store.seal(pair)}) is client
     assert observed == [pair]
+
+
+async def test_cloud_blocks_api_local_command_indexed_auth_params_and_redacts_longest_first():
+    from dirigentenstab.cloud import redact
+
+    assert redact('prefix supersecret-suffix', ['supersecret', 'supersecret-suffix']) == 'prefix [redacted]'
+    assert redact(('parent', 'deployVirtualMachine', {'password': 'pw', 'userdata': 'ud', 'name': 'vm'})) == (
+        'parent', 'deployVirtualMachine', {'password': '[redacted]', 'userdata': '[redacted]', 'name': 'vm'})
+    cloud = Cloud(SimpleNamespace(), {'apikey': 'key', 'secretkey': 'secret'})
+    with pytest.raises(ValueError, match='local commands'):
+        await cloud.raw('api')
+    with pytest.raises(ValueError, match='authentication is selected'):
+        await cloud.raw('listVirtualMachines', {'apikey[0].value': 'evil'})

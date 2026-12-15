@@ -175,3 +175,17 @@ def test_load_provider_usage_bounds_to_seven_days(env):
             conn.execute("INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) VALUES(?,?,?,?,?,?,?)",
                          (rid, 'c', 'completed', 'a1', now - age, now - age, events))
     assert health.load_provider_usage(store, now)['p1']['7 d']['requests'] == 1
+
+
+def test_load_provider_usage_keeps_event_provider_after_agent_provider_cleared(env):
+    store, _, _ = env
+    now = time.time()
+    events = store.seal([{'type': 'model_request', 'provider_id': 'p1', 'started': now - 30, 'duration': 1.2}])
+    with store.connect() as conn:
+        conn.execute('PRAGMA foreign_keys=OFF')
+        conn.execute("INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) VALUES(?,?,?,?,?,?,?)",
+                     ('r-cleared', 'c', 'completed', 'a1', now - 30, now - 30, events))
+    store.execute("UPDATE agents SET provider_id=NULL WHERE id='a1'")
+    stats = health.load_provider_usage(store, now)
+    assert stats['p1']['24 h']['requests'] == 1
+    assert None not in stats

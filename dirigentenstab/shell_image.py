@@ -15,7 +15,7 @@ HARNESSES = {'gemini': ('npm', '@google/gemini-cli'), 'qwen': ('npm', '@qwen-cod
 FIELDS = ('harnesses', 'apt', 'apt_repos', 'npm', 'pip', 'urls')
 APPROVAL_FIELDS = ('apt_repos', 'npm', 'pip', 'urls')
 LIMITS = {'harnesses': len(HARNESSES), 'apt': 50, 'apt_repos': 5, 'npm': 20, 'pip': 20, 'urls': 10}
-APT = re.compile(r'[a-z0-9][a-z0-9+.-]{0,62}')
+APT = re.compile(r'[a-z0-9](?:[a-z0-9+.-]{0,61}[a-z0-9+.])?')
 REPO_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,30}')
 SUITE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,60}')
 COMPONENT = re.compile(r'[a-z0-9][a-z0-9-]{0,30}')
@@ -127,7 +127,8 @@ def steps(spec, implicit=True):
         apt += ['pipx', 'python3-venv']
     lines = []
     for repo in spec.get('apt_repos', []):
-        path = f"/etc/apt/keyrings/{repo['name']}.asc"
+        ext = '.gpg' if urlparse(repo['key_url']).path.endswith('.gpg') else '.asc'
+        path = f"/etc/apt/keyrings/{repo['name']}{ext}"
         deb = f"deb [signed-by={path}] {repo['uri']} {repo['suite']} {' '.join(repo['components'])}"
         lines.append(_run('install -d -m 755 /etc/apt/keyrings', '&&', 'curl -fsSL', shlex.quote(repo['key_url']), '-o', shlex.quote(path),
                           '&&', 'printf', "'%s\\n'", shlex.quote(deb), '>', shlex.quote(f"/etc/apt/sources.list.d/{repo['name']}.list")))

@@ -71,11 +71,12 @@ class OperationError(ValueError):
 SESSION_FAILURE = re.compile(r'session|log in|sign in|role changed', re.I)
 
 
-def diagnose(exc, *, operation_id=None, agent_id=None, tool=None, reconciliation=False):
+def diagnose(exc, *, operation_id=None, agent_id=None, tool=None, reconciliation=False, redact=None):
     if isinstance(exc, OperationError):
         return exc
+    scrub = redact or (lambda value: value)
     operation_id = operation_id or str(uuid.uuid4())
-    detail = public_text(exc)
+    detail = scrub(public_text(exc))
     if isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)):
         category, description = 'timeout', 'The operation timed out.'
     elif isinstance(exc, PermissionError):
@@ -99,8 +100,10 @@ def diagnose(exc, *, operation_id=None, agent_id=None, tool=None, reconciliation
         elif exc.rejected and any(code in str(exc) for code in ('401', '403', '531')):
             category = 'authorization'
             description = 'CloudStack denied this operation for the agent’s account, domain or API key.'
-        if exc.public_detail and exc.public_detail not in detail:
-            detail = public_text(f'{detail} {exc.public_detail}')
+        if exc.public_detail:
+            extra = scrub(public_text(exc.public_detail))
+            if extra and extra not in detail:
+                detail = scrub(public_text(f'{detail} {extra}'))
     elif isinstance(exc, ModelHTTPError):
         category = 'model-provider'
         code = exc.status_code
@@ -130,8 +133,9 @@ def diagnose(exc, *, operation_id=None, agent_id=None, tool=None, reconciliation
     else:
         category = 'tool-execution' if tool else 'unexpected'
         description = 'Agent execution failed. The administrator can investigate using this reference.'
+    description = scrub(description)
     if detail:
-        description += ' Details: ' + detail + error_hint(detail)
+        description += ' Details: ' + detail + scrub(error_hint(detail))
     if reconciliation:
         category = 'provisioning'
         description += ' Infrastructure requires reconciliation. Inspect the saved provisioning or VM deployment before continuing; do not create duplicates.'

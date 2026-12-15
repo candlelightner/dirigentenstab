@@ -19,6 +19,7 @@ async def user_simulation():
 
 class AgentCapabilities:
     platform_status = staticmethod(lambda: None)
+    dashboard_url = staticmethod(lambda identity: '')
 
     class store:
         @staticmethod
@@ -250,7 +251,7 @@ async def test_real_ui_direct_chat_and_callback_reauthentication(monkeypatch, ca
         assert signet.status_code == 200 and signet.headers['content-type'].startswith('image/svg+xml')
         user.http_client.cookies.set('ds_session', 'session')
         await user.open('/')
-        await user.should_see('Select an agent')
+        await user.should_see('Virtual machines')  # initial agent render finished
         await user.should_not_see('Select an agent to begin')
         await user.should_not_see('Chat directly with an agent')
         toggle = next(iter(user.find('hierarchy_toggle').elements))
@@ -258,7 +259,6 @@ async def test_real_ui_direct_chat_and_callback_reauthentication(monkeypatch, ca
         assert isinstance(toggle.parent_slot.parent, ui.header)
         assert isinstance(heading.parent_slot.parent, ui.header)
         assert heading.props['aria-label'] == 'Agent details'
-        assert not heading.enabled
         assert not any('Sign out' in getattr(child, 'content', '') or getattr(child, 'text', '') == 'Sign out'
                        for child in toggle.parent_slot.parent.descendants())
         await user.should_not_see('hub_activity')
@@ -266,8 +266,6 @@ async def test_real_ui_direct_chat_and_callback_reauthentication(monkeypatch, ca
         assert settings_button.text == 'Settings'
         await user.should_not_see('agent_selector')
         assert toggle.props['aria-label'] == 'Open agent hierarchy'
-        user.find('hierarchy').trigger('update:selected', 'agent:agent')
-        await asyncio.sleep(0.1)
         assert auth.calls >= 2, user.notify.messages
         assert not user.notify.messages, user.notify.messages
         await user.should_see('Administrator account: cloud-account')
@@ -726,6 +724,7 @@ async def test_stop_agent_cancels_owned_run_preserves_partial_reply_and_restores
         user.find('Stop conversation').click()
         if final_status == 'running':
             await user.should_see('Stop requested')
+            await user.should_see('Stopping…')
             await user.should_see('Stop conversation')
             assert next(iter(user.find(kind=ui.textarea, content='Message').elements)).enabled
             return
@@ -1333,3 +1332,810 @@ def test_hierarchy_nodes_sort_modes_keep_global_admin_on_top():
     assert labels(sort='Recent activity') == ['Global Admin', 'Alpha', 'Bravo', 'Charlie']  # no activity: name order
     vms = hierarchy_nodes(data, mode=['Agents', 'VMs'], sort='VM state')[1]['children']
     assert [node['label'] for node in vms] == ['vm-b', 'vm-a', 'vm-c']
+
+
+async def test_domain_admin_landing_picks_first_agent_and_hides_platform_banner():
+    a1 = {'id': 'a1', 'name': 'Alpha', 'domain_id': 'd1', 'account_id': 'acc1'}
+    a2 = {'id': 'a2', 'name': 'Beta', 'domain_id': 'd2', 'account_id': 'acc2'}
+
+    class Auth:
+        async def identity(self, token, renew=True):
+            return {'userid': 'domain-admin', 'username': 'dana', 'domainid': 'd1', 'type': 2, 'csrf': 'csrf'}
+
+    class Service(AgentCapabilities):
+        platform_status = staticmethod(lambda: {'version': 1, 'updated': 1e12, 'healthy': False, 'issues': ['host down']})
+        visible = [a1, a2]
+
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'd1', 'name': 'D1'}, {'id': 'd2', 'name': 'D2'}], 'agents': self.visible}
+
+        async def authorize(self, current, agent_id):
+            return next(a for a in self.visible if a['id'] == agent_id)
+
+        async def providers(self, current):
+            return []
+
+    class Runtime:
+        queue = staticmethod(lambda conversation_id: [])
+        queued = set()
+        async def conversations(self, current, agent_id):
+            return []
+
+    service = Service()
+    async with user_simulation() as user:
+        build_ui(service, Auth(), Runtime())
+        user.http_client.cookies.set('ds_session', 'session')
+        await user.open('/')
+        await user.should_see('Virtual machines')
+        heading = next(iter(user.find('agent_details_toggle').elements))
+        assert heading.text == 'Alpha' and heading.enabled
+        await user.should_not_see('platform_banner')
+        service.visible = []
+        await user.open('/')
+        heading = next(iter(user.find('agent_details_toggle').elements))
+        assert heading.text == 'Select an agent' and not heading.enabled
+
+
+async def test_readonly_mcp_log_guards_actions_and_resets_state_and_queue_on_switch():
+    a1 = {'id': 'a1', 'name': 'Alpha', 'domain_id': 'd1', 'account_id': 'acc1', 'is_main': True}
+    a2 = {'id': 'a2', 'name': 'Beta', 'domain_id': 'd2', 'account_id': 'acc2'}
+
+    class Auth:
+        async def identity(self, token, renew=True):
+            return {'userid': 'owner', 'username': 'owner', 'domainid': 'd1', 'type': 1, 'csrf': 'csrf'}
+
+    class Service(AgentCapabilities):
+        fail_a2 = False
+
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'd1', 'name': 'D1'}, {'id': 'd2', 'name': 'D2'}], 'agents': [a1, a2]}
+
+        async def authorize(self, current, agent_id):
+            if self.fail_a2 and agent_id == 'a2':
+                raise PermissionError('denied')
+            return a1 if agent_id == 'a1' else a2
+
+        async def providers(self, current):
+            return []
+
+    class Runtime:
+        queued = set()
+        sent = []
+        fail_restore = False
+        queue = staticmethod(lambda cid: [{'id': 'q1', 'text': 'Stale queued', 'images': 0}] if cid == 'c-normal' else [])
+
+        async def conversations(self, current, agent_id):
+            if agent_id == 'a1':
+                return [{'id': 'c-normal', 'title': 'Normal', 'pinned': 0, 'activity': 2},
+                        {'id': 'c-mcp', 'title': 'MCP Log', 'pinned': 0, 'activity': 1}]
+            return []
+
+        async def restore(self, current, cid):
+            if self.fail_restore and cid == 'c-normal':
+                raise RuntimeError('restore failed')
+            if cid == 'c-mcp':
+                return {'id': 'c-mcp', 'agent_id': 'a1', 'mcp': 'key-1', 'messages': [
+                    {'parts': [{'part_kind': 'user-prompt', 'content': 'Call tool'}]},
+                    {'parts': [{'part_kind': 'text', 'content': 'Done'}]},
+                ], 'runs': []}
+            return {'id': 'c-normal', 'agent_id': 'a1', 'messages': [], 'runs': []}
+
+        async def submit(self, current, agent_id, cid, text, images=()):
+            self.sent.append((agent_id, cid, text))
+            return {'conversation_id': cid or 'new', 'operation_id': 'op', 'status': 'completed'}
+
+    runtime = Runtime()
+    service = Service()
+    async with user_simulation() as user:
+        build_ui(service, Auth(), runtime)
+        user.http_client.cookies.set('ds_session', 'session')
+        await user.open('/')
+        await user.should_see('Stale queued')
+        selector = next(iter(user.find(kind=ui.select, content='Conversation').elements))
+        selector.set_value('c-mcp')
+        await user.should_see('Done')
+        await user.should_not_see('Stale queued')
+        prompt = next(iter(user.find(kind=ui.textarea, content='Message').elements))
+        assert not prompt.enabled
+        action_btns = [el for el in user.client.elements.values()
+                       if isinstance(el, ui.button) and el.props.get('aria-label') in ('Edit message', 'Retry reply')]
+        assert len(action_btns) == 2 and all(not el.visible for el in action_btns)
+        # Failed conversation switch while on read-only log must leave composer disabled.
+        runtime.fail_restore = True
+        selector.set_value('c-normal')
+        await asyncio.sleep(0.05)
+        assert not prompt.enabled
+        runtime.fail_restore = False
+        # Calling send() directly while readonly must be ignored; New conversation clears readonly.
+        prompt.set_value('Blocked send')
+        user.find('Send').trigger('click')
+        await asyncio.sleep(0.05)
+        assert not runtime.sent
+        # New conversation clears readonly, then switching to c-normal and back to New conversation clears queue.
+        user.find('New conversation').click()
+        await asyncio.sleep(0.05)
+        assert prompt.enabled
+        selector.set_value('c-normal')
+        await user.should_see('Stale queued')
+        user.find('New conversation').click()
+        await asyncio.sleep(0.05)
+        assert prompt.enabled
+        await user.should_not_see('Stale queued')
+        # Also switching back to MCP then another agent resets readonly.
+        selector.set_value('c-mcp')
+        await user.should_see('Done')
+        user.find('hierarchy').trigger('update:selected', 'agent:a2')
+        await user.should_see('Beta')
+        await asyncio.sleep(0.05)
+        assert prompt.enabled
+        # Failed agent switch while on MCP log must leave composer disabled.
+        user.find('hierarchy').trigger('update:selected', 'agent:a1')
+        await user.should_see('Alpha')
+        selector.set_value('c-mcp')
+        await user.should_see('Done')
+        assert not prompt.enabled
+        service.fail_a2 = True
+        user.find('hierarchy').trigger('update:selected', 'agent:a2')
+        await asyncio.sleep(0.05)
+        assert not prompt.enabled
+
+
+async def test_vm_mode_reload_skips_ssh_and_files_guards_disconnect_and_quotes(tmp_path):
+    from types import SimpleNamespace
+    from dirigentenstab.web_vm import Mods
+
+    mods = Mods()
+    mods.tap('Ctrl')
+    mods.tap('Alt', now=0.0)
+    mods.tap('Alt', now=0.1)
+    assert mods.state == {'Ctrl': 'armed', 'Alt': 'locked'}
+    assert set(mods.reset()) == {'Ctrl', 'Alt'}
+    assert mods.state == {'Ctrl': 'off', 'Alt': 'off'}
+
+    agent = {'id': 'a1', 'name': 'Main', 'domain_id': 'd1', 'account_id': 'acc1', 'is_main': True}
+    vm = {'id': 'vm-1', 'name': 'box-1', 'displayname': 'Box One', 'owner_agent': 'a1'}
+    ssh_calls = []
+
+    class Auth:
+        async def identity(self, token, renew=True):
+            return {'userid': 'owner', 'username': 'owner', 'domainid': 'd1', 'type': 1, 'csrf': 'csrf'}
+
+    class FakeSftp:
+        async def realpath(self, path):
+            return '/'
+
+        async def readdir(self, path):
+            attrs = SimpleNamespace(permissions=0o100644, size=12, mtime=0)
+            return [SimpleNamespace(filename='bad"quote.txt', attrs=attrs),
+                    SimpleNamespace(filename='🔥.png', attrs=attrs)]
+
+    class FakeConn:
+        def close(self):
+            pass
+
+        async def start_sftp_client(self):
+            return FakeSftp()
+
+    class Service(AgentCapabilities):
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'd1', 'name': 'D1'}], 'agents': [agent], 'vms': [vm]}
+
+        async def authorize(self, current, agent_id):
+            return agent
+
+        async def providers(self, current):
+            return []
+
+        async def open_vm_terminal_connection(self, current, vm_id):
+            ssh_calls.append(vm_id)
+            raise AssertionError('SSH must not be dialed when reloading into console/files mode')
+
+        async def open_vm_connection(self, current, vm_id):
+            return FakeConn(), vm
+
+    class Runtime:
+        queue = staticmethod(lambda cid: [])
+        queued = set()
+        async def conversations(self, current, agent_id):
+            return []
+
+    async with user_simulation() as user:
+        build_ui(Service(), Auth(), Runtime())
+        user.http_client.cookies.set('ds_session', 'session')
+        await user.open('/?vm=vm-1&mode=files')
+        await user.should_see('bad"quote.txt')
+        await user.should_see('🔥.png')
+        await user.should_see('12 B')
+        await user.should_not_see('12 B ·')
+        assert not ssh_calls
+        assert not next(iter(user.find('files_up').elements)).enabled
+        import orjson
+        dls = [el for el in user.find(kind=ui.button).elements if el.props.get('icon') == 'download']
+        assert sorted(el.props['aria-label'] for el in dls) == ['Download bad"quote.txt', 'Download 🔥.png']
+        assert all(b'\\ud83d' not in orjson.dumps(el.props) for el in dls)
+        user.find('terminal_disconnect').click()
+        await user.should_see('Disconnected')
+        user.find('files_path').trigger('keydown.enter')
+        await user.should_see('Files are not connected')
+        err = next(iter(user.find('terminal_error').elements))
+        assert err.props.get('role') == 'alert' and 'whitespace-normal' in err.classes
+
+
+async def test_live_sidebar_sort_reorders_tree_on_activity_poll(monkeypatch):
+    from types import SimpleNamespace
+
+    a1 = {'id': 'a1', 'name': 'Alpha', 'domain_id': 'd1', 'account_id': 'acc1', 'is_main': True}
+    a2 = {'id': 'a2', 'name': 'Bravo', 'domain_id': 'd2', 'account_id': 'acc2'}
+    rows = [{'id': 'c1', 'agent_id': 'a1', 'title': 'T1', 'operation_id': 'r1', 'status': 'completed', 'updated': 10, 'seen': 10},
+            {'id': 'c2', 'agent_id': 'a2', 'title': 'T2', 'operation_id': 'r2', 'status': 'completed', 'updated': 5, 'seen': 5}]
+
+    class Service(AgentCapabilities):
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'd1', 'name': 'D1'}, {'id': 'd2', 'name': 'D2'}], 'agents': [a1, a2]}
+
+        async def authorize(self, current, agent_id):
+            return a1 if agent_id == 'a1' else a2
+
+        async def providers(self, current):
+            return []
+
+    class Runtime:
+        queue = staticmethod(lambda cid: [])
+        queued = set()
+        async def conversations(self, current, agent_id):
+            return []
+
+    monkeypatch.setattr(web_chat, 'conversation_activity', lambda *args: list(rows))
+    async def current(token, renew=True):
+        return {'userid': 'owner', 'username': 'owner', 'domainid': 'd1', 'type': 1, 'csrf': 'csrf'}
+
+    async with user_simulation() as user:
+        build_ui(Service(), SimpleNamespace(identity=current), Runtime())
+        await user.open('/')
+        await user.should_see('Virtual machines')
+        await asyncio.sleep(0.05)  # wait for restore_sidebar timer to enable sort_button
+        tree = next(iter(user.find('hierarchy').elements))
+        user.find('sidebar_sort').click()
+        recent_label = next(iter(user.find(kind=ui.label, content='Recent activity').elements))
+        recent_item = next(a for a in recent_label.ancestors() if isinstance(a, ui.menu_item))
+        from nicegui.testing.user_interaction import UserInteraction
+        UserInteraction(user, {recent_item}, ui.menu_item).click()
+        await asyncio.sleep(0.05)
+        poll = next(el for el in user.client.elements.values()
+                    if isinstance(el, ui.timer) and el.callback.__name__ == 'poll_activity')
+        poll.deactivate()
+        await poll.callback()
+        assert [n['label'] for n in tree.props['nodes']] == ['Main Agent', 'Bravo']
+        rows[1]['updated'] = 20
+        await poll.callback()
+        assert [n['label'] for n in tree.props['nodes']] == ['Bravo', 'Main Agent']
+        assert tree.props['selected'] == 'agent:a1'
+
+
+async def test_configure_agent_provider_switch_gpu_cancel_shell_and_cleared_numeric_inputs(monkeypatch):
+    from types import SimpleNamespace
+
+    identity = {'userid': 'owner', 'username': 'owner', 'domainid': 'd1', 'type': 1, 'csrf': 'csrf'}
+    agent = {'id': 'a1', 'name': 'Main', 'domain_id': 'd1', 'account_id': 'acc1',
+             'provider_id': 'p1', 'model': 'm1', 'thinking': 'default'}
+    calls = {'thinking': [], 'context': [], 'shell': [], 'gpu_applied': []}
+    actor_calls = 0
+
+    class Auth:
+        async def identity(self, token, renew=True):
+            nonlocal actor_calls
+            actor_calls += 1
+            return {**identity, 'seq': actor_calls}
+
+    class Service(AgentCapabilities):
+        settings = SimpleNamespace(gpu_helper_socket='/tmp/gpu.sock')
+
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'd1', 'name': 'D1'}], 'agents': [agent]}
+
+        async def authorize(self, current, agent_id):
+            return agent
+
+        async def providers(self, current):
+            return [{'id': 'p1', 'name': 'One', 'default_model': 'm1'},
+                    {'id': 'p2', 'name': 'Two', 'default_model': 'm2'}]
+
+        async def shell_image_view(self, target):
+            return {'spec': {}, 'source': 'default', 'from': None, 'pending': []}
+
+        owner_ssh_key = staticmethod(lambda current: '')
+        shell_share_logins = staticmethod(lambda: True)
+        shell_home_gib = staticmethod(lambda: 5)
+
+        def save_shell_image(self, current, agent_id, spec):
+            calls['shell'].append((current['seq'], agent_id, spec))
+
+        async def gpu_agent_settings(self, current, agent_id):
+            return {'policy': {'profiles': [], 'max_allocations': 1,
+                               'release_on_stop': False, 'reconfigure_unused': False, 'subgroup_requests': True},
+                    'profiles': {'p40': 'P40'}, 'parent': None, 'owned': [], 'free': {}}
+
+        async def gpu_policy_plan(self, current, agent_id, new):
+            return {'changes': [{'agent_id': 'root', 'name': 'Root', 'profiles': ['P40'], 'max': [1, 2], 'flags': []}],
+                    'activated': [], 'target': new}
+
+        async def gpu_apply_policy(self, current, plan):
+            calls['gpu_applied'].append(plan)
+
+        async def update_agent(self, current, agent_id, provider_id, model, instructions, **options):
+            agent.update(provider_id=provider_id, model=model, instructions=instructions)
+
+    class Runtime:
+        queue = staticmethod(lambda cid: [])
+        queued = set()
+
+        async def conversations(self, current, agent_id):
+            return []
+
+        async def models(self, current, provider_id):
+            return ['m1'] if provider_id == 'p1' else ['m2']
+
+        async def thinking_capabilities(self, current, provider_id, model_id):
+            calls['thinking'].append((provider_id, model_id))
+            return {'options': {'default': 'Model default'}, 'source': 'Reported'}
+
+        async def context_limits(self, current, provider_id, model_id, context_window=None):
+            calls['context'].append((provider_id, model_id))
+            return {'context_window': None, 'response_reserve': 8192, 'usable_tokens': None, 'source': 'None.'}
+
+    async with user_simulation() as user:
+        build_ui(Service(), Auth(), Runtime())
+        user.http_client.cookies.set('ds_session', 'session')
+        await user.open('/')
+        user.find('hierarchy').trigger('update:selected', 'agent:a1')
+        await user.should_see('Configure')
+        user.find('Configure').click()
+        await user.should_see('Allowed vGPU profiles')
+        cfg_dialog = next(el for el in user.client.elements.values() if isinstance(el, ui.dialog) and el.value)
+        calls['thinking'].clear()
+        calls['context'].clear()
+        user.find('Model provider').trigger('update:modelValue', {'value': 1})
+        await asyncio.sleep(0.05)
+        assert calls['thinking'] == [('p2', 'm2')]
+        assert calls['context'] == [('p2', 'm2')]
+        next(iter(user.find('shell-apt').elements)).set_value('jq')
+        next(iter(user.find(kind=ui.number, content='Max vGPUs (-1 = unlimited)').elements)).set_value(2)
+        from nicegui.testing.user_interaction import UserInteraction
+        user.find('Save').click()
+        await user.should_see('Widen ancestor GPU policies?')
+        UserInteraction(user, {max(user.find(kind=ui.button, content='Cancel').elements, key=lambda e: e.id)}, ui.button).click()
+        await asyncio.sleep(0.05)
+        assert calls['shell'] == [] and calls['gpu_applied'] == []
+        user.find('Save').click()
+        await user.should_see('Widen ancestor GPU policies?')
+        user.find('Widen and save').click()
+        for _ in range(100):
+            if not cfg_dialog.value:
+                break
+            await asyncio.sleep(0.02)
+        assert not cfg_dialog.value
+        assert len(calls['shell']) == 1 and calls['shell'][0][2] == {'apt': ['jq']}
+        assert calls['shell'][0][0] > 2  # uses a fresh actor() call, not the initial dialog-open identity
+        assert len(calls['gpu_applied']) == 1
+        UserInteraction(user, {cfg_dialog}, ui.dialog).trigger('hide')
+        await asyncio.sleep(0.01)
+        user.find('Configure').click()
+        await user.should_see('Allowed vGPU profiles')
+        next(iter(user.find(kind=ui.number, content='Max vGPUs (-1 = unlimited)').elements)).set_value(None)
+        user.find('Save').click()
+        await user.should_see('Max vGPUs must be a whole number')
+        next(iter(user.find(kind=ui.select, content='GPU offering profile').elements)).set_value('p40')
+        next(iter(user.find(kind=ui.number, content='Offering vCPUs').elements)).set_value(None)
+        user.find(kind=ui.button, content='Prepare authorized GPU offering').click()
+        await user.should_see('Offering vCPUs must be a whole number')
+
+
+async def test_revoke_agent_requires_confirmation_and_clears_state(monkeypatch):
+    from types import SimpleNamespace
+
+    identity = {'userid': 'owner', 'username': 'owner', 'domainid': 'd1', 'type': 1, 'csrf': 'csrf'}
+    agent = {'id': 'a1', 'name': 'Alpha', 'domain_id': 'd1', 'account_id': 'acc1', 'is_main': True}
+    revoked = []
+
+    class Auth:
+        async def identity(self, token, renew=True):
+            return identity
+
+    class Service(AgentCapabilities):
+        settings = SimpleNamespace(gpu_helper_socket=None)
+
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'd1', 'name': 'D1'}], 'agents': ([] if revoked else [agent])}
+
+        async def authorize(self, current, agent_id):
+            return agent
+
+        async def providers(self, current):
+            return []
+
+        async def shell_image_view(self, target):
+            return {'spec': {}, 'source': 'default', 'from': None, 'pending': []}
+
+        owner_ssh_key = staticmethod(lambda current: '')
+        shell_share_logins = staticmethod(lambda: True)
+        shell_home_gib = staticmethod(lambda: 5)
+
+        async def agent_shell_host(self, fresh=False):
+            return 'vm1'
+
+        async def revoke_agent(self, current, agent_id):
+            revoked.append(agent_id)
+
+    class Runtime:
+        queue = staticmethod(lambda cid: [{'id': 'q1', 'text': 'Queued msg', 'images': 0}] if cid == 'c-mcp' else [])
+        queued = set()
+
+        async def conversations(self, current, agent_id):
+            return [{'id': 'c-mcp', 'title': 'MCP · k', 'pinned': 0, 'activity': 1}]
+
+        async def restore(self, current, conversation_id):
+            return {'id': conversation_id, 'agent_id': 'a1', 'mcp': True, 'messages': [], 'runs': []}
+
+    async with user_simulation() as user:
+        build_ui(Service(), Auth(), Runtime())
+        user.http_client.cookies.set('ds_session', 'session')
+        await user.open('/')
+        user.find('hierarchy').trigger('update:selected', 'agent:a1')
+        await user.should_see('Queued msg')
+        assert next(iter(user.find('agent_view').elements)).visible
+        user.find('Configure').click()
+        await user.should_see('Revoke access')
+        from nicegui.testing.user_interaction import UserInteraction
+        user.find(kind=ui.button, content='Revoke access').click()
+        await user.should_see('Revoke access for Alpha? This disables the agent.')
+        UserInteraction(user, {max(user.find(kind=ui.button, content='Cancel').elements, key=lambda e: e.id)}, ui.button).click()
+        await asyncio.sleep(0.05)
+        assert revoked == []
+        user.find(kind=ui.button, content='Revoke access').click()
+        await user.should_see('Revoke access for Alpha? This disables the agent.')
+        UserInteraction(user, {max(user.find(kind=ui.button, content='Revoke access').elements, key=lambda e: e.id)}, ui.button).click()
+        await user.should_see('Agent access revoked')
+        assert revoked == ['a1']
+        await user.should_not_see('agent_view')
+        assert next(iter(user.find(kind=ui.textarea, content='Message').elements)).enabled
+        await user.should_not_see('Queued msg')
+        assert next(iter(user.find('Conversation').elements)).options == {}
+
+
+async def test_resources_skips_hidden_metrics_renders_cached_first_and_clears_mcp_feedback(monkeypatch):
+    from types import SimpleNamespace
+    from dirigentenstab import mcp
+
+    identity = {'userid': 'owner', 'username': 'owner', 'domainid': 'd1', 'type': 1, 'csrf': 'csrf'}
+    agent = {'id': 'a1', 'name': 'Alpha', 'domain_id': 'd1', 'account_id': 'acc1', 'is_main': True}
+    metric_calls = []
+    hidden = True
+
+    class Service(AgentCapabilities):
+        settings = SimpleNamespace(gpu_helper_socket=None)
+        platform_status = staticmethod(lambda: {
+            'updated': 10**12, 'stale': False, 'hosts': [], 'system_vms': [], 'issues': [], 'actions': [],
+            'capacity': {'cpu_allocated_pct': 31.0, 'memory_allocated_pct': 43.0, 'local_storage_used_pct': 15.0}})
+
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'd1', 'name': 'D1', 'vmtotal': 2, 'vmlimit': 10}], 'agents': [agent]}
+
+        async def authorize(self, current, agent_id):
+            return agent
+
+        async def providers(self, current):
+            return []
+
+        async def shell_image_view(self, target):
+            return {'spec': {}, 'source': 'default', 'from': None, 'pending': []}
+
+        owner_ssh_key = staticmethod(lambda current: '')
+        shell_share_logins = staticmethod(lambda: True)
+        shell_home_gib = staticmethod(lambda: 5)
+
+        async def human_call(self, current, command, params=None):
+            metric_calls.append(command)
+            return {'host': [{'name': 'kvm1', 'cpuused': '12%', 'memoryused': 1024, 'memorytotal': 2048}]}
+
+        def save_agent_shell_storage(self, *args):
+            raise AssertionError('Should not save non-finite home_gib')
+
+        async def save_owner_ssh_key(self, *args):
+            pass
+
+        def save_escalation_request_limit(self, *args):
+            pass
+
+        def save_dashboard_url(self, *args):
+            pass
+
+        def save_agent_shell_host(self, *args):
+            pass
+
+        async def create_subgroup(self, parent_id, name, *args):
+            assert name == ''
+            raise ValueError('Subgroup name required')
+
+    class Runtime:
+        queue = staticmethod(lambda cid: [])
+        queued = set()
+
+        async def conversations(self, current, agent_id):
+            return []
+
+    class Integration:
+        def __init__(self, svc):
+            pass
+
+        async def configuration(self, current, agent_id):
+            return {'can_manage_servers': True, 'servers': [
+                {'id': 's1', 'name': 'One', 'url': 'https://one.example/mcp', 'enabled': True, 'agent_enabled': True, 'tools': []},
+                {'id': 's2', 'name': 'Two', 'url': 'https://two.example/mcp', 'enabled': True, 'agent_enabled': True, 'tools': []}]}
+
+        async def discover(self, current, agent_id, server_id):
+            return [{'name': 't1', 'description': 'desc'}]
+
+        async def save_server(self, current, name, url, token, server_id=None, enabled=True):
+            return server_id or 's1'
+
+    monkeypatch.setattr(mcp, 'MCP', Integration)
+
+    class Auth:
+        async def identity(self, token, renew=True):
+            return identity
+
+    async with user_simulation() as user:
+        user.javascript_rules[re.compile(r'document\.hidden')] = lambda _: hidden
+        build_ui(Service(), Auth(), Runtime())
+        user.http_client.cookies.set('ds_session', 'session')
+        await user.open('/')
+        initial_dialogs = {el.id for el in user.client.elements.values() if isinstance(el, ui.dialog)}
+        user.find('hierarchy').trigger('update:selected', 'agent:a1')
+        await user.should_see('Configure')
+        panel = next(iter(user.find('resources_panel').elements))
+        panel.set_value(True)
+        await asyncio.sleep(0.05)
+        await user.should_see('VMs 2 of 10')
+        assert metric_calls == []  # skipped while document.hidden is True
+        hidden = False
+        res_tick = next(el for el in user.client.elements.values()
+                        if isinstance(el, ui.timer) and el.callback.__name__ == 'tick')
+        res_tick.deactivate()
+        with user.client:
+            await res_tick.callback()
+        assert metric_calls == ['listHostsMetrics']
+        # Subgroup cleared name & Platform NaN home_gib fail cleanly.
+        from nicegui.testing.user_interaction import UserInteraction
+        user.find('Create subgroup').click()
+        await user.should_see('Create subgroup under Alpha')
+        next(iter(user.find(kind=ui.input, content='Name').elements)).set_value(None)
+        UserInteraction(user, {max(user.find(kind=ui.button, content='Create subgroup').elements, key=lambda e: e.id)}, ui.button).click()
+        await user.should_see('Subgroup name required')
+        UserInteraction(user, {max(user.find(kind=ui.button, content='Cancel').elements, key=lambda e: e.id)}, ui.button).click()
+        user.find('Platform settings').click()
+        await user.should_see('shell-home-gib')
+        next(iter(user.find('shell-home-gib').elements)).set_value(None)
+        UserInteraction(user, {max(user.find(kind=ui.button, content='Save').elements, key=lambda e: e.id)}, ui.button).click()
+        await user.should_see('Agent shell home size must be a whole number of GiB')
+        UserInteraction(user, {max(user.find(kind=ui.button, content='Cancel').elements, key=lambda e: e.id)}, ui.button).click()
+        # MCP feedback clears on server switch.
+        user.find('Configure').click()
+        await user.should_see('MCP tools')
+        user.find('MCP tools').click()
+        await user.should_see('Save server settings')
+        user.find('Save server settings').click()
+        await user.should_see('Server saved. Select tools to enable access for this agent.')
+        user.find('MCP server').trigger('update:modelValue', {'value': 2})
+        await user.should_not_see('Server saved. Select tools to enable access for this agent.')
+        # Dynamic dialogs delete themselves when Quasar emits 'hide'.
+        dynamic_dialogs = [el for el in list(user.client.elements.values())
+                           if isinstance(el, ui.dialog) and el.id not in initial_dialogs]
+        assert dynamic_dialogs
+        for d in dynamic_dialogs:
+            UserInteraction(user, {d}, ui.dialog).trigger('hide')
+            await asyncio.sleep(0.01)
+            assert d.is_deleted
+
+
+async def test_closing_dialog_mid_async_load_and_image_lightbox_survives_transcript_clear():
+    from types import SimpleNamespace
+    from nicegui.testing.user_interaction import UserInteraction
+
+    identity = {'userid': 'owner', 'username': 'owner', 'domainid': 'd1', 'type': 1, 'csrf': 'csrf'}
+    agent = {'id': 'a1', 'name': 'Alpha', 'domain_id': 'd1', 'account_id': 'acc1', 'is_main': True, 'provider_id': 'p1', 'model': 'm1'}
+    activity_entered, activity_release = asyncio.Event(), asyncio.Event()
+    models_entered, models_release = asyncio.Event(), asyncio.Event()
+    fail_activity = False
+
+    class Auth:
+        async def identity(self, token, renew=True):
+            return identity
+
+    class Service(AgentCapabilities):
+        settings = SimpleNamespace(gpu_helper_socket='')
+
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'd1', 'name': 'D1'}], 'agents': [agent]}
+
+        async def authorize(self, current, agent_id):
+            return agent
+
+        async def providers(self, current):
+            return [{'id': 'p1', 'name': 'P1', 'default_model': 'm1'}]
+
+        async def owner_ssh_key_access(self, ag):
+            return {'allowed': True, 'selected': False}
+
+        async def escalation_access(self, ag):
+            return {'allowed': True, 'selected': False}
+
+        async def provider_configuration(self, current, aid):
+            return {'allowed': None, 'selected': []}
+
+        async def secret_configuration(self, current, ag):
+            return {'names': [], 'selected': []}
+
+        async def shell_image_view(self, ag):
+            return {'source': 'default', 'from': None, 'spec': {}, 'pending': []}
+
+        async def list_escalation_requests(self, current):
+            return []
+
+        async def activity(self, current, agent_id, level, limit):
+            if fail_activity:
+                raise RuntimeError('activity boom')
+            activity_entered.set()
+            await activity_release.wait()
+            return ([{'time': 1, 'source': 'CS', 'level': 'INFO', 'text': 'event'}], False)
+
+    class Runtime:
+        queue = staticmethod(lambda cid: [])
+        queued = set()
+
+        async def conversations(self, current, agent_id):
+            return [{'id': 'c1', 'title': 'With Image', 'pinned': 0, 'activity': 1}]
+
+        async def restore(self, current, cid):
+            return {'id': cid, 'agent_id': 'a1', 'messages': [
+                {'parts': [{'part_kind': 'user-prompt', 'content': [{'kind': 'binary', 'media_type': 'image/png', 'data': 'AAAA'}]}]},
+            ], 'runs': []}
+
+        async def models(self, current, pid):
+            models_entered.set()
+            await models_release.wait()
+            return ['m1', 'm2']
+
+        async def thinking_capabilities(self, current, pid, mid):
+            return {'options': {'default': 'Model default'}, 'source': 'default'}
+
+        async def context_limits(self, current, pid, mid, override):
+            return {'usable_tokens': 1000, 'context_window': 1200, 'response_reserve': 200, 'source': 'default'}
+
+    async with user_simulation() as user:
+        build_ui(Service(), Auth(), Runtime())
+        user.http_client.cookies.set('ds_session', 'session')
+        await user.open('/')
+        initial_dialogs = {el.id for el in user.client.elements.values() if isinstance(el, ui.dialog)}
+        # 1. Close Activity dialog while initial load is in flight, then release loader.
+        act_btn = next(el for el in user.client.elements.values()
+                       if isinstance(el, ui.button) and el.props.get('aria-label') == 'Activity')
+        UserInteraction(user, {act_btn}, ui.button).click()
+        await asyncio.wait_for(activity_entered.wait(), 2)
+        act_dlg = next(el for el in user.client.elements.values() if isinstance(el, ui.dialog) and el.id not in initial_dialogs)
+        UserInteraction(user, {act_dlg}, ui.dialog).trigger('hide')
+        await asyncio.sleep(0.01)
+        assert act_dlg.is_deleted
+        activity_release.set()
+        await asyncio.sleep(0.02)
+        assert not [el for el in user.client.elements.values() if isinstance(el, ui.dialog) and el.id not in initial_dialogs]
+
+        # 2. Failed initial activity load still opens and attaches hide handler so closing cleans up.
+        fail_activity = True
+        UserInteraction(user, {act_btn}, ui.button).click()
+        await user.should_see('activity boom')
+        err_dlg = next(el for el in user.client.elements.values() if isinstance(el, ui.dialog) and el.id not in initial_dialogs)
+        UserInteraction(user, {err_dlg}, ui.dialog).trigger('hide')
+        await asyncio.sleep(0.01)
+        assert err_dlg.is_deleted
+
+        # 3. Close Configure dialog while async model loader is in flight.
+        user.find('Configure').click()
+        await asyncio.wait_for(models_entered.wait(), 2)
+        cfg_dlg = next(el for el in user.client.elements.values() if isinstance(el, ui.dialog) and el.id not in initial_dialogs)
+        UserInteraction(user, {cfg_dlg}, ui.dialog).trigger('hide')
+        await asyncio.sleep(0.01)
+        assert cfg_dlg.is_deleted
+        models_release.set()
+        await asyncio.sleep(0.02)
+        assert not [el for el in user.client.elements.values() if isinstance(el, ui.dialog) and el.id not in initial_dialogs]
+
+        # 4. Image lightbox dialog is parented to client, surviving transcript.clear().
+        selector = next(iter(user.find(kind=ui.select, content='Conversation').elements))
+        selector.set_value('c1')
+        await asyncio.sleep(0.05)
+        thumb = next(el for el in user.client.elements.values() if el.tag == 'img' and 'chat-image' in el.classes)
+        UserInteraction(user, {thumb}, ui.element).click()
+        await asyncio.sleep(0.02)
+        lightbox = next(el for el in user.client.elements.values() if isinstance(el, ui.dialog) and el.id not in initial_dialogs)
+        transcript = next(el for el in user.client.elements.values() if 'messages' in el.classes)
+        transcript.clear()
+        assert not lightbox.is_deleted
+        # Double-hide is safe and does not raise ValueError.
+        UserInteraction(user, {lightbox}, ui.dialog).trigger('hide')
+        UserInteraction(user, {lightbox}, ui.dialog).trigger('hide')
+        await asyncio.sleep(0.01)
+        assert lightbox.is_deleted
+
+
+async def test_mcp_save_assignment_snapshots_agent_enabled_across_server_switch(monkeypatch):
+    from types import SimpleNamespace
+    from dirigentenstab import mcp
+
+    identity = {'userid': 'owner', 'username': 'owner', 'domainid': 'd1', 'type': 2, 'csrf': 'csrf'}
+    agent = {'id': 'a1', 'name': 'Alpha', 'domain_id': 'd1', 'account_id': 'acc1', 'is_main': True}
+    assign_entered, assign_release = asyncio.Event(), asyncio.Event()
+    enabled_calls = []
+
+    class Auth:
+        async def identity(self, token, renew=True):
+            return identity
+
+    class Integration:
+        def __init__(self, service):
+            pass
+
+        async def configuration(self, current, aid):
+            return {'can_manage_servers': False, 'servers': [
+                {'id': 's1', 'name': 'One', 'url': 'https://one.example/mcp', 'enabled': True,
+                 'server_allowed': True, 'agent_enabled': True, 'tools': ['t1'], 'allowed_tools': None},
+                {'id': 's2', 'name': 'Two', 'url': 'https://two.example/mcp', 'enabled': True,
+                 'server_allowed': True, 'agent_enabled': False, 'tools': ['t2'], 'allowed_tools': None},
+            ]}
+
+        async def discover(self, current, aid, sid):
+            return [{'name': 't1' if sid == 's1' else 't2', 'description': 'desc'}]
+
+        async def assign(self, current, aid, sid, tools):
+            assign_entered.set()
+            await assign_release.wait()
+
+        async def set_enabled(self, current, aid, sid, flag):
+            enabled_calls.append((sid, flag))
+
+    class Service(AgentCapabilities):
+        settings = SimpleNamespace(gpu_helper_socket='')
+
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'd1', 'name': 'D1'}], 'agents': [agent]}
+
+        async def authorize(self, current, agent_id):
+            return agent
+
+        async def providers(self, current):
+            return []
+
+    class Runtime:
+        queue = staticmethod(lambda cid: [])
+        queued = set()
+
+        async def conversations(self, current, agent_id):
+            return []
+
+    monkeypatch.setattr(mcp, 'MCP', Integration)
+    async with user_simulation() as user:
+        build_ui(Service(), Auth(), Runtime())
+        user.http_client.cookies.set('ds_session', 'session')
+        await user.open('/')
+        user.find('hierarchy').trigger('update:selected', 'agent:a1')
+        await user.should_see('Configure')
+        user.find('Configure').click()
+        await user.should_see('MCP tools')
+        user.find('MCP tools').click()
+        await user.should_see('1 tools available.')
+        user.find('Save assigned tools').click()
+        await asyncio.wait_for(assign_entered.wait(), 2)
+        user.find('MCP server').trigger('update:modelValue', {'value': 's2'})
+        await asyncio.sleep(0.05)
+        assign_release.set()
+        await asyncio.sleep(0.05)
+        assert enabled_calls == [('s1', True)]

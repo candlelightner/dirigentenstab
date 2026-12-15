@@ -13,6 +13,7 @@ from .gpu import describe_plan
 from .health import load_provider_usage, usage_rows
 from .service import SHELL_HOME_GIB
 from .web_mcp_export import keys_panel
+from .web_resources import ago
 from .web_sidebar import agent_label
 
 SHELL_SETUP_MESSAGE = ('Please set up the agent shell host for this hub using the agent-shell-host skill: '
@@ -23,6 +24,10 @@ SHELL_RERUN_MESSAGE = ('Please re-run the agent-shell-host skill on the existing
 
 def setup_admin_dialogs(ctx):
     actor, agents, protect, runtime, service = ctx.actor, ctx.agents, ctx.protect, ctx.runtime, ctx.service
+
+    def safe_delete(element):
+        if not element.is_deleted:
+            element.delete()
 
     ctx.escalation_rows = []
     deciding_escalations = set()
@@ -119,15 +124,15 @@ def setup_admin_dialogs(ctx):
                             'flat no-caps aria-haspopup="dialog"').classes(
                                 'escalation-summary w-full min-w-0 p-3 border rounded'):
                     with ui.column().classes('w-full min-w-0 gap-1'):
-                        age = max(0, int(time.time() - row['created'])) // 60
                         ui.label(' · '.join((
                             'Dismissed' if row['status'] == 'deferred' else row['status'].capitalize(),
                             agents.get(row['agent_id'], {}).get('name', row['agent_id']), row['command'],
-                            f'{age}m ago' if age < 60 else f'{age // 60}h ago' if age < 1440 else f'{age // 1440}d ago'))).classes(
+                            ago(time.time() - row['created'], minute='m', gap='')))).classes(
                                 'w-full text-xs text-left text-stone-600 break-all')
                         ui.label(row['description']).classes('w-full truncate text-left text-base font-bold')
                         ui.label(row['reason']).classes('w-full truncate text-left text-sm text-stone-600')
-        render_escalation_detail()
+        if detail_request_id is not None:
+            render_escalation_detail()
 
     async def refresh_escalations(current):
         if current.get('type') != 1:
@@ -153,6 +158,8 @@ def setup_admin_dialogs(ctx):
         current = await actor()
         if current.get('type') != 1:
             raise PermissionError('Platform administrator required')
+        if ctx.client.is_deleted:
+            return
         with ui.dialog() as dialog, ui.card().classes('w-full max-w-xl'):
             ui.label('Platform settings').classes('text-xl font-semibold')
             url = ui.input('CloudStack Dashboard URL', value=service.dashboard_url(current)).classes('w-full')
@@ -180,9 +187,12 @@ def setup_admin_dialogs(ctx):
                 resolved = await service.agent_shell_host(fresh=True)
             except ValueError as exc:
                 resolved = str(exc)
+            if dialog.is_deleted:
+                return
             if main:
                 async def setup_shell_host():
-                    dialog.close()
+                    if not dialog.is_deleted:
+                        dialog.close()
                     await service.install_agent_shell_skill(await actor())
                     await ctx.show_agent(main['id'])
                     await ctx.new_conversation()
@@ -222,7 +232,8 @@ def setup_admin_dialogs(ctx):
 
                     async def load_operations():
                         data = await service.gpu_admin(await actor())
-                        operation.set_options({o['id']: o['id'] + ' · ' + o['phase'] for o in data['operations']})
+                        if not dialog.is_deleted:
+                            operation.set_options({o['id']: o['id'] + ' · ' + o['phase'] for o in data['operations']})
 
                     async def recover(action):
                         if not operation.value:
@@ -235,27 +246,39 @@ def setup_admin_dialogs(ctx):
                 ui.separator()
 
             async def save():
-                actor_identity = await actor()
-                if (type(request_limit.value) not in {int, float} or not math.isfinite(request_limit.value)
-                        or request_limit.value < 1 or int(request_limit.value) != request_limit.value):
-                    raise ValueError('Open escalation requests per agent must be a positive whole number')
-                await service.save_owner_ssh_key(actor_identity, owner_key.value or '')
-                service.save_escalation_request_limit(actor_identity, int(request_limit.value))
-                service.save_dashboard_url(actor_identity, url.value or '')
-                service.save_agent_shell_host(actor_identity, shell_host.value or '')
-                if type(home_gib.value) not in {int, float} or int(home_gib.value) != home_gib.value:
-                    raise ValueError('Agent shell home size must be a whole number of GiB')
-                service.save_agent_shell_storage(actor_identity, bool(share_logins.value), int(home_gib.value))
-                await ctx.refresh_shell_toggle()
-                value = service.dashboard_url(actor_identity)
-                for link in ctx.dashboard_links:
-                    link.props['href'] = value or '#'
-                    link.set_visibility(bool(value))
-                    link.update()
-                dialog.close()
+                save_button.disable()
+                try:
+                    actor_identity = await actor()
+                    if dialog.is_deleted:
+                        return
+                    if (type(request_limit.value) not in {int, float} or not math.isfinite(request_limit.value)
+                            or request_limit.value < 1 or int(request_limit.value) != request_limit.value):
+                        raise ValueError('Open escalation requests per agent must be a positive whole number')
+                    await service.save_owner_ssh_key(actor_identity, owner_key.value or '')
+                    if dialog.is_deleted:
+                        return
+                    service.save_escalation_request_limit(actor_identity, int(request_limit.value))
+                    service.save_dashboard_url(actor_identity, url.value or '')
+                    service.save_agent_shell_host(actor_identity, shell_host.value or '')
+                    if (type(home_gib.value) not in {int, float} or not math.isfinite(home_gib.value)
+                            or int(home_gib.value) != home_gib.value):
+                        raise ValueError('Agent shell home size must be a whole number of GiB')
+                    service.save_agent_shell_storage(actor_identity, bool(share_logins.value), int(home_gib.value))
+                    await ctx.refresh_shell_toggle()
+                    value = service.dashboard_url(actor_identity)
+                    for link in ctx.dashboard_links:
+                        link.props['href'] = value or '#'
+                        link.set_visibility(bool(value))
+                        link.update()
+                    if not dialog.is_deleted:
+                        dialog.close()
+                finally:
+                    if not dialog.is_deleted:
+                        save_button.enable()
             with ui.row():
                 ui.button('Cancel', on_click=dialog.close).props('flat')
-                ui.button('Save', on_click=lambda: protect(save))
+                save_button = ui.button('Save', on_click=lambda: protect(save))
+        dialog.on('hide', lambda: safe_delete(dialog))
         dialog.open()
     ctx.platform_dialog = platform_dialog
 
@@ -265,6 +288,8 @@ def setup_admin_dialogs(ctx):
             raise PermissionError('Root administrator required')
         providers = {p['id']: p for p in await service.providers(current)}
         usage = await asyncio.to_thread(load_provider_usage, service.store)
+        if ctx.client.is_deleted:
+            return
         with ui.dialog() as dialog, ui.card().classes('w-full max-w-xl gap-3'):
             ui.label('Model providers').classes('text-xl font-semibold')
             existing = ui.select({'': 'New provider', **{key: p['name'] for key, p in providers.items()}},
@@ -298,8 +323,15 @@ def setup_admin_dialogs(ctx):
             model_options = ui.select([], label='Discovered models',
                                       on_change=lambda e: model.set_value(e.value or '')).classes('w-full')
 
+            selection_generation = 0
+
             async def selected(event):
+                nonlocal selection_generation
+                selection_generation += 1
+                generation = selection_generation
                 await actor()
+                if generation != selection_generation or dialog.is_deleted:
+                    return
                 provider = providers.get(event.value, {})
                 name.set_value(provider.get('name', ''))
                 protocol.set_value(provider.get('protocol', 'chat'))
@@ -312,20 +344,26 @@ def setup_admin_dialogs(ctx):
                 header_box.clear()
                 header_rows.clear()
                 saved = (await service.get_provider(await actor(), event.value))['extra_headers'] if event.value else None
+                if generation != selection_generation or dialog.is_deleted:
+                    return
                 for header in (service.store.open(saved) if saved else {}):
                     add_header(header, saved=True)
 
             async def save():
-                provider_id = await service.save_provider(await actor(), name.value.strip(), protocol.value,
-                                                          base_url.value.strip(), key.value,
-                                                          model.value.strip(), existing.value or None,
-                                                          {n.value.strip(): v.value for n, v in header_rows
-                                                           if n.value.strip() or v.value})
+                provider_id = await service.save_provider(await actor(), (name.value or '').strip(), protocol.value,
+                                                          (base_url.value or '').strip(), key.value or '',
+                                                          (model.value or '').strip(), existing.value or None,
+                                                          {(n.value or '').strip(): (v.value or '') for n, v in header_rows
+                                                           if (n.value or '').strip() or (v.value or '')})
+                if dialog.is_deleted:
+                    return provider_id
                 key.set_value('')
                 for _, header_value in header_rows:
                     header_value.set_value('')
                     header_value.props('placeholder=unchanged')
                 updated = await service.providers(await actor())
+                if dialog.is_deleted:
+                    return provider_id
                 providers.clear()
                 providers.update({p['id']: p for p in updated})
                 existing.set_options({'': 'New provider', **{k: p['name'] for k, p in providers.items()}},
@@ -337,26 +375,49 @@ def setup_admin_dialogs(ctx):
 
             async def discover():
                 provider_id = await save()
+                if dialog.is_deleted:
+                    return
                 provider = await service.get_provider(await actor(), provider_id)
+                if dialog.is_deleted:
+                    return
                 models = await provider_models(provider, service.store)
+                if dialog.is_deleted:
+                    return
                 model_options.set_options(models)
                 test_status.set_text(f'{len(models)} model(s) discovered. Manual IDs are also supported.')
 
             async def test():
                 provider_id = await save()
+                if dialog.is_deleted:
+                    return
                 provider = await service.get_provider(await actor(), provider_id)
+                if dialog.is_deleted:
+                    return
                 test_status.set_text('Testing reachability, authentication, model and actual tool calling…')
-                result = await test_provider(provider, model.value.strip(), service.store)
+                result = await test_provider(provider, (model.value or '').strip(), service.store)
+                if dialog.is_deleted:
+                    return
                 labels = {'reachable': 'Reachable', 'authenticated': 'Authenticated',
                           'model_available': 'Model available', 'tool_calling': 'Tool calling'}
                 test_status.set_text('\n'.join(f'{label}: {result.get(field)}' for field, label in labels.items())
                                      + ('\n' + result['error'] if result.get('error') else ''))
 
+            async def run_action(fn):
+                for button in action_buttons:
+                    button.disable()
+                try:
+                    return await fn()
+                finally:
+                    if not dialog.is_deleted:
+                        for button in action_buttons:
+                            button.enable()
+
             existing.on_value_change(lambda e: protect(lambda: selected(e)))
             with ui.row().classes('w-full gap-2 flex-wrap'):
-                ui.button('Save', on_click=lambda: protect(save))
-                ui.button('Discover models', on_click=lambda: protect(discover)).props('outline')
-                ui.button('Test tool calling', on_click=lambda: protect(test)).props('outline')
+                save_button = ui.button('Save', on_click=lambda: protect(lambda: run_action(save)))
+                discover_button = ui.button('Discover models', on_click=lambda: protect(lambda: run_action(discover))).props('outline')
+                test_button = ui.button('Test tool calling', on_click=lambda: protect(lambda: run_action(test))).props('outline')
+            action_buttons = (save_button, discover_button, test_button)
             ui.separator().classes('my-1')
             ui.label('Summary model').classes('text-lg font-semibold')
             ui.label('Globally select a model to name chats after the first message.').classes('text-sm text-stone-600')
@@ -378,22 +439,24 @@ def setup_admin_dialogs(ctx):
                 summary_model.props('loading')
                 try:
                     choices = await runtime.models(await actor(), selected_provider)
-                    if summary_provider.value == selected_provider:
+                    if not dialog.is_deleted and summary_provider.value == selected_provider:
                         selected_model = summary_model.value
                         summary_model.set_options(list(dict.fromkeys(([selected_model] if selected_model else []) + choices)),
                                                   value=selected_model)
                         summary_model_status.set_text(f'{len(choices)} models available. Custom IDs can be entered.' if choices
                                                       else 'No models discovered. Enter a custom Model ID and press Enter.')
                 except Exception as exc:
-                    if summary_provider.value == selected_provider:
+                    if not dialog.is_deleted and summary_provider.value == selected_provider:
                         error = diagnose(exc, tool='discover_summary_models')
                         summary_model_status.set_text(str(error) + ' Enter a model ID manually.')
                 finally:
-                    if summary_provider.value == selected_provider:
+                    if not dialog.is_deleted and summary_provider.value == selected_provider:
                         summary_model.props(remove='loading')
 
             async def save_summary():
                 current_actor = await actor()
+                if dialog.is_deleted:
+                    return
                 service.save_summary_settings(current_actor, summary_provider.value, summary_model.value or '', summary_prompt.value or '')
                 summary_model_status.set_text('Summary model settings saved.')
 
@@ -403,5 +466,6 @@ def setup_admin_dialogs(ctx):
                 ui.button('Save summary model', on_click=lambda: protect(save_summary)).props('outline')
                 ui.space()
                 ui.button('Close', on_click=dialog.close).props('flat')
+        dialog.on('hide', lambda: safe_delete(dialog))
         dialog.open()
     ctx.provider_dialog = provider_dialog

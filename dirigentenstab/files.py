@@ -1,4 +1,6 @@
 """VM file transfers over the managed SFTP connection: session-bound download grants and upload helper."""
+import asyncio
+from contextlib import suppress
 import posixpath
 import os
 import re
@@ -11,6 +13,7 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import quote
 
+import asyncssh
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
@@ -26,7 +29,7 @@ PASTE_DIR = '/tmp/dirigentenstab-pastes'
 
 def paste_command(agent_id, name):
     """Fixed command that writes stdin into the agent's container; `agent_id` is service-validated, `name` hub-generated."""
-    script = f'umask 077; mkdir -p {PASTE_DIR} && cat > {PASTE_DIR}/{name}'
+    script = f'umask 077; [ ! -L {PASTE_DIR} ] && mkdir -p {PASTE_DIR} && cat > {PASTE_DIR}/{name} && chmod 600 {PASTE_DIR}/{name}'
     return f'sudo -n docker exec -i -u dev {shlex.quote('ws-' + agent_id)} sh -c {shlex.quote(script)}'
 
 
@@ -37,15 +40,24 @@ async def store_paste(conn, media_type, data, agent_id=None):
     name = f'paste-{stamp}-{secrets.token_hex(4)}.{MEDIA_TYPES[media_type]}'
     path = f'{PASTE_DIR}/{name}'
     if agent_id:
-        result = await conn.run(paste_command(agent_id, name), input=data, check=False, encoding=None)
+        async with asyncio.timeout(30):
+            result = await conn.run(paste_command(agent_id, name), input=data, check=False, encoding=None)
         if result.returncode:
             raise OSError('Could not write the image in the agent container')
     else:
-        async with conn.start_sftp_client() as sftp:
-            await sftp.makedirs(PASTE_DIR, exist_ok=True)
-            await sftp.chmod(PASTE_DIR, 0o700)
-            async with sftp.open(path, 'wb') as out:
-                await out.write(data)
+        async with asyncio.timeout(30):
+            async with conn.start_sftp_client() as sftp:
+                try:
+                    info = await sftp.lstat(PASTE_DIR)
+                except (asyncssh.SFTPNoSuchFile, FileNotFoundError):
+                    await sftp.makedirs(PASTE_DIR, exist_ok=True)
+                    info = await sftp.lstat(PASTE_DIR)
+                if not stat.S_ISDIR(info.permissions or 0):
+                    raise OSError(f'{PASTE_DIR} is not a directory')
+                await sftp.chmod(PASTE_DIR, 0o700)
+                async with sftp.open(path, 'wb') as out:
+                    await out.write(data)
+                await sftp.chmod(path, 0o600)
     return path
 
 
@@ -54,7 +66,7 @@ def use_spool_dir(path):
     if os.path.islink(path) or (os.path.exists(path) and (not os.path.isdir(path) or os.stat(path).st_uid != os.getuid())):
         raise RuntimeError(f'Upload spool {path} is not a directory owned by this user')
     shutil.rmtree(path, ignore_errors=True)
-    os.makedirs(path, mode=0o700)
+    os.makedirs(path, mode=0o700, exist_ok=True)
     tempfile.tempdir = path
 
 
@@ -71,11 +83,49 @@ async def store_upload(sftp, directory, upload, overwrite=False):
     if upload.size() > MAX_UPLOAD:
         raise ValueError(f'{name} exceeds the {UPLOAD_LIMIT_TEXT} upload limit')
     target = posixpath.join(directory, name)
-    if not overwrite and await sftp.exists(target):
-        raise FileExistsError(name)
-    async with sftp.open(target, 'wb') as out:
-        async for chunk in upload.iterate(chunk_size=CHUNK):
-            await out.write(chunk)
+    mode = None
+    if not overwrite:
+        try:
+            await asyncio.wait_for(sftp.lstat(target), timeout=15)
+            raise FileExistsError(name)
+        except (asyncssh.SFTPNoSuchFile, FileNotFoundError):
+            pass
+    else:
+        try:
+            attrs = await asyncio.wait_for(sftp.lstat(target), timeout=15)
+        except (asyncssh.SFTPNoSuchFile, FileNotFoundError):
+            pass
+        else:
+            if stat.S_ISREG(attrs.permissions or 0) and attrs.permissions is not None:
+                mode = attrs.permissions & 0o777
+    temp = posixpath.join(directory, f'.upload-{secrets.token_hex(8)}')
+    try:
+        async with asyncio.timeout(30):
+            handle = await sftp.open(temp, 'wb', attrs=asyncssh.SFTPAttrs(permissions=0o600))
+        async with handle:
+            chunks = upload.iterate(chunk_size=CHUNK)
+            while True:
+                async with asyncio.timeout(30):
+                    chunk = await anext(chunks, None)
+                if chunk is None:
+                    break
+                async with asyncio.timeout(30):
+                    await handle.write(chunk)
+        async with asyncio.timeout(15):
+            if mode is not None and mode != 0o600:
+                await sftp.chmod(temp, mode)
+            if overwrite:
+                await sftp.posix_rename(temp, target)
+            else:
+                try:
+                    await sftp.rename(temp, target)
+                except asyncssh.SFTPFailure:
+                    raise FileExistsError(name) from None
+    except BaseException:
+        with suppress(Exception):
+            async with asyncio.timeout(10):
+                await sftp.remove(temp)
+        raise
 
 
 class VMFiles:
@@ -103,21 +153,28 @@ class VMFiles:
             _, vm_id, path, _ = grant
             conn = None
             try:
-                conn, _ = await self.service.open_vm_connection(identity, vm_id, 'vm-file-download')
-                sftp = await conn.start_sftp_client()
-                attrs = await sftp.stat(path)
-                if not stat.S_ISREG(attrs.permissions or 0):
-                    raise ValueError('Only regular files can be downloaded')
-                handle = await sftp.open(path, 'rb')
-            except Exception as exc:  # Failed authorization or SFTP error: never leak a 500.
+                async with asyncio.timeout(30):
+                    conn, _ = await self.service.open_vm_connection(identity, vm_id, 'vm-file-download')
+                    sftp = await conn.start_sftp_client()
+                    attrs = await sftp.stat(path)
+                    if not stat.S_ISREG(attrs.permissions or 0):
+                        raise ValueError('Only regular files can be downloaded')
+                    handle = await sftp.open(path, 'rb')
+            except BaseException as exc:  # Failed authorization, SFTP error, or cancellation: never leak a 500 or connection.
                 if conn:
                     conn.close()
+                if not isinstance(exc, Exception):
+                    raise
                 refused = isinstance(exc, (PermissionError, ValueError))
                 raise HTTPException(403 if refused else 404, str(exc) if refused else 'File unavailable') from None
 
             async def stream():
                 try:
-                    while chunk := await handle.read(CHUNK):
+                    while True:
+                        async with asyncio.timeout(30):
+                            chunk = await handle.read(CHUNK)
+                        if not chunk:
+                            break
                         yield chunk
                 finally:
                     conn.close()

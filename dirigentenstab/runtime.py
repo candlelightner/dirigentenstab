@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import hashlib
+import inspect
 import copy
 import secrets
 import time
@@ -134,9 +135,6 @@ async def provider_models(provider, store, conversation_id=None):
     return [item['id'] for item in await provider_catalogue(provider, store, conversation_id)]
 
 
-discover_models = provider_models
-
-
 async def test_provider(provider, model_id, store):
     result = {'reachable': False, 'authenticated': False, 'model_available': None,
               'tool_calling': False, 'error': None}
@@ -197,10 +195,15 @@ class Runtime:
         self.active = {}
         self.service.runtime = self
         self.locks = {}
+        self.checkpoint_locks = {}
         self.stop_reasons = {}
         self.gates = {}
+        self.gate_counts = {}
         self.config_changed = set()
         self.config_runs = {}
+        self.injected_queue = set()
+        self.reserved_queue = set()
+        self.background_tasks = set()
         self.model_cache = {}
         self.service.store.execute("UPDATE escalation_requests SET status='uncertain',updated=? WHERE status='applying'",
                                    (time.time(),))
@@ -246,6 +249,18 @@ class Runtime:
         task.add_done_callback(finished)
         return task
 
+    def _spawn(self, coro):
+        task = asyncio.create_task(coro)
+        self.background_tasks.add(task)
+        def done(finished):
+            self.background_tasks.discard(finished)
+            if not finished.cancelled():
+                exc = finished.exception()
+                if exc is not None:
+                    diagnose(exc, tool='background_task', redact=self.service.redact)
+        task.add_done_callback(done)
+        return task
+
     def _gate(self, agent_id):
         if agent_id not in self.gates:
             self.gates[agent_id] = asyncio.Event()
@@ -254,33 +269,50 @@ class Runtime:
 
     async def pause_agents(self, agent_ids):
         for agent_id in agent_ids:
+            self.gate_counts[agent_id] = self.gate_counts.get(agent_id, 0) + 1
             self._gate(agent_id).clear()
         current, pending = asyncio.current_task(), []
-        for operation_id, task in list(self.active.items()):
-            run = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
-            if run['agent_id'] not in agent_ids:
-                continue
-            if task is current or operation_id == CURRENT_RUN.get():
-                self.config_changed.add(operation_id)
-            else:
-                self.config_runs[operation_id] = run
-                self.stop_reasons[operation_id] = 'configuration'
-                task.cancel()
-                pending.append(task)
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        try:
+            for operation_id, task in list(self.active.items()):
+                run = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
+                if run['agent_id'] not in agent_ids:
+                    continue
+                if task is current or operation_id == CURRENT_RUN.get():
+                    self.config_changed.add(operation_id)
+                else:
+                    self.config_runs[operation_id] = run
+                    self.stop_reasons[operation_id] = 'configuration'
+                    task.cancel()
+                    pending.append(task)
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        except BaseException:
+            await self.resume_agents(agent_ids)
+            raise
 
     async def resume_agents(self, agent_ids):
+        reopened = set()
         for agent_id in agent_ids:
-            self._gate(agent_id).set()
+            count = self.gate_counts.get(agent_id, 0) - 1
+            if count <= 0:
+                self.gate_counts.pop(agent_id, None)
+                self._gate(agent_id).set()
+                reopened.add(agent_id)
+            else:
+                self.gate_counts[agent_id] = count
         for operation_id, run in list(self.config_runs.items()):
-            if run['agent_id'] in agent_ids:
-                self.config_runs.pop(operation_id)
-                fresh = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
-                latest = self.service.store.one('SELECT id FROM chat_runs WHERE conversation_id=? ORDER BY created DESC LIMIT 1',
-                                                (run['conversation_id'],))
-                if fresh and fresh['status'] == 'interrupted' and latest['id'] == operation_id:
-                    self._launch(fresh)
+            if run['agent_id'] in reopened:
+                self.config_runs.pop(operation_id, None)
+                async with self.locks.setdefault(run['conversation_id'], asyncio.Lock()):
+                    if task := self.active.get(operation_id):
+                        await asyncio.gather(task, return_exceptions=True)
+                    fresh = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
+                    latest = self.service.store.one('SELECT id FROM chat_runs WHERE conversation_id=? ORDER BY created DESC LIMIT 1',
+                                                    (run['conversation_id'],))
+                    if fresh and fresh['status'] == 'interrupted' and latest and latest['id'] == operation_id and operation_id not in self.active:
+                        saved = self.service.store.open(fresh['checkpoint']) if fresh['checkpoint'] else {}
+                        if saved.get('reason') == 'configuration':
+                            self._launch(fresh)
 
     async def _catalogue(self, identity, provider_id):
         allowed = await self.service.providers(identity)
@@ -294,7 +326,9 @@ class Runtime:
         if cached and time.monotonic() - cached[0] < 60:
             return provider, cached[1]
         models = await provider_catalogue(provider, self.service.store)
-        self.model_cache = {key: (time.monotonic(), models)}
+        now = time.monotonic()
+        self.model_cache = {k: v for k, v in self.model_cache.items() if now - v[0] < 60}
+        self.model_cache[key] = (now, models)
         return provider, models
 
     async def models(self, identity, provider_id):
@@ -449,23 +483,30 @@ class Runtime:
         if not run:
             raise PermissionError('Execution is not accessible')
         await self.service.authorize(identity, run['agent_id'], include_disabled=True)
-        self.config_runs.pop(operation_id, None)
-        task = self.active.get(operation_id)
-        if task and not task.done():
-            self.stop_reasons[operation_id] = 'stopped'
-            saved = self.service.store.open(run['checkpoint']) if run['checkpoint'] else {}
-            saved.update(reason='stopped', resumable=True)
-            self.service.store.execute('UPDATE chat_runs SET checkpoint=? WHERE id=?',
-                                       (self.service.store.seal(saved), operation_id))
-            if not task.cancelling():
-                task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        elif run['status'] == 'interrupted':
-            saved = self.service.store.open(run['checkpoint']) if run['checkpoint'] else {}
-            saved.update(reason='stopped', resumable=True)
-            self.service.store.execute('UPDATE chat_runs SET checkpoint=? WHERE id=?',
-                                       (self.service.store.seal(saved), operation_id))
-        status = self.service.store.one('SELECT status FROM chat_runs WHERE id=?', (operation_id,))['status']
+        async with self.locks.setdefault(run['conversation_id'], asyncio.Lock()):
+            self.config_runs.pop(operation_id, None)
+            fresh = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
+            task = self.active.get(operation_id)
+            if task and not task.done():
+                self.stop_reasons[operation_id] = 'stopped'
+                async with self.checkpoint_locks.setdefault(operation_id, asyncio.Lock()):
+                    fresh = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
+                    if fresh and fresh['status'] in {'running', 'interrupted'}:
+                        saved = self.service.store.open(fresh['checkpoint']) if fresh['checkpoint'] else {}
+                        saved.update(reason='stopped', resumable=True)
+                        self.service.store.execute('UPDATE chat_runs SET checkpoint=? WHERE id=?',
+                                                   (self.service.store.seal(saved), operation_id))
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                fresh = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
+            if fresh and fresh['status'] == 'interrupted':
+                saved = self.service.store.open(fresh['checkpoint']) if fresh['checkpoint'] else {}
+                if saved.get('reason') != 'stopped' or not saved.get('resumable'):
+                    saved.update(reason='stopped', resumable=True)
+                    self.service.store.execute('UPDATE chat_runs SET checkpoint=? WHERE id=?',
+                                               (self.service.store.seal(saved), operation_id))
+            status = fresh['status'] if fresh else self.service.store.one('SELECT status FROM chat_runs WHERE id=?', (operation_id,))['status']
         return {'operation_id': operation_id, 'status': status}
 
     async def resume(self, identity, operation_id, on_event=None):
@@ -485,58 +526,6 @@ class Runtime:
                     raise ValueError('This operation cannot be continued; reopen its latest conversation')
                 task = self._launch(fresh, on_event)
         return await asyncio.shield(task)
-
-    @staticmethod
-    async def reconcile_gpu(service, identity, operation_id):
-        run = service.store.one('SELECT r.* FROM chat_runs r JOIN conversations c ON c.id=r.conversation_id '
-                                'WHERE r.id=? AND c.human_id=?', (operation_id, identity['userid']))
-        if not run or run['status'] != 'reconciliation' or not run['checkpoint']:
-            raise PermissionError('No owned GPU execution requiring reconciliation')
-        await service.authorize(identity, run['agent_id'])
-        state = service.store.open(run['checkpoint'])
-        pending = [(key, item) for key, item in state['mutations'].items() if item['status'] in {'running', 'uncertain'}]
-        if len(pending) != 1 or pending[0][1]['tool'] != 'execute':
-            raise ValueError('Execution requires administrator review of its uncertain actions')
-        key, entry = pending[0]
-        def matching(event):
-            if (event['type'] != 'tool_call' or event.get('name') != 'execute_api'
-                    or not isinstance(event.get('content'), dict) or event['content'].get('command') not in GPU_COMMANDS):
-                return False
-            args = event['content']
-            value = [run['agent_id'], 'execute', [run['agent_id'], args['command'], args['params']], {}]
-            managed = [*value[:3], {'managed': True}]
-            return key in {hashlib.sha256(json.dumps(v, sort_keys=True).encode()).hexdigest()
-                           for v in (value, [*value, event.get('call_id')], managed,
-                                     [*managed, event.get('call_id')])}
-        call = next((e for e in service.store.open(run['events']) if matching(e)), None)
-        if not call:
-            raise ValueError('No matching durable GPU tool dispatch')
-        confirmed = await helper_call(service.settings, 'result', session=identity['_session'], run_id=run['id'],
-                                      operation_id=gpu_operation_id({'run_id': run['id'], 'call_id': call['call_id']}))
-        if (confirmed['phase'] not in {'completed', 'failed'} or confirmed['command'] != call['content']['command']
-                or confirmed['params'] != call['content']['params']):
-            raise ValueError('GPU controller result does not match this saved execution')
-        result = service.redact(confirmed['result'])
-        entry.update(status='complete' if confirmed['phase'] == 'completed' else 'rejected', result=result)
-        state['cache'].clear()
-        state.update(resumable=True, reason='reconciled', recovery={'gpu_result': result,
-                     'instruction': ('This attempt was definitively rejected. Reuse earlier successful resources; '
-                                     'a corrected remaining allocation may use a new tool-call identity.'
-                                     if confirmed['phase'] == 'failed' else
-                                     'Reuse this verified GPU operation result; do not repeat the completed action.')})
-        conversation = service.store.one('SELECT messages FROM conversations WHERE id=?', (run['conversation_id'],))
-        messages = load_history(service.store.open(conversation['messages']))
-        for message in messages:
-            for part in message.parts:
-                if isinstance(part, ToolReturnPart) and part.tool_call_id == call['call_id']:
-                    part.content = result
-        with service.store.connect() as conn:
-            conn.execute('UPDATE conversations SET messages=? WHERE id=?',
-                         (service.store.seal(service.redact(json.loads(ModelMessagesTypeAdapter.dump_json(messages)))),
-                          run['conversation_id']))
-            conn.execute("UPDATE chat_runs SET status='interrupted',category='reconciled',checkpoint=? WHERE id=?",
-                         (service.store.seal(state), run['id']))
-        service.store.audit(identity['userid'], 'reconcile-gpu-execution', run['id'])
 
     @staticmethod
     async def reconcile(service, identity, operation_id, deployment_id):
@@ -672,10 +661,21 @@ class Runtime:
                         state['compactions'] = state.get('compactions', 0) + 1
                 await emit(event)
 
+            def has_pending():
+                state = budget.get('state') or {}
+                return any(item.get('status') == 'running'
+                           for item in state.get('mutations', {}).values())
+
+            def unresolved():
+                state = budget.get('state') or {}
+                return [self.service.redact(item) for item in state.get('mutations', {}).values()
+                        if item.get('status') == 'uncertain']
+
             model = CompactionModel(model, store=self.service.store, conversation_id=conversation_id,
                                     summary_model=summary_model, context_window=limits['context_window'],
                                     threshold_percent=record.get('auto_compact_percent'),
-                                    response_reserve=limits['response_reserve'], on_event=context_event)
+                                    response_reserve=limits['response_reserve'], on_event=context_event,
+                                    pending=has_pending, unresolved=unresolved)
         return model, model_settings, context, instructions
 
     async def _agent(self, identity, agent_id, budget, emit, *, conversation_id=None, export=False):
@@ -719,12 +719,20 @@ class Runtime:
             last = messages[-1] if messages else None
             if (conversation_id and not export and isinstance(last, ModelRequest)
                     and any(isinstance(part, ToolReturnPart) for part in last.parts)
-                    and (waiting := self._queued(conversation_id, budget['injected']))):
+                    and (waiting := self._queued(conversation_id, self.injected_queue | self.reserved_queue | set(budget['injected'])))):
                 # The processed history replaces the run's message list, so these persist with the run.
-                budget['injected'] += [item['id'] for item in waiting]
+                ids = [item['id'] for item in waiting]
+                self.injected_queue.update(ids)
+                budget['injected'] += ids
                 parts = [UserPromptPart(user_content(self.service.redact(item['text']), item['images'])) for item in waiting]
                 return [*messages[:-1], replace(last, parts=[*last.parts, *parts])]
             return messages
+
+        async def save_checkpoint():
+            if save := budget.get('save'):
+                saved = save()
+                if inspect.isawaitable(saved):
+                    await saved
 
         async def invoke(operation, *args, call_id=None, **kwargs):
             if budget.get('operation_id') in self.config_changed:
@@ -758,7 +766,7 @@ class Runtime:
                     state['mutations'][key] = {'status': 'running', 'tool': tool, 'agent_id': agent_id,
                                                'args': self.service.redact(args[:4] if tool == 'save_skill' else args), 'kwargs': self.service.redact(kwargs),
                                                'call_id': call_id, 'run_id': budget['operation_id']}
-                    budget['save']()
+                    await save_checkpoint()
             try:
                 result = self.service.redact(await operation(*args, **kwargs))
                 if state:
@@ -773,7 +781,7 @@ class Runtime:
                             state['mutations'][key]['status'] = 'rejected'
                         else:
                             state['mutations'][key].update(status='complete', result=copy.deepcopy(result))
-                        budget['save']()
+                        await save_checkpoint()
                 return result
             except Exception as exc:
                 if state and not read_only:
@@ -782,9 +790,10 @@ class Runtime:
                                                         or isinstance(exc, CloudError) and exc.rejected else 'uncertain')
                     if getattr(exc, 'operation_id', None):
                         state['mutations'][key]['deployment_id'] = exc.operation_id
-                    budget['save']()
-                error = diagnose(exc, operation_id=budget.get('operation_id'), agent_id=agent_id, tool=tool)
-                return {'error': str(error), 'category': error.category,
+                    await save_checkpoint()
+                error = diagnose(exc, operation_id=budget.get('operation_id'), agent_id=agent_id, tool=tool,
+                                 redact=self.service.redact)
+                return {'error': self.service.redact(str(error)), 'category': error.category,
                         'deployment_id': getattr(exc, 'operation_id', None)}
 
         gpu_requests = bool(getattr(self.service.settings, 'gpu_helper_socket', '')) and (await self.service.escalation_access(record))['enabled']
@@ -1003,7 +1012,7 @@ class Runtime:
                     item['inspection'] = {'error': str(diagnose(exc, operation_id=budget.get('operation_id'),
                                                                agent_id=agent_id, tool='execution_state'))}
             if state:
-                budget['save']()
+                await save_checkpoint()
             result = {'actions': state.get('mutations', {}), 'tool_activity': [e for e in budget.get('events', []) if e['type'] in {'tool_call', 'tool_result'}]}
             if export:  # No model turn delivers decisions to an external harness; it reads them here.
                 result['escalation_requests'] = [
@@ -1074,10 +1083,29 @@ class Runtime:
             async def pause_work(reason: str) -> str:
                 """Pause this conversation when blocked and explain what the owner must supply."""
                 budget['state'].update(reason='agent_paused', pause_reason=self.service.redact(reason), resumable=True)
-                budget['save']()
+                await save_checkpoint()
                 raise AgentPaused()
 
         return agent
+
+    async def _interrupt_and_start(self, conversation_id, agent_id, human_id, prompt, images, on_event=None,
+                                   consume_queue_ids=()):
+        """Cancel any active run on the conversation and launch a new run. Caller holds conversation lock."""
+        for qid in consume_queue_ids:
+            if qid in self.injected_queue or not self.service.store.one('SELECT 1 FROM queued_messages WHERE id=?', (qid,)):
+                raise PermissionError('Queued message is not available')
+        for operation_id, task in list(self.active.items()):
+            run = self.service.store.one('SELECT conversation_id FROM chat_runs WHERE id=?', (operation_id,))
+            if run and run['conversation_id'] == conversation_id:
+                self.stop_reasons[operation_id] = 'new_message'
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        for qid in consume_queue_ids:
+            if qid in self.injected_queue or not self.service.store.one('SELECT 1 FROM queued_messages WHERE id=?', (qid,)):
+                raise PermissionError('Queued message is not available')
+        operation_id = self._start(conversation_id, agent_id, human_id, prompt, images, on_event,
+                                   consume_queue_ids=consume_queue_ids)
+        return {'conversation_id': conversation_id, 'operation_id': operation_id, 'status': 'running'}
 
     async def submit(self, identity, agent_id, conversation_id, prompt, on_event=None, images=()):
         images, conversation = await self._accept(identity, agent_id, conversation_id, prompt, images)
@@ -1085,14 +1113,7 @@ class Runtime:
             conversation_id = None
         conversation_id = conversation_id or str(uuid.uuid4())
         async with self.locks.setdefault(conversation_id, asyncio.Lock()):
-            for operation_id, task in list(self.active.items()):
-                run = self.service.store.one('SELECT conversation_id FROM chat_runs WHERE id=?', (operation_id,))
-                if run and run['conversation_id'] == conversation_id:
-                    self.stop_reasons[operation_id] = 'new_message'
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-            operation_id = self._start(conversation_id, agent_id, identity['userid'], prompt, images, on_event)
-        return {'conversation_id': conversation_id, 'operation_id': operation_id, 'status': 'running'}
+            return await self._interrupt_and_start(conversation_id, agent_id, identity['userid'], prompt, images, on_event)
 
     async def _accept(self, identity, agent_id, conversation_id, prompt, images):
         """Validate a message for this caller and conversation; return its validated images and the conversation."""
@@ -1107,7 +1128,7 @@ class Runtime:
             raise PermissionError('MCP conversations are read-only logs of external tool calls')
         return images, conversation
 
-    def _start(self, conversation_id, agent_id, human_id, prompt, images, on_event=None):
+    def _start(self, conversation_id, agent_id, human_id, prompt, images, on_event=None, *, consume_queue_ids=()):
         """Append a human message to the conversation (creating it if new) and launch its run. Caller holds the lock."""
         row = self.service.store.one('SELECT messages FROM conversations WHERE id=?', (conversation_id,))
         history = load_history(self.service.store.open(row['messages'])) if row else []
@@ -1115,17 +1136,20 @@ class Runtime:
         history.append(ModelRequest(parts=[UserPromptPart(user_content(prompt, images))]))
         saved = self.service.redact(json.loads(ModelMessagesTypeAdapter.dump_json(history)))
         now = time.time()
+        initial_title = prompt[:80] or 'Image'
         with self.service.store.connect() as conn:
             if row:
                 conn.execute('UPDATE conversations SET messages=? WHERE id=?',
                              (self.service.store.seal(saved), conversation_id))
             else:
                 conn.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
-                             (conversation_id, agent_id, human_id, prompt[:80] or 'Image', now, self.service.store.seal(saved)))
+                             (conversation_id, agent_id, human_id, initial_title, now, self.service.store.seal(saved)))
             operation_id = self._new_run(conn, agent_id, conversation_id, now)
+            if consume_queue_ids:
+                conn.executemany('DELETE FROM queued_messages WHERE id=?', [(qid,) for qid in consume_queue_ids])
         self._launch(self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,)), on_event)
         if not row and prompt.strip():
-            asyncio.create_task(self._summarize_title(conversation_id, prompt))
+            self._spawn(self._summarize_title(conversation_id, prompt, initial_title))
         return operation_id
 
     async def enqueue(self, identity, agent_id, conversation_id, prompt, images=(), on_event=None):
@@ -1153,39 +1177,56 @@ class Runtime:
     def queue(self, conversation_id):
         """Queue entries for display: id, text, image count."""
         return [{'id': item['id'], 'text': item['text'], 'images': len(item['images'])}
-                for item in self._queued(conversation_id)]
+                for item in self._queued(conversation_id, self.injected_queue | self.reserved_queue)]
 
     def dequeue(self, identity, queue_id):
         """Remove one of the caller's queued messages and return it (id, text, images)."""
+        blocked = self.injected_queue | self.reserved_queue
+        if queue_id in blocked:
+            raise PermissionError('Queued message is not available')
         row = self.service.store.one('SELECT q.conversation_id FROM queued_messages q JOIN conversations c ON c.id=q.conversation_id '
                                      'WHERE q.id=? AND c.human_id=?', (queue_id, identity['userid']))
-        item = next((i for i in self._queued(row['conversation_id']) if i['id'] == queue_id), None) if row else None
-        if not item or not self.service.store.execute('DELETE FROM queued_messages WHERE id=?', (queue_id,)):
+        item = next((i for i in self._queued(row['conversation_id'], blocked) if i['id'] == queue_id), None) if row else None
+        if not item or queue_id in (self.injected_queue | self.reserved_queue) or not self.service.store.execute('DELETE FROM queued_messages WHERE id=?', (queue_id,)):
             raise PermissionError('Queued message is not available')
         return item
 
     async def send_now(self, identity, agent_id, conversation_id, queue_id, on_event=None):
         """Interrupt the active run with one queued message (the interrupt-by-sending path)."""
-        item = self.dequeue(identity, queue_id)
-        try:
-            return await self.submit(identity, agent_id, conversation_id, item['text'], on_event, item['images'])
-        except BaseException:
-            self._store_queued(item['id'], conversation_id, item['text'], item['images'])
-            raise
+        if not conversation_id:
+            raise PermissionError('Conversation is not accessible')
+        async with self.locks.setdefault(conversation_id, asyncio.Lock()):
+            if queue_id in self.injected_queue or queue_id in self.reserved_queue:
+                raise PermissionError('Queued message is not available')
+            row = self.service.store.one(
+                'SELECT q.id,q.conversation_id,q.content FROM queued_messages q '
+                'JOIN conversations c ON c.id=q.conversation_id WHERE q.id=? AND c.human_id=?',
+                (queue_id, identity['userid']))
+            if not row or row['conversation_id'] != conversation_id:
+                raise PermissionError('Queued message is not available')
+            self.reserved_queue.add(queue_id)
+            try:
+                raw = self.service.store.open(row['content'])
+                images = [(k, base64.b64decode(d)) for k, d in raw['images']]
+                images, conversation = await self._accept(identity, agent_id, conversation_id, raw['text'], images)
+                target_id = str(uuid.uuid4()) if (conversation and conversation['imported']) else conversation_id
+                return await self._interrupt_and_start(target_id, agent_id, identity['userid'], raw['text'], images, on_event,
+                                                       consume_queue_ids=[queue_id])
+            finally:
+                self.reserved_queue.discard(queue_id)
 
     async def submit_queued(self, conversation_id):
         """After a completed run, send everything queued for the conversation as one new instruction."""
         async with self.locks.setdefault(conversation_id, asyncio.Lock()):
             conversation = self.service.store.one('SELECT * FROM conversations WHERE id=?', (conversation_id,))
-            items = self._queued(conversation_id)
+            items = self._queued(conversation_id, self.injected_queue | self.reserved_queue)
             if not (items and conversation and conversation_id not in self.running
                     and not conversation['mcp_key_id'] and not conversation['imported']):
                 return
             self._start(conversation_id, conversation['agent_id'], conversation['human_id'],
                         '\n\n'.join(item['text'] for item in items if item['text'].strip()),
-                        [image for item in items for image in item['images']])
-            with self.service.store.connect() as conn:  # no await since _start: the new run cannot inject these first
-                conn.executemany('DELETE FROM queued_messages WHERE id=?', [(item['id'],) for item in items])
+                        [image for item in items for image in item['images']],
+                        consume_queue_ids=[item['id'] for item in items])
 
     async def deliver_escalation_decisions(self):
         """Deliver each accepted command outcome once the originating conversation is idle."""
@@ -1201,13 +1242,15 @@ class Runtime:
                         conn.execute('BEGIN IMMEDIATE')
                         fresh = conn.execute('SELECT * FROM escalation_requests WHERE id=?',
                                              (request['id'],)).fetchone()
-                        if fresh['delivery_run_id'] or fresh['status'] not in {'approved', 'failed', 'uncertain'}:
+                        if not fresh or fresh['delivery_run_id'] or fresh['status'] not in {'approved', 'failed', 'uncertain'}:
                             continue
                         latest = conn.execute('SELECT checkpoint FROM chat_runs WHERE conversation_id=? '
                                               'ORDER BY created DESC LIMIT 1', (conversation_id,)).fetchone()
                         if latest and latest['checkpoint'] and self.service.store.open(latest['checkpoint']).get('reason') == 'stopped':
                             continue
                         conversation = conn.execute('SELECT * FROM conversations WHERE id=?', (conversation_id,)).fetchone()
+                        if not conversation:
+                            continue
                         result = self.service.redact(self.service.store.open(fresh['result'])) if fresh['result'] else None
                         encoded = json.dumps(result)
                         if len(encoded) > self.service.settings.max_output:
@@ -1252,7 +1295,7 @@ class Runtime:
                                                self.service.store.seal([]), self.service.store.seal(state)))
         return operation_id
 
-    async def _summarize_title(self, conversation_id, prompt):
+    async def _summarize_title(self, conversation_id, prompt, initial_title):
         if not hasattr(self.service, 'summary_settings'):
             return
         try:
@@ -1286,7 +1329,8 @@ class Runtime:
                     raw_output = run_result.output
             title = self.service.redact(raw_output.strip()).splitlines()[0].strip().strip('"\':')[:80] if isinstance(raw_output, str) and raw_output.strip() else ''
             if title:
-                self.service.store.execute('UPDATE conversations SET title=? WHERE id=?', (title, conversation_id))
+                self.service.store.execute('UPDATE conversations SET title=? WHERE id=? AND title=?',
+                                           (title, conversation_id, initial_title))
         except Exception:
             return
 
@@ -1321,7 +1365,7 @@ class Runtime:
         state = self.service.store.open(run['checkpoint']) if run['checkpoint'] else {}
         for key, default in {'requests': 0, 'tool_calls': 0, 'cache_hits': 0, 'cache': {}, 'mutations': {}}.items():
             state.setdefault(key, default)
-        state.update(resumable=False, reason=None, cache={})
+        state.update(resumable=False, reason=None, pause_reason=None, cache={})
         history = load_history(self.service.store.open(conversation['messages']))
         messages, captured = history, []
         events_log = self.service.store.open(run['events'])
@@ -1332,29 +1376,59 @@ class Runtime:
         last_checkpoint = 0
         active_tool = None
         partial_text, partial_message_index = '', None
+        checkpoint_lock = self.checkpoint_locks.setdefault(operation_id, asyncio.Lock())
         self.service.store.execute("UPDATE chat_runs SET status='running',category=NULL WHERE id=?", (operation_id,))
-        self.queued.add(operation_id)
 
-        def checkpoint():
+        async def checkpoint(final_status=None):
             nonlocal last_checkpoint, accounted_requests, accounted_tools
-            usage = budget['usage']
-            state['requests'] += usage.requests - accounted_requests
-            state['tool_calls'] += usage.tool_calls - accounted_tools
-            accounted_requests, accounted_tools = usage.requests, usage.tool_calls
-            saved = list(captured or messages)
-            if partial_text and partial_message_index is not None and len(saved) <= partial_message_index:
-                saved.append(ModelResponse(parts=[TextPart(partial_text)]))
-            safe = self.service.redact(json.loads(ModelMessagesTypeAdapter.dump_json(saved)))
-            self.service.store.execute('UPDATE conversations SET messages=? WHERE id=?',
-                                       (self.service.store.seal(safe), conversation_id))
-            self.service.store.execute('UPDATE chat_runs SET events=?,tool=?,updated=?,checkpoint=? WHERE id=?',
-                                       (self.service.store.seal(events_log), active_tool, time.time(),
-                                        self.service.store.seal(state), operation_id))
-            if budget['injected']:  # injected queue items leave the queue only once the run's messages hold them
-                with self.service.store.connect() as conn:
-                    conn.executemany('DELETE FROM queued_messages WHERE id=?', [(i,) for i in budget['injected']])
-                budget['injected'] = []
-            last_checkpoint = time.monotonic()
+            async with checkpoint_lock:
+                usage = budget['usage']
+                state['requests'] += usage.requests - accounted_requests
+                state['tool_calls'] += usage.tool_calls - accounted_tools
+                accounted_requests, accounted_tools = usage.requests, usage.tool_calls
+                saved = list(captured or messages)
+                if partial_text and partial_message_index is not None and len(saved) <= partial_message_index:
+                    saved.append(ModelResponse(parts=[TextPart(partial_text)]))
+                events_snapshot = copy.deepcopy(events_log)
+                state_snapshot = copy.deepcopy(state)
+                if reason := self.stop_reasons.get(operation_id):
+                    state_snapshot.update(reason=reason, resumable=True)
+                tool_snapshot = active_tool
+                injected_ids = list(budget['injected'])
+
+                def commit():
+                    safe = self.service.redact(json.loads(ModelMessagesTypeAdapter.dump_json(saved)))
+                    sealed_messages = self.service.store.seal(safe)
+                    sealed_events = self.service.store.seal(events_snapshot)
+                    sealed_state = self.service.store.seal(state_snapshot)
+                    now = time.time()
+                    with self.service.store.connect() as conn:
+                        conn.execute('UPDATE conversations SET messages=? WHERE id=?',
+                                     (sealed_messages, conversation_id))
+                        if final_status is not None:
+                            conn.execute('UPDATE chat_runs SET status=?,events=?,tool=?,updated=?,checkpoint=? WHERE id=?',
+                                         (final_status, sealed_events, tool_snapshot, now, sealed_state, operation_id))
+                        else:
+                            conn.execute('UPDATE chat_runs SET events=?,tool=?,updated=?,checkpoint=? WHERE id=?',
+                                         (sealed_events, tool_snapshot, now, sealed_state, operation_id))
+                        if injected_ids:  # injected queue items leave the queue only once the run's messages hold them
+                            conn.executemany('DELETE FROM queued_messages WHERE id=?', [(i,) for i in injected_ids])
+
+                commit_task = asyncio.create_task(asyncio.to_thread(commit))
+                cancelled = None
+                while not commit_task.done():
+                    try:
+                        await asyncio.shield(commit_task)
+                    except asyncio.CancelledError as exc:
+                        cancelled = exc
+                commit_task.result()
+                if injected_ids:
+                    committed = set(injected_ids)
+                    budget['injected'] = [qid for qid in budget['injected'] if qid not in committed]
+                    self.injected_queue.difference_update(committed)
+                last_checkpoint = time.monotonic()
+                if cancelled is not None:
+                    raise cancelled
 
         async def emit(event):
             nonlocal active_tool
@@ -1365,7 +1439,7 @@ class Runtime:
                 events_log.append(event)
                 active_tool = event['name'] if event['type'] == 'tool_call' else None
             if event['type'] != 'text' or time.monotonic() - last_checkpoint > 1:
-                checkpoint()
+                await checkpoint()
             event['budget'] = self._progress(state)
             if on_event:
                 try:
@@ -1379,7 +1453,7 @@ class Runtime:
             async for event in events:
                 if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
                     partial_text, partial_message_index = event.part.content, len(captured)
-                    checkpoint()
+                    await checkpoint()
                     await emit({'type': 'text', 'text': event.part.content})
                 elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
                     partial_text += event.delta.content_delta
@@ -1402,6 +1476,8 @@ class Runtime:
         try:
             identity = await self.service.execution_identity(agent_id, conversation['human_id'])
             await emit({'type': 'run_started', 'conversation_id': conversation_id})
+            if self.slots.locked():
+                self.queued.add(operation_id)
             async with self.slots:
                 self.queued.discard(operation_id)
                 while True:
@@ -1415,7 +1491,7 @@ class Runtime:
                             messages = result.all_messages()
                             break
                         except ConfigurationChanged:
-                            checkpoint()
+                            await checkpoint()
                             history = load_history(json.loads(ModelMessagesTypeAdapter.dump_json(captured or messages)))
                             messages, captured = history, []
                             partial_text, partial_message_index = '', None
@@ -1449,15 +1525,16 @@ class Runtime:
                     'type': 'run_end', 'call_id': 'run_end', 'operation_id': operation_id, 'status': status,
                     'duration': round(time.monotonic() - run_began, 2), 'input_tokens': usage.input_tokens,
                     'output_tokens': usage.output_tokens, 'reason': state.get('pause_reason') or state.get('reason')}]
-                checkpoint()
-                self.service.store.execute('UPDATE chat_runs SET status=?,updated=? WHERE id=?',
-                                           (status, time.time(), operation_id))
+                await checkpoint(final_status=status)
             finally:
+                self.injected_queue.difference_update(budget['injected'])
+                self.stop_reasons.pop(operation_id, None)
                 self.running.discard(conversation_id)
                 self.queued.discard(operation_id)
                 self.active.pop(operation_id, None)
                 self.config_changed.discard(operation_id)
+                self.checkpoint_locks.pop(operation_id, None)
                 CURRENT_RUN.reset(context_token)
                 if status == 'completed':
-                    asyncio.create_task(self.submit_queued(conversation_id))
-                asyncio.create_task(self.deliver_escalation_decisions())
+                    self._spawn(self.submit_queued(conversation_id))
+                self._spawn(self.deliver_escalation_decisions())

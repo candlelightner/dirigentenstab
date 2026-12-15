@@ -33,12 +33,14 @@ def provider_usage(runs, now):
 
     for run in runs:
         for name, span in WINDOWS.items():
-            if run['status'] == 'failed' and run['category'] and now - run['updated'] <= span:
+            if run['provider_id'] and run['status'] == 'failed' and run['category'] and now - run['updated'] <= span:
                 window(run['provider_id'], name)['categories'][run['category']] += 1
             for e in run['events']:
                 if e['type'] != 'model_request' or now - e['started'] > span:
                     continue
-                stats = window(e.get('provider_id') or run['provider_id'], name)
+                if not (provider_id := e.get('provider_id') or run['provider_id']):
+                    continue
+                stats = window(provider_id, name)
                 stats['requests'] += 1
                 stats['errors'] += bool(e.get('error'))
                 stats['latency'].append(e['duration'])
@@ -74,7 +76,7 @@ def load_provider_usage(store, now=None):
     """Decrypt events of runs updated within 7 d (blocking; call in a thread)."""
     now = now or time.time()
     rows = store.all('SELECT a.provider_id, r.status, r.category, r.updated, r.events FROM chat_runs r '
-                     'JOIN agents a ON a.id=r.agent_id WHERE r.updated>=? AND a.provider_id IS NOT NULL',
+                     'JOIN agents a ON a.id=r.agent_id WHERE r.updated>=?',
                      (now - WINDOWS['7 d'],))
     return provider_usage([{**r, 'events': store.open(r['events'])} for r in rows], now)
 

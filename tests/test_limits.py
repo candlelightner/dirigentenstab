@@ -190,3 +190,10 @@ async def test_global_gpu_quota_reader_uses_own_root_identity_outside_main():
     assert (await _domain_chain(Service(), 'elsewhere', root))[0]['id'] == 'elsewhere'
     assert (await _domain_chain(Service(), 'native-root', root))[0]['level'] == 0
     assert len(calls) == 2
+
+
+async def test_check_vm_policy_passes_listall_for_descendant_vms(environment):
+    environment.agent['domain_id'] = 'agents'
+    environment.domains['zero'].update(gpulimit=2, gputotal=0)
+    await check_vm_policy(environment.service, environment.agent, {'id': 'vm'}, command='startVirtualMachine')
+    assert (False, 'listVirtualMachines', {'id': 'vm', 'listall': True}) in environment.calls

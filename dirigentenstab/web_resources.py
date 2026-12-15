@@ -9,12 +9,12 @@ ATTENTION = '#BB7D65'
 DOMAIN_LIMITS = [('VMs', 'vm', ''), ('vCPU', 'cpu', ''), ('RAM', 'memory', 'MB'), ('Primary storage', 'primarystorage', 'GB')]
 
 
-def ago(seconds):
+def ago(seconds, *, minute='min', zero='just now', gap=' '):
     seconds = max(0, int(seconds))
-    for unit, size in (('d', 86400), ('h', 3600), ('min', 60)):
+    for unit, size in (('d', 86400), ('h', 3600), (minute, 60)):
         if seconds >= size:
-            return f'{seconds // size} {unit} ago'
-    return 'just now'
+            return f'{seconds // size}{gap}{unit} ago'
+    return zero
 
 
 def duration(seconds):
@@ -65,13 +65,16 @@ def build_resources(ctx):
 
     def bar(label, pct, threshold, text):
         over = threshold is not None and pct >= threshold
+        value = max(0, min(100, round(pct)))
         with ui.column().classes('w-full gap-0'):
             ui.label(f'{label} {text}').classes('text-xs')
-            with ui.element('div').classes('relative w-full bg-stone-200 rounded').style('height:6px'):
+            with ui.element('div').classes('relative w-full bg-stone-200 rounded').style('height:6px').props(
+                    f'role="progressbar" aria-label={json.dumps(label)} aria-valuenow="{value}" aria-valuemin="0" aria-valuemax="100"'):
                 ui.element('div').classes('rounded' if over else 'rounded bg-stone-500').style(
                     f'height:6px;width:{min(pct, 100):.0f}%' + (f';background:{ATTENTION}' if over else ''))
                 if threshold is not None:
-                    ui.element('div').classes('absolute bg-stone-900').style(f'top:-2px;height:10px;width:2px;left:{threshold:.0f}%')
+                    ui.element('div').classes('absolute bg-stone-900').style(
+                        f'top:-2px;height:10px;width:2px;left:clamp(0px, calc({threshold:.0f}% - 1px), calc(100% - 2px))')
 
     shown = {}
     cache = Ttl()
@@ -99,10 +102,10 @@ def build_resources(ctx):
             if domain:
                 ui.label(f"Domain {domain['name']}").classes('text-xs font-semibold mt-1')
                 for label, used, limit, pct in domain_usage(domain):
-                    if limit:
+                    if limit and pct is not None:
                         bar(label, pct, None, f'{used} of {limit}')
                     else:
-                        ui.label(f'{label} {used}').classes('text-xs')
+                        ui.label(f'{label} {used}' + (f' of {limit}' if limit else '')).classes('text-xs')
 
     def platform_section(status):
         now = time.time()
@@ -135,15 +138,20 @@ def build_resources(ctx):
 
     async def tick():
         if platform and panel.value:  # a collapsed panel makes no CloudStack call; the cache allows one per minute
-            async def fetch():
-                return await ctx.service.human_call(await ctx.actor(False), 'listHostsMetrics')  # polling must not extend the session
-            shown['hosts'] = host_usage(await cache.get('hosts', fetch))
+            try:
+                hidden = await ui.run_javascript('document.hidden')
+            except TimeoutError:
+                hidden = False
+            if not hidden:
+                async def fetch():
+                    return await ctx.service.human_call(await ctx.actor(False), 'listHostsMetrics')  # polling must not extend the session
+                shown['hosts'] = host_usage(await cache.get('hosts', fetch))
         render()
 
     async def changed(e):
         ui.run_javascript(f'try {{ localStorage.setItem({key}, {json.dumps("open" if e.value else "closed")}) }} catch (_) {{}}')
-        await tick()
         render(True)
+        await tick()
 
     async def restore():
         try:

@@ -141,7 +141,7 @@ async def _title_request(service, monkeypatch, stream_error):
 
     monkeypatch.setattr(runtime_module, 'build_model',
                         lambda *args, **kwargs: FunctionModel(function=request, stream_function=stream))
-    await Runtime(service)._summarize_title('conv', 'Long user request')
+    await Runtime(service)._summarize_title('conv', 'Long user request', 'Untitled')
     return calls, service.store.one('SELECT title FROM conversations WHERE id=?', ('conv',))['title']
 
 

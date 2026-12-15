@@ -145,3 +145,47 @@ async def test_restricted_app_refuses_websockets():
     assert sent == [{'type': 'websocket.close', 'code': 1008}]
     await shell_tunnel.Restricted(main_app)({'type': 'websocket', 'path': '/mcp'}, receive, send)
     assert len(sent) == 2  # even an MCP-looking path is not a websocket endpoint
+
+
+async def test_socket_stays_under_tmp_half_close_works_and_stop_awaits_tasks(tmp_path, monkeypatch):
+    from pathlib import Path
+    import tempfile
+
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path / ('long-' * 20)))
+    service, t = tunnel([Conn()])
+    await t.start(main_app)
+    assert t.socket.startswith('/tmp/dirigentenstab-tunnel-') and len(t.socket.encode()) < 107
+    socket_dir = Path(t.socket).parent
+    assert await t.wait_ready(2) == ''
+    supervisor, worker = t.supervisor, t.worker
+
+    # Half-close on client write side must still receive the full HTTP response.
+    front = await asyncio.start_server(t.pipe, '127.0.0.1', 0)
+    reader, writer = await asyncio.open_connection('127.0.0.1', front.sockets[0].getsockname()[1])
+    writer.write(b'GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n')
+    await writer.drain()
+    writer.write_eof()
+    reply = await asyncio.wait_for(reader.read(), timeout=3)
+    assert b'200 OK' in reply and b'main:/healthz' in reply
+    writer.close()
+    front.close()
+
+    await t.stop()
+    assert supervisor.done() and worker.done()
+    assert t.socket is None and not socket_dir.exists()
+
+    # pipe() closes writer cleanly when tunnel is not started.
+    closed = []
+    fake_writer = SimpleNamespace(close=lambda: closed.append(True))
+    await t.pipe(SimpleNamespace(), fake_writer)
+    assert closed == [True]
+
+
+async def test_serve_requires_exact_gateway_port_match():
+    conn = Conn(bound='LISTEN 0 128 172.30.0.10:3901 0.0.0.0:*\n')
+    service, t = tunnel([conn, Conn()])
+    await t.follow('vm1')
+    assert 'GatewayPorts clientspecified' in await t.wait_ready(0.5)
+    t.retry.set()
+    assert await t.wait_ready(3) == ''
+    await t.stop()

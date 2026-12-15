@@ -9,7 +9,7 @@ from starlette.routing import Route
 
 from dirigentenstab import mcp_export
 from dirigentenstab.guest import Guest
-from dirigentenstab.limits import GLOBAL_ADMIN_AGENT
+from dirigentenstab.limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT
 from dirigentenstab.mcp_export import Exports
 from dirigentenstab.runtime import CURRENT_RUN, Runtime
 from dirigentenstab.service import Service
@@ -52,7 +52,7 @@ async def e(tmp_path):
     await exports.start()
     app = Starlette(routes=[Route('/mcp', exports), Route('/mcp/{agent_id}', exports)])
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='https://hub.example')
-    yield SimpleNamespace(store=store, service=service, runtime=runtime, client=client, calls=calls)
+    yield SimpleNamespace(store=store, service=service, runtime=runtime, exports=exports, client=client, calls=calls)
     await client.aclose()
     await exports.stop()
 
@@ -235,3 +235,95 @@ async def test_deleting_an_mcp_log_conversation_is_allowed_and_the_next_call_rec
     assert e.store.one('SELECT COUNT(*) AS n FROM conversations')['n'] == 0
     await call(e, token, 'search_api', {'query': 'x'})
     assert e.store.one('SELECT id FROM conversations')['id'] != first
+
+
+async def test_cancelled_tool_call_persists_interrupted_status_and_uncertain_mutation(e):
+    import asyncio
+    token = await mcp_export.create_key(e.service, OWNER, 'child', 'laptop')
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_execute(agent_id, command, params, **kwargs):
+        started.set()
+        await release.wait()
+        return {'ok': command}
+
+    e.service.execute = slow_execute
+    task = asyncio.create_task(e.client.post(
+        '/mcp', headers=HEADERS | {'Authorization': 'Bearer ' + token},
+        json={'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+              'params': {'name': 'execute_api', 'arguments': {'command': 'createTags', 'params': {'k': 'v'}}}}))
+    await started.wait()
+    await e.exports.stop()
+    await asyncio.gather(task, return_exceptions=True)
+    run = e.store.one('SELECT * FROM chat_runs')
+    assert run['status'] == 'interrupted'
+    checkpoint = e.store.open(run['checkpoint'])
+    assert checkpoint['reason'] == 'restart' and checkpoint['resumable'] is True
+    assert [m['status'] for m in checkpoint['mutations'].values()] == ['uncertain']
+
+
+async def test_per_agent_global_admin_key_follows_ancestry_and_invalid_agent_returns_403(e):
+    e.store.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials) VALUES(?,?,?,?,?,?)',
+                    (APP_ROOT_AGENT, 'Main', 'main-d', 'a', 'u', e.store.seal({})))
+    e.store.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials) VALUES(?,?,?,?,?,?)',
+                    ('ga-child', 'GA Child', 'ga-child-d', 'a', 'u', e.store.seal({})))
+    e.store.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials,enabled) VALUES(?,?,?,?,?,?,0)',
+                    ('disabled', 'Disabled', 'disabled-d', 'a', 'u', e.store.seal({})))
+    orig_chain = e.service.agent_chain
+
+    async def chain(agent):
+        if agent['id'] == 'ga-child':
+            return [await e.service.agent(GLOBAL_ADMIN_AGENT), agent]
+        return await orig_chain(agent)
+
+    e.service.agent_chain = chain
+    ga_key = await mcp_export.create_key(e.service, OWNER, GLOBAL_ADMIN_AGENT, 'ga')
+    glob = await mcp_export.create_key(e.service, OWNER, None, 'g')
+    assert (await rpc(e, ga_key, 'tools/list', path=f'/mcp/{APP_ROOT_AGENT}')).status_code == 403
+    assert (await rpc(e, ga_key, 'tools/list', path='/mcp/child')).status_code == 403
+    assert json.loads((await call(e, ga_key, 'search_api', {'query': 'q'}, '/mcp/ga-child'))['content'][0]['text'])['agent'] == 'ga-child'
+    assert json.loads((await call(e, glob, 'search_api', {'query': 'q'}, f'/mcp/{APP_ROOT_AGENT}'))['content'][0]['text'])['agent'] == APP_ROOT_AGENT
+    assert (await rpc(e, glob, 'tools/list', path='/mcp/nonexistent')).status_code == 403
+    assert (await rpc(e, glob, 'tools/list', path='/mcp/disabled')).status_code == 403
+    assert (await rpc(e, ga_key, 'tools/list', path='/mcp/disabled')).status_code == 403
+    _, ga_shell = mcp_export.shell_key(e.service, GLOBAL_ADMIN_AGENT, 'owner')
+    assert (await rpc(e, ga_shell, 'tools/list')).status_code == 200
+    assert (await rpc(e, ga_shell, 'tools/list', path='/mcp/ga-child')).status_code == 403
+
+
+async def test_exports_start_propagates_startup_failure_without_deadlocking(e):
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    broken = Exports(e.service, e.runtime)
+
+    @asynccontextmanager
+    async def failing_run():
+        raise RuntimeError('manager failed')
+        yield
+
+    broken.manager.run = failing_run
+    with pytest.raises(RuntimeError, match='manager failed'):
+        await asyncio.wait_for(broken.start(), timeout=2)
+    assert broken.task is None
+
+    restarted = Exports(e.service, e.runtime)
+    await restarted.start()
+    await restarted.stop()
+    await restarted.start()
+    await restarted.stop()
+
+
+async def test_concurrent_vm_and_shell_key_minting_creates_one_key(e):
+    import asyncio
+    e.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                    ('c-race', 'child', 'owner', 't', 1, e.store.seal([])))
+    e.store.execute("INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) "
+                    "VALUES('r-race','c-race','running','child',1,1,?)", (e.store.seal([]),))
+    CURRENT_RUN.set('r-race')
+    vm_tokens = await asyncio.gather(*(asyncio.to_thread(mcp_export.vm_key, e.service, 'child', 'vm-race') for _ in range(8)))
+    shell_keys = await asyncio.gather(*(asyncio.to_thread(mcp_export.shell_key, e.service, 'child', 'owner') for _ in range(8)))
+    assert len(set(vm_tokens)) == 1
+    assert len(set(shell_keys)) == 1
+    assert e.store.one("SELECT COUNT(*) AS n FROM mcp_export_keys WHERE agent_id='child' AND label='vm:vm-race'")['n'] == 1
+    assert e.store.one("SELECT COUNT(*) AS n FROM mcp_export_keys WHERE agent_id='child' AND label='shell'")['n'] == 1

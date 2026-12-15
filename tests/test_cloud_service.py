@@ -1839,3 +1839,235 @@ async def test_sidebar_hides_vms_cloudstack_no_longer_lists_unless_listing_fails
     service.human_call, service.list_skills = human_call, skills
     result = await service.hierarchy({'type': 1})
     assert sorted(v['id'] for v in result['vms']) == (['alive', 'gone'] if listing_fails else ['alive'])
+
+
+async def test_tagged_shell_hosts_returns_empty_without_eligible_or_when_owner_missing(store):
+    add_parent(store)
+    service = Service(store, SimpleNamespace(max_output=65536))
+    calls = []
+
+    async def fail_agent(aid):
+        calls.append(aid)
+        raise PermissionError('Agent is unavailable')
+
+    service.agent = fail_agent
+    assert await service.tagged_shell_hosts() == []
+    assert calls == []
+    store.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials) VALUES(?,?,?,?,?,?)',
+                  (APP_ROOT_AGENT, 'Main', 'main-d', 'main-a', 'main-u', store.seal({})))
+    store.execute('INSERT INTO vm_access(vm_id,owner_agent,username,private_key,host_key,port) VALUES(?,?,?,?,?,?)',
+                  ('vm-1', APP_ROOT_AGENT, 'dirigent', store.seal('k'), 'ssh-ed25519 AAAA', 22))
+    assert await service.tagged_shell_hosts() == []
+    assert calls == [APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT]
+
+
+async def test_inflight_deploy_is_protected_and_per_agent_locks_do_not_block_other_agents(store, monkeypatch):
+    add_parent(store)
+    store.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials,model) VALUES(?,?,?,?,?,?,?)',
+                  ('other', 'other', 'od', 'oa', 'ou', store.seal({}), 'm'))
+    service, cloud = _named_deploy_cloud(store)
+    entered, release = asyncio.Event(), asyncio.Event()
+    other_done = asyncio.Event()
+    raw = cloud.raw
+
+    async def slow_deploy(command, request):
+        if command == 'deployVirtualMachine' and request['name'] == 'slow-vm':
+            entered.set()
+            await release.wait()
+            return {'jobid': 'slow-job'}
+        if command == 'queryAsyncJobResult':
+            return {'jobstatus': 2, 'jobresult': {'errortext': 'rejected'}}
+        res = await raw(command, request)
+        if command == 'deployVirtualMachine' and request['name'] == 'fast-vm':
+            other_done.set()
+        return res
+
+    cloud.raw = slow_deploy
+    task = asyncio.create_task(service.execute('parent', 'deployVirtualMachine',
+                                               {'serviceofferingid': OFFER, 'name': 'slow-vm'}, managed=True))
+    await asyncio.wait_for(entered.wait(), 2)
+    op = store.one('SELECT id FROM vm_deployments WHERE agent_id=?', ('parent',))
+    await service.reconcile_deployments()
+    assert store.one('SELECT phase FROM vm_deployments WHERE id=?', (op['id'],))['phase'] == 'dispatched'
+    assert store.one('SELECT 1 FROM vm_access WHERE vm_id=?', ('pending-' + op['id'],))
+    with pytest.raises(CloudError, match='actively in flight'):
+        await service.recover_operation('parent', op['id'], abandon=True)
+    # Other agent's deploy proceeds without waiting on parent's deploy lock.
+    await asyncio.wait_for(service.execute('other', 'deployVirtualMachine',
+                                           {'serviceofferingid': OFFER, 'name': 'fast-vm'}, managed=True), 2)
+    assert other_done.is_set()
+    # Mark rejected concurrently before jobstatus==2 completes; phase='failed' must not resurrect it.
+    store.execute("UPDATE vm_deployments SET phase='rejected' WHERE id=?", (op['id'],))
+    release.set()
+    with pytest.raises(CloudError):
+        await task
+    assert store.one('SELECT phase FROM vm_deployments WHERE id=?', (op['id'],))['phase'] == 'rejected'
+
+
+async def test_configuration_change_pause_scope_is_narrowed(store):
+    add_parent(store)
+    store.execute('INSERT INTO providers(id,name,protocol,base_url,api_key,default_model) VALUES(?,?,?,?,?,?)',
+                  ('p2', 'Second', 'chat', 'http://other/v1', store.seal('k2'), 'm2'))
+    for aid, pid, cpid in (('child', 'provider', None), ('sibling', 'p2', None), ('compactor', 'p2', 'provider')):
+        store.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials,provider_id,compaction_provider_id) '
+                      'VALUES(?,?,?,?,?,?,?,?)', (aid, aid, aid + '-domain', aid + '-a', aid + '-u', store.seal({}), pid, cpid))
+    service = Service(store, SimpleNamespace(max_output=65536))
+    paused = []
+
+    class RT:
+        async def pause_agents(self, ids):
+            paused.append(('pause', set(ids)))
+
+        async def resume_agents(self, ids):
+            paused.append(('resume', set(ids)))
+
+    service.runtime = RT()
+
+    async def authorize(identity, agent_id, **kwargs):
+        return await service.agent(agent_id)
+
+    async def chain(agent):
+        return [await service.agent('parent'), agent] if agent['id'] == 'child' else [agent]
+
+    async def cloud_client(agent):
+        async def raw(cmd, params=None):
+            return {'domain': [{'id': 'parent-domain', 'level': 1},
+                               {'id': 'child-domain', 'parentdomainid': 'parent-domain', 'level': 2}]}
+        return SimpleNamespace(raw=raw)
+
+    service.authorize, service.agent_chain, service.cloud_client = authorize, chain, cloud_client
+    await service.update_agent({'userid': 'owner', 'type': 1}, 'parent', 'provider', 'm', 'New prompt')
+    assert paused == [('pause', {'parent'}), ('resume', {'parent'})]
+    paused.clear()
+    await service.update_agent({'userid': 'owner', 'type': 1}, 'parent', 'provider', 'm', 'New prompt', enabled_providers=['provider'])
+    assert paused == [('pause', {'parent', 'child'}), ('resume', {'parent', 'child'})]
+    paused.clear()
+    await service.save_provider({'userid': 'owner', 'type': 1}, 'Local', 'chat', 'http://inference/v1', 'k', provider_id='provider')
+    assert paused == [('pause', {'parent', 'child', 'compactor'}), ('resume', {'parent', 'child', 'compactor'})]
+
+
+async def test_service_execute_passes_listall_when_inspecting_descendant_gpu_vm(store, monkeypatch):
+    from dirigentenstab import gpu
+    add_parent(store)
+    service = Service(store, SimpleNamespace(max_output=65536, gpu_helper_socket='/tmp/sock'))
+    seen_list = []
+
+    class Cloud:
+        async def raw(self, cmd, params=None):
+            if cmd == 'listVirtualMachines':
+                seen_list.append(params)
+                return {'virtualmachine': [{'id': 'vm-child', 'serviceofferingid': 'gpu'}]}
+            if cmd == 'listServiceOfferings':
+                return {'serviceoffering': [{'id': params['id'], 'gpucount': 1}]}
+            raise AssertionError(cmd)
+
+    service.cloud_client = lambda agent: asyncio.sleep(0, result=Cloud())
+    monkeypatch.setattr(service, 'preflight', lambda: None)
+    monkeypatch.setattr('dirigentenstab.service.helper_call', lambda *a, **k: asyncio.sleep(0, result={'virtualmachine': {'id': 'vm-child'}}))
+    token = gpu.GPU_CONTEXT.set({'run_id': 'r1', 'call_id': 'c1'})
+    try:
+        await service.execute('parent', 'startVirtualMachine', {'id': 'vm-child'}, managed=True)
+    finally:
+        gpu.GPU_CONTEXT.reset(token)
+    assert seen_list == [{'id': 'vm-child', 'listall': True}]
+
+
+async def test_cross_process_inflight_deploy_is_protected_across_service_instances(store):
+    add_parent(store)
+    helper_service, cloud = _named_deploy_cloud(store)
+    hub_service = Service(Store(str(store.path), str(store.path.parent / 'master')), SimpleNamespace(max_output=65536))
+    hub_service.cloud_client = helper_service.cloud_client
+    entered, release = asyncio.Event(), asyncio.Event()
+    raw = cloud.raw
+
+    async def slow_deploy(command, request):
+        if command == 'deployVirtualMachine':
+            entered.set()
+            await release.wait()
+        return await raw(command, request)
+
+    cloud.raw = slow_deploy
+    task = asyncio.create_task(helper_service.execute('parent', 'deployVirtualMachine',
+                                                      {'serviceofferingid': OFFER, 'name': 'helper-vm'}, managed=True))
+    await asyncio.wait_for(entered.wait(), 2)
+    op = store.one('SELECT id FROM vm_deployments WHERE agent_id=?', ('parent',))
+    with pytest.raises(CloudError, match='actively in flight'):
+        await hub_service.recover_operation('parent', op['id'], abandon=True)
+    await hub_service.reconcile_deployments()
+    assert store.one('SELECT 1 FROM vm_access WHERE vm_id=?', ('pending-' + op['id'],))
+    release.set()
+    await task
+    assert store.one('SELECT phase FROM vm_deployments WHERE id=?', (op['id'],))['phase'] == 'complete'
+    assert store.one('SELECT 1 FROM inflight_deploys WHERE id=?', (op['id'],)) is None
+
+
+async def test_deploy_managed_lease_renewal_survives_transient_lock_and_never_masks_bound_vm(store, monkeypatch, caplog):
+    import sqlite3
+    from dirigentenstab import service as svc_mod
+    add_parent(store)
+    service, cloud = _named_deploy_cloud(store)
+    raw = cloud.raw
+    lease_ticks = 0
+    two_ticks = asyncio.Event()
+    original_sleep = asyncio.sleep
+    original_execute = store.execute
+
+    async def fast_sleep(delay, *args, **kwargs):
+        if delay == 30:
+            await original_sleep(0.01)
+            return
+        await original_sleep(delay, *args, **kwargs)
+
+    def flaky_execute(sql, params=()):
+        nonlocal lease_ticks
+        if sql.startswith('UPDATE inflight_deploys SET expires='):
+            lease_ticks += 1
+            if lease_ticks == 1:
+                raise sqlite3.OperationalError('database is locked')
+            two_ticks.set()
+        return original_execute(sql, params)
+
+    async def slow_deploy(command, request):
+        if command == 'deployVirtualMachine':
+            await asyncio.wait_for(two_ticks.wait(), 2)
+        return await raw(command, request)
+
+    monkeypatch.setattr(svc_mod.asyncio, 'sleep', fast_sleep)
+    monkeypatch.setattr(store, 'execute', flaky_execute)
+    cloud.raw = slow_deploy
+    with caplog.at_level('WARNING'):
+        result = await service.execute('parent', 'deployVirtualMachine',
+                                       {'serviceofferingid': OFFER, 'name': 'lease-vm'}, managed=True)
+    assert result['virtualmachine'][0]['name'] == 'lease-vm'
+    assert lease_ticks >= 2
+    assert 'Failed to renew deploy lease' in caplog.text
+
+
+async def test_deploy_managed_lease_delete_failure_preserves_result_and_error(store, monkeypatch, caplog):
+    import sqlite3
+    add_parent(store)
+    service, cloud = _named_deploy_cloud(store)
+    original_execute = store.execute
+
+    def fail_delete(sql, params=()):
+        if sql.startswith('DELETE FROM inflight_deploys'):
+            raise sqlite3.OperationalError('database is locked')
+        return original_execute(sql, params)
+
+    monkeypatch.setattr(store, 'execute', fail_delete)
+    with caplog.at_level('WARNING'):
+        result = await service.execute('parent', 'deployVirtualMachine',
+                                       {'serviceofferingid': OFFER, 'name': 'lease-del-vm'}, managed=True)
+    assert result['virtualmachine'][0]['name'] == 'lease-del-vm'
+    assert 'Failed to delete deploy lease' in caplog.text
+
+    async def fail_cloud(command, params):
+        if command == 'deployVirtualMachine':
+            raise TimeoutError('network down')
+        return await _named_deploy_cloud(store)[1].raw(command, params)
+
+    cloud.raw = fail_cloud
+    with pytest.raises(CloudError, match='uncertain outcome') as caught:
+        await service.execute('parent', 'deployVirtualMachine',
+                              {'serviceofferingid': OFFER, 'name': 'lease-err-vm'}, managed=True)
+    assert caught.value.operation_id

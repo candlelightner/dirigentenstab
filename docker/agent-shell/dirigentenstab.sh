@@ -9,7 +9,12 @@ dirigentenstab_share_login() {  # $1 path under $HOME, $2 path under ~/.logins
     fi
     if [ -f "$path" ] && [ ! -L "$path" ]; then
         mkdir -p "$(dirname "$store")" && chmod 700 "$(dirname "$store")"
-        if [ ! -e "$store" ] || [ "$path" -nt "$store" ]; then mv -f "$path" "$store"; else rm -f "$path"; fi
+        if [ ! -e "$store" ] || [ "$path" -nt "$store" ]; then
+            local tmp
+            tmp=$(mktemp "$(dirname "$store")/.tmp.XXXXXX") && chmod 600 "$tmp" && cat "$path" > "$tmp" && touch -r "$path" "$tmp" && mv -f "$tmp" "$store" && rm -f "$path" || rm -f "$tmp"
+        else
+            rm -f "$path"
+        fi
     fi
     [ -e "$store" ] && chmod 600 "$store"
     if [ ! -e "$path" ] && [ ! -L "$path" ] && [ -e "$store" ]; then
@@ -38,19 +43,25 @@ if [ -n "$DIRIGENTENSTAB_MCP_URL" ] && [ -n "$DIRIGENTENSTAB_MCP_KEY" ]; then
     fi
     if command -v codex >/dev/null 2>&1 && ! grep -qsF "\"$DIRIGENTENSTAB_MCP_URL\"" "$HOME/.codex/config.toml"; then
         mkdir -p "$HOME/.codex"
-        sed -i '/^\[mcp_servers\.dirigentenstab\]$/,/^bearer_token_env_var/d' "$HOME/.codex/config.toml" 2>/dev/null
-        printf '\n[mcp_servers.dirigentenstab]\nurl = "%s"\nbearer_token_env_var = "DIRIGENTENSTAB_MCP_KEY"\n' \
-            "$DIRIGENTENSTAB_MCP_URL" >> "$HOME/.codex/config.toml"
+        _ds_codex_cfg="$HOME/.codex/config.toml"
+        _ds_codex_tmp=$(umask 077 && mktemp "$_ds_codex_cfg.tmp.XXXXXX") && {
+            if [ -f "$_ds_codex_cfg" ]; then
+                chmod --reference="$_ds_codex_cfg" "$_ds_codex_tmp" 2>/dev/null || chmod 600 "$_ds_codex_tmp"
+                awk '
+                    /^[[:space:]]*\[mcp_servers\.dirigentenstab\][[:space:]]*(#.*)?$/ { skip = 1; next }
+                    /^[[:space:]]*\[/ { skip = 0 }
+                    !skip { print }
+                ' "$_ds_codex_cfg"
+            fi &&
+            printf '\n[mcp_servers.dirigentenstab]\nurl = "%s"\nbearer_token_env_var = "DIRIGENTENSTAB_MCP_KEY"\n' \
+                "$DIRIGENTENSTAB_MCP_URL"
+        } > "$_ds_codex_tmp" && mv -f "$_ds_codex_tmp" "$_ds_codex_cfg" || rm -f "$_ds_codex_tmp"
+        unset _ds_codex_cfg _ds_codex_tmp
     fi
     if command -v opencode >/dev/null 2>&1 && ! grep -qsF "\"$DIRIGENTENSTAB_MCP_URL\"" "$HOME/.config/opencode/opencode.json"; then
         mkdir -p "$HOME/.config/opencode"
-        if [ -s "$HOME/.config/opencode/opencode.json" ]; then
-            node -e 'const f=process.argv[1],c=JSON.parse(require("fs").readFileSync(f));c.mcp={...c.mcp,dirigentenstab:{type:"remote",url:process.env.DIRIGENTENSTAB_MCP_URL,headers:{Authorization:"Bearer {env:DIRIGENTENSTAB_MCP_KEY}"},enabled:true}};require("fs").writeFileSync(f,JSON.stringify(c,null,2))' \
-                "$HOME/.config/opencode/opencode.json"
-        else
-            node -e 'require("fs").writeFileSync(process.argv[1],JSON.stringify({mcp:{dirigentenstab:{type:"remote",url:process.env.DIRIGENTENSTAB_MCP_URL,headers:{Authorization:"Bearer {env:DIRIGENTENSTAB_MCP_KEY}"},enabled:true}}},null,2))' \
-                "$HOME/.config/opencode/opencode.json"
-        fi
+        node -e 'const fs=require("fs"),f=process.argv[1];let c={};if(fs.existsSync(f)&&fs.statSync(f).size>0){try{const raw=fs.readFileSync(f,"utf8").replace(/("(?:\\.|[^"\\])*")|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,(_,q)=>q||"").replace(/("(?:\\.|[^"\\])*")|,\s*(?=[}\]])/g,(_,q)=>q||"");c=JSON.parse(raw)}catch{process.exit(0)}if(!c||typeof c!=="object"||Array.isArray(c))process.exit(0)}c.mcp={...c.mcp,dirigentenstab:{type:"remote",url:process.env.DIRIGENTENSTAB_MCP_URL,headers:{Authorization:"Bearer {env:DIRIGENTENSTAB_MCP_KEY}"},enabled:true}};fs.writeFileSync(f,JSON.stringify(c,null,2))' \
+            "$HOME/.config/opencode/opencode.json"
     fi
     # gemini and qwen expand $VAR inside settings.json, so only the variable name is stored. aider has no MCP support.
     for pair in gemini:.gemini qwen:.qwen; do
@@ -61,9 +72,12 @@ if [ -n "$DIRIGENTENSTAB_MCP_URL" ] && [ -n "$DIRIGENTENSTAB_MCP_KEY" ]; then
 c.mcpServers={...c.mcpServers,dirigentenstab:{httpUrl:process.env.DIRIGENTENSTAB_MCP_URL,headers:{Authorization:"Bearer $DIRIGENTENSTAB_MCP_KEY"}}};fs.writeFileSync(f,JSON.stringify(c,null,2))' "$dir/settings.json"
         fi
     done
-    echo "Hub MCP registered. Log in once: claude -> /login, codex login --device-auth, opencode auth login (gemini, qwen, aider if installed: their own login)"
-    echo "Env logins: a granted secret becomes an environment variable here (Claude Code reads CLAUDE_CODE_OAUTH_TOKEN from 'claude setup-token'; also GH_TOKEN, GEMINI_API_KEY, OPENAI_API_KEY)."
-    if [ -n "$DIRIGENTENSTAB_SHARED_LOGINS" ]; then
-        echo "File logins (codex, gemini, opencode, gh) are shared across agents via ~/.logins; two agents refreshing one token at once can log it out, then log in again."
-    fi
+    case "$-" in *i*)
+        echo "Hub MCP registered. Log in once: claude -> /login, codex login --device-auth, opencode auth login (gemini, qwen, aider if installed: their own login)"
+        echo "Env logins: a granted secret becomes an environment variable here (Claude Code reads CLAUDE_CODE_OAUTH_TOKEN from 'claude setup-token'; also GH_TOKEN, GEMINI_API_KEY, OPENAI_API_KEY)."
+        if [ -n "$DIRIGENTENSTAB_SHARED_LOGINS" ]; then
+            echo "File logins (codex, gemini, opencode, gh) are shared across agents via ~/.logins; two agents refreshing one token at once can log it out, then log in again."
+        fi
+        ;;
+    esac
 fi

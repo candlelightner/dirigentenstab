@@ -51,13 +51,17 @@ class Auth:
 
     async def login(self, username, password, domain):
         now = time.time()
-        buckets = [self.digest(bucket) for bucket in ('all', 'user:' + domain + '/' + username)]
+        norm_domain = (domain or '/').strip().strip('/').lower()
+        norm_user = username.strip().lower()
+        buckets = [self.digest(bucket) for bucket in ('all', f'user:{norm_domain}/{norm_user}')]
         with self.store.connect() as conn:
             conn.execute('DELETE FROM login_attempts WHERE created<?', (now - 900,))
             for bucket, limit in zip(buckets, (GLOBAL_LOGIN_ATTEMPTS, USER_LOGIN_ATTEMPTS), strict=True):
                 if conn.execute('SELECT COUNT(*) FROM login_attempts WHERE bucket=?', (bucket,)).fetchone()[0] >= limit:
                     raise PermissionError('Too many login attempts; retry in 15 minutes')
-            conn.executemany('INSERT INTO login_attempts(bucket,created) VALUES(?,?)', [(b, now) for b in buckets])
+            global_rowid = conn.execute('INSERT INTO login_attempts(bucket,created) VALUES(?,?)',
+                                        (buckets[0], now)).lastrowid
+            conn.execute('INSERT INTO login_attempts(bucket,created) VALUES(?,?)', (buckets[1], now))
         if not username or not password or len(username) > 255 or len(password) > 4096 or len(domain) > 1024:
             raise PermissionError('Invalid login')
         async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
@@ -74,7 +78,9 @@ class Auth:
                 raise PermissionError('Invalid CloudStack login') from None
         if private['type'] not in {1, 2}:
             raise PermissionError('Use a CloudStack root or domain administrator account')
-        self.store.execute('DELETE FROM login_attempts WHERE bucket=?', (buckets[1],))
+        with self.store.connect() as conn:
+            conn.execute('DELETE FROM login_attempts WHERE bucket=? OR (bucket=? AND rowid=?)',
+                         (buckets[1], buckets[0], global_rowid))
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         self.store.execute('DELETE FROM sessions WHERE expires<?', (now,))
         self.store.execute('INSERT INTO sessions(token_hash,csrf,identity,expires) VALUES(?,?,?,?)',
@@ -161,7 +167,7 @@ class Auth:
             if hasattr(self.service, 'close_user_terminal_sessions') and private.get('userid'):
                 self.service.close_user_terminal_sessions(private['userid'])
             try:
-                async with httpx.AsyncClient(timeout=10) as client:
+                async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
                     await client.post(self.service.settings.cloudstack_url,
                                       data={'command': 'logout', 'response': 'json', 'sessionkey': private['sessionkey']},
                                       cookies=private['cookies'])

@@ -83,7 +83,7 @@ async def test_server_registration_and_configuration_are_human_domain_scoped(env
     e = environment
     server = await configured(e)
     for kwargs in ({}, {'server_id': server}):
-        with pytest.raises(PermissionError, match='outside'):
+        with pytest.raises(PermissionError, match='administrator'):
             await e.mcp.save_server(e.child, 'Escape', 'https://escape.example/mcp', **kwargs)
     with pytest.raises(PermissionError, match='outside'):
         await e.mcp.assign(e.child, APP_ROOT_AGENT, server, [])
@@ -233,7 +233,7 @@ def test_migration_preserves_existing_agents(environment):
     assert {row['agent_id'] for row in store.all('SELECT agent_id FROM legacy_agent_credentials')} == original.keys()
     assert all(row['credentials'] == old_provisioning for row in store.all('SELECT credentials FROM legacy_agent_credentials'))
     assert store.all('SELECT * FROM mcp_servers') == []
-    assert store.one('PRAGMA user_version')['user_version'] == 30
+    assert store.one('PRAGMA user_version')['user_version'] == 31
     assert all(row['owner_ssh_key_enabled'] == 1 for row in store.all('SELECT * FROM agents'))
 
 
@@ -734,3 +734,17 @@ async def test_secret_values_are_scrubbed_in_plain_base64_and_url_forms_and_surv
     for service in (e.service, Service(e.store, SimpleNamespace())):
         for form in forms:
             assert service.redact({'out': f'x {form} y'}) == {'out': 'x [redacted] y'}
+
+
+async def test_domain_admin_in_main_domain_cannot_manage_or_save_mcp_servers(environment):
+    e = environment
+    server = await e.mcp.save_server(e.root, 'Search', 'https://search.example/mcp/')
+    assert e.store.one('SELECT url FROM mcp_servers WHERE id=?', (server,))['url'] == 'https://search.example/mcp/'
+    domain_admin = {'userid': 'domain-admin-in-root', 'type': 2, 'domains': set(e.domains)}
+    config = await e.mcp.configuration(domain_admin, APP_ROOT_AGENT)
+    assert config['can_manage_servers'] is False
+    for kwargs in ({}, {'server_id': server}):
+        with pytest.raises(PermissionError, match='administrator'):
+            await e.mcp.save_server(domain_admin, 'Hijack', 'https://evil.example/mcp', **kwargs)
+    assert e.store.one('SELECT url FROM mcp_servers WHERE id=?', (server,))['url'] == 'https://search.example/mcp/'
+    assert len(e.store.all('SELECT id FROM mcp_servers')) == 1

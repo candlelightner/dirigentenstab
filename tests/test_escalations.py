@@ -289,3 +289,51 @@ async def test_owner_polls_reuse_visible_domains_for_a_short_ttl(environment, mo
     monkeypatch.setattr(time, 'monotonic', lambda: now + 31)
     await e.service.list_escalation_requests(e.owner)
     assert [c for c, _ in e.calls].count('listDomains') == 2
+
+
+async def test_cancelled_gpu_and_shell_escalations_do_not_stick_in_applying_and_skill_audit_is_once(environment, monkeypatch):
+    e = environment
+    e.service.settings = SimpleNamespace(gpu_helper_socket='/tmp/gpu')
+
+    async def cancel_gpu(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(e.service, 'gpu_assign_devices', cancel_gpu)
+    gpu_req = await e.service.request_gpu_devices('child', ['00000000-0000-0000-0000-000000000001'], 'Need GPU',
+                                                  conversation_id='conversation', run_id='run', call_id='gpu-cancel')
+    with pytest.raises(asyncio.CancelledError):
+        await e.service.decide_escalation(e.owner, gpu_req['id'], True)
+    assert e.store.one('SELECT status FROM escalation_requests WHERE id=?', (gpu_req['id'],))['status'] == 'uncertain'
+
+    async def partial_gpu(*args, **kwargs):
+        raise RuntimeError('GPU device assignment stopped partway: boom')
+
+    monkeypatch.setattr(e.service, 'gpu_assign_devices', partial_gpu)
+    gpu_partial = await e.service.request_gpu_devices('child', ['00000000-0000-0000-0000-000000000002'], 'Need GPU 2',
+                                                      conversation_id='conversation', run_id='run', call_id='gpu-partial')
+    assert (await e.service.decide_escalation(e.owner, gpu_partial['id'], True))['status'] == 'uncertain'
+
+    async def cancel_shell(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    async def authorize(identity, agent_id, **kwargs):
+        return await e.service.agent(agent_id)
+
+    monkeypatch.setattr(e.service, 'authorize', authorize)
+    monkeypatch.setattr(e.service, 'cloud_client', lambda agent: asyncio.sleep(
+        0, result=SimpleNamespace(raw=lambda cmd, p=None: asyncio.sleep(
+            0, result={'domain': [{'id': 'child-domain', 'level': 1}, {'id': 'parent-domain', 'level': 0}]}))))
+    monkeypatch.setattr(e.service, 'shell_spec', cancel_shell)
+    shell_req = await e.service.set_shell_image('child', 'child', {'npm': ['typescript']}, 'Need ts',
+                                                conversation_id='conversation', run_id='run', call_id='shell-cancel')
+    with pytest.raises(asyncio.CancelledError):
+        await e.service.decide_escalation(e.owner, shell_req['request']['request_id'], True)
+    assert e.store.one('SELECT status FROM escalation_requests WHERE id=?',
+                       (shell_req['request']['request_id'],))['status'] == 'failed'
+
+    skill = await e.service.save_skill({'_agent_id': 'child'}, 'child', 'S', 'Desc', 'Text')
+    skill_req = await e.service.request_skill_global('child', skill['id'], 'Share',
+                                                     conversation_id='conversation', run_id='run', call_id='skill-once')
+    await e.service.decide_escalation(e.owner, skill_req['id'], True)
+    await e.service.decide_escalation(e.owner, skill_req['id'], True)
+    assert len(e.store.all("SELECT id FROM audit WHERE operation='decide-escalation' AND target=?", (skill_req['id'],))) == 1

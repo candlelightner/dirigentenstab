@@ -78,7 +78,7 @@ async def check_vm_policy(service, agent, params, *, command='deployVirtualMachi
     target_domain = params.get('domainid') or agent['domain_id']
     if command != 'deployVirtualMachine':
         vm_id = params.get('id')
-        vm = _one(await cloud.raw('listVirtualMachines', {'id': vm_id}), 'virtualmachine', vm_id)
+        vm = _one(await cloud.raw('listVirtualMachines', {'id': vm_id, 'listall': True}), 'virtualmachine', vm_id)
         if not vm:
             raise PermissionError('VM is unavailable to this agent')
         target_domain = vm.get('domainid')
