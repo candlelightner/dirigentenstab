@@ -349,3 +349,23 @@ def test_apt_repo_preserves_gpg_keyring_extension():
     assert '/etc/apt/keyrings/nodesource.gpg' in rendered
     assert 'signed-by=/etc/apt/keyrings/nodesource.gpg]' in rendered
     assert '/etc/apt/keyrings/nodesource.asc' not in rendered
+
+
+async def test_updating_existing_url_or_apt_repo_preserves_previous_entry_until_approved(env):
+    old_url = {'name': 'tool', 'url': 'https://x.example/v1', 'sha256': SHA}
+    new_url = {'name': 'tool', 'url': 'https://x.example/v2', 'sha256': 'cd' * 32}
+    new_repo = {**REPO, 'suite': 'jammy'}
+    env.service.save_shell_image(env.owner, 'child', {'urls': [old_url], 'apt_repos': [REPO]})
+
+    pending = await set_image(env, 'child', 'child', {'urls': [new_url], 'apt_repos': [new_repo]}, call='upd')
+    assert pending['request']['status'] == 'pending'
+    assert pending['spec'] == {'apt_repos': [REPO], 'urls': [old_url]}
+    assert (await view(env, 'child'))['spec'] == {'apt_repos': [REPO], 'urls': [old_url]}
+
+    await env.service.decide_escalation(env.owner, pending['request']['request_id'], False)
+    assert (await view(env, 'child'))['spec'] == {'apt_repos': [REPO], 'urls': [old_url]}
+
+    second = await set_image(env, 'child', 'child', {'urls': [new_url], 'apt_repos': [new_repo]}, call='upd2')
+    done = await env.service.decide_escalation(env.owner, second['request']['request_id'], True)
+    assert done['status'] == 'approved'
+    assert (await view(env, 'child'))['spec'] == {'apt_repos': [new_repo], 'urls': [new_url]}

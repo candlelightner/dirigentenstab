@@ -354,3 +354,19 @@ async def test_same_small_context_model_uses_reserved_output_budget_for_summary(
                               context_window=8192, threshold_percent=50, response_reserve=2048)
     await wrapper.request(history, None, ModelRequestParameters())
     assert limits == [2048]
+
+
+async def test_pending_callable_blocks_compaction_for_running_and_uncertain_states(store, history):
+    mutations = {'m': {'status': 'running'}}
+    wrapper, state = engine(store, history,
+                            pending=lambda: any(m['status'] in {'running', 'uncertain'} for m in mutations.values()))
+    wrapper.context_window = 1000
+    with pytest.raises(ValueError, match='reconciliation'):
+        await wrapper.request(history, None, ModelRequestParameters())
+    mutations['m']['status'] = 'uncertain'
+    with pytest.raises(ValueError, match='reconciliation'):
+        await wrapper.request(history, None, ModelRequestParameters())
+    mutations['m']['status'] = 'complete'
+    wrapper.context_window = estimate_tokens(history, ModelRequestParameters()) + 500
+    await wrapper.request(history, None, ModelRequestParameters())
+    assert len(state.summaries) == 1

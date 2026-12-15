@@ -776,3 +776,164 @@ async def test_gpu_guard_keeps_unproven_receipts_and_rejects_new_call_without_a_
     assert controller.journal.rows('SELECT id,phase FROM operations') == [
         {'id': identifier, 'phase': 'preparing' if blocker == 'preparing' else 'reconciliation'}]
     assert not controller.host.calls
+
+
+@pytest.mark.parametrize('command,extra,initial_state,final_state,job_status,expected_phase', [
+    ('scaleVirtualMachine', {'serviceofferingid': 'o24'}, 'Stopped', 'Stopped', None, 'completed'),
+    ('destroyVirtualMachine', {}, 'Running', 'Destroyed', None, 'completed'),
+    ('destroyVirtualMachine', {}, 'Running', None, None, 'completed'),
+    ('rebootVirtualMachine', {}, 'Running', 'Running', 1, 'completed'),
+    ('rebootVirtualMachine', {}, 'Running', 'Running', 2, 'failed'),
+    ('recoverVirtualMachine', {}, 'Destroyed', 'Stopped', None, 'completed'),
+    ('restoreVirtualMachine', {}, 'Running', 'Running', 1, 'completed'),
+    ('restoreVirtualMachine', {}, 'Running', 'Running', 2, 'failed'),
+])
+async def test_reconcile_handles_all_gpu_commands_and_async_jobs(
+        controller, monkeypatch, command, extra, initial_state, final_state, job_status, expected_phase):
+    vm_id = 'vm-reconcile'
+    controller.cloud.vms[vm_id] = {'id': vm_id, 'state': initial_state, 'domainid': MAIN,
+                                   'account': MAIN + '-owner', 'serviceofferingid': 'o8'}
+    req = request('rec-' + command, command, id=vm_id, **extra)
+    identifier = operation_id(req['context'])
+    saved_result = json.dumps({'jobid': 'job-123'}) if job_status is not None else None
+    controller.journal.write(
+        'INSERT INTO operations(id,fingerprint,request,phase,result,updated) VALUES(?,?,?,?,?,?)',
+        (identifier, 'fp', json.dumps(req), 'reconciliation', saved_result, 1))
+    if final_state is None:
+        controller.cloud.vms.pop(vm_id, None)
+    else:
+        controller.cloud.vms[vm_id]['state'] = final_state
+        if 'serviceofferingid' in extra and expected_phase == 'completed':
+            controller.cloud.vms[vm_id]['serviceofferingid'] = extra['serviceofferingid']
+    raw = controller.cloud.raw
+
+    async def patched_raw(cmd, params=None):
+        if cmd == 'queryAsyncJobResult':
+            assert params == {'jobid': 'job-123'}
+            return {'jobstatus': job_status, 'jobresult': {'errortext': 'Async failed'} if job_status == 2 else {}}
+        return await raw(cmd, params)
+    monkeypatch.setattr(controller.cloud, 'raw', patched_raw)
+    result = await controller.dispatch({'action': 'reconcile', 'session': 'human-session', 'operation_id': identifier}, 10001)
+    assert controller.journal.rows('SELECT phase FROM operations WHERE id=?', (identifier,))[0]['phase'] == expected_phase
+    if expected_phase == 'failed':
+        assert result['rejected'] is True
+    else:
+        assert result['recovered'] is True
+
+
+async def test_reconcile_rejects_pending_job_and_unproven_vm_state(controller, monkeypatch):
+    controller.cloud.vms['vm-1'] = {'id': 'vm-1', 'state': 'Running', 'domainid': MAIN,
+                                    'account': MAIN + '-owner', 'serviceofferingid': 'o8'}
+    req = request('rec-pending', 'rebootVirtualMachine', id='vm-1')
+    identifier = operation_id(req['context'])
+    controller.journal.write(
+        'INSERT INTO operations(id,fingerprint,request,phase,result,updated) VALUES(?,?,?,?,?,?)',
+        (identifier, 'fp', json.dumps(req), 'reconciliation', json.dumps({'jobid': 'job-0'}), 1))
+    raw = controller.cloud.raw
+
+    async def pending_job(cmd, params=None):
+        if cmd == 'queryAsyncJobResult':
+            return {'jobstatus': 0}
+        return await raw(cmd, params)
+    monkeypatch.setattr(controller.cloud, 'raw', pending_job)
+    with pytest.raises(RuntimeError, match='still pending'):
+        await controller.dispatch({'action': 'reconcile', 'session': 'human-session', 'operation_id': identifier}, 10001)
+
+
+async def test_platform_admin_resume_succeeds_even_after_originating_run_ended(controller):
+    controller.host.fail_once = True
+    saved = request('admin-resume-ended')
+    with pytest.raises(RuntimeError):
+        await controller.dispatch(saved, 10001)
+    identifier = operation_id(saved['context'])
+    controller.service.store.execute("UPDATE chat_runs SET status='interrupted' WHERE id=?", (saved['context']['run_id'],))
+    with pytest.raises(PermissionError, match='durable server-side'):
+        await controller.dispatch(saved, 10001)
+    resumed = await controller.dispatch({'action': 'resume', 'session': 'human-session', 'operation_id': identifier}, 10001)
+    assert resumed['virtualmachine']['state'] == 'Running'
+    assert controller.journal.rows('SELECT phase FROM operations WHERE id=?', (identifier,)) == [{'phase': 'completed'}]
+
+
+async def test_missing_subgroup_policy_raises_permission_error_not_keyerror(controller):
+    child_vm = await controller.dispatch(request('child-vm', agent='child'), 10001)
+    controller.journal.write('DELETE FROM policies WHERE domain_id=?', (CHILD,))
+    with pytest.raises(PermissionError, match='subgroup’s effective policy'):
+        await controller.dispatch(request('parent-stop-missing', 'stopVirtualMachine', id=child_vm['virtualmachine']['id']), 10001)
+
+
+async def test_native_host_command_cleanup_and_attachments_parsing(monkeypatch):
+    from dirigentenstab.gpu_control import NativeHost
+
+    host = NativeHost('0000:01:00.0')
+    killed = []
+
+    class StuckProc:
+        returncode = None
+
+        async def communicate(self):
+            await asyncio.sleep(10)
+
+        def kill(self):
+            killed.append(True)
+            raise ProcessLookupError
+
+    async def fake_exec(*args, **kwargs):
+        return StuckProc()
+
+    async def fast_wait_for(coro, seconds):
+        assert seconds == 5
+        coro.close()
+        raise TimeoutError
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', fake_exec)
+    monkeypatch.setattr(asyncio, 'wait_for', fast_wait_for)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0):
+            await host.command('virsh', 'list')
+    assert killed == [True]
+
+    commands = []
+
+    async def fake_command(*args):
+        commands.append(args)
+        if 'list' in args:
+            return 'vm with spaces\n-dash-vm\n\n'
+        return "<domain><devices><hostdev type='mdev'><source><address uuid='u-1'/></source></hostdev></devices></domain>"
+
+    monkeypatch.setattr(host, 'command', fake_command)
+    attached = await host.attachments()
+    assert attached == {'u-1'}
+    assert ('virsh', '-c', 'qemu:///system', 'dumpxml', '--', 'vm with spaces') in commands
+    assert ('virsh', '-c', 'qemu:///system', 'dumpxml', '--', '-dash-vm') in commands
+
+
+async def test_helper_call_maps_malformed_json_and_disconnect_to_runtime_error(monkeypatch):
+    from dirigentenstab import gpu
+
+    class BadReader:
+        async def readline(self):
+            return b'{not-json\n'
+
+    class DummyWriter:
+        def get_extra_info(self, name):
+            class Sock:
+                def getsockopt(self, *args):
+                    return b'\x00' * 12
+            return Sock()
+
+        def write(self, data):
+            pass
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+    monkeypatch.setattr(gpu.struct, 'unpack', lambda fmt, data: (0, 0, 0))
+    monkeypatch.setattr(asyncio, 'open_unix_connection', lambda *a, **kw: asyncio.sleep(0, result=(BadReader(), DummyWriter())))
+    with pytest.raises(RuntimeError, match='GPU controller unavailable'):
+        await gpu.helper_call(SimpleNamespace(gpu_helper_socket='/tmp/s'), 'status', session='s')

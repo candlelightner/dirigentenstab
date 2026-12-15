@@ -25,8 +25,9 @@ def test_migrations_resume_and_encrypted_records_reject_tampering(store):
     with pytest.raises(InvalidToken):
         store.open(value[:20] + b'broken' + value[25:])
     reopened = Store(str(store.path), str(store.path.parent / 'master'))
-    assert reopened.one('PRAGMA user_version')['user_version'] == 30
+    assert reopened.one('PRAGMA user_version')['user_version'] == 31
     assert reopened.one("SELECT name FROM sqlite_master WHERE name='credential_rotations'")
+    assert reopened.one("SELECT name FROM sqlite_master WHERE type='index' AND name='audit_actor_created'")
 
 
 def test_permission_column_migration_preserves_agent_keys_and_owned_conversation(store):

@@ -345,12 +345,3 @@ class Guest:
             'INSERT INTO vm_access(vm_id,owner_agent,username,private_key,host_key,port) VALUES(?,?,?,?,?,?)',
             (vm_id, agent_id, record['username'], record['private_key'], record['host_key'], record['port']),
         )
-
-    async def enroll_host_key(self, agent_id: str, vm_id: str, host_key: str):
-        """Backend-only: key must come from the trusted hypervisor console or an administrator."""
-        key = asyncssh.import_public_key(host_key).export_public_key().decode().strip()
-        record = self.service.store.one('SELECT owner_agent FROM vm_access WHERE vm_id=?', (vm_id,))
-        if not record or record['owner_agent'] != agent_id:
-            raise PermissionError('Only the VM SSH identity owner can enroll its trusted key')
-        self.service.store.execute('UPDATE vm_access SET host_key=? WHERE vm_id=?', (key, vm_id))
-        self.service.store.audit(agent_id, 'enroll_vm_host_key', vm_id)

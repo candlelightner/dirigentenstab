@@ -92,7 +92,7 @@ async def helper_call(settings, action, **payload):
                 await writer.wait_closed()
     except PermissionError:
         raise
-    except (OSError, TimeoutError):
+    except (OSError, TimeoutError, ValueError):
         raise RuntimeError('GPU controller unavailable or operation interrupted; inspect its durable operation before retrying') from None
     if result.get('error'):
         if result.get('reconciliation'):

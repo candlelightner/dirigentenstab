@@ -137,7 +137,8 @@ class Service:
         self.store, self.settings = store, settings
         self._clients = {}
         self._provision_lock = asyncio.Lock()
-        self._deploy_lock = asyncio.Lock()
+        self._deploy_locks = {}
+        self._inflight_deploys = set()
         self._shell_locks = {}
         self.shell_tunnel = ShellTunnel(self)
         self._secrets = set()
@@ -600,7 +601,12 @@ class Service:
         new = dict(base)
         for field in changes:
             new.pop(field, None)
-            kept = [i for i in wanted.get(field, []) if field not in additions or i not in additions[field]]
+            added = additions.get(field, [])
+            kept = [i for i in wanted.get(field, []) if i not in added]
+            if field in {'apt_repos', 'urls'} and added:
+                added_names = {i['name'] for i in added}
+                kept.extend(i for i in base.get(field, []) if i['name'] in added_names)
+                kept.sort(key=lambda i: i['name'])
             if kept:
                 new[field] = kept
         if new != base:
@@ -673,7 +679,7 @@ class Service:
                 validate(None, params)
                 vm = None
                 if command != 'deployVirtualMachine':
-                    vm = next((v for v in (await cloud.raw('listVirtualMachines', {'id': params.get('id')})).get(
+                    vm = next((v for v in (await cloud.raw('listVirtualMachines', {'id': params.get('id'), 'listall': True})).get(
                         'virtualmachine', []) if v['id'] == params.get('id')), None)
                     if not vm:
                         raise PermissionError('VM is unavailable to this agent')
@@ -701,7 +707,7 @@ class Service:
             elif managed and command == 'createTemplate':
                 result = await self._create_private_template(agent, cloud, params)
             elif managed and command == 'deployVirtualMachine':
-                async with self._deploy_lock:
+                async with self._deploy_locks.setdefault(agent_id, asyncio.Lock()):
                     result = await self._deploy_managed(agent, cloud, params)
             else:
                 # Native APIs never enter the privileged host helper; this account signs its own request.
@@ -752,49 +758,54 @@ class Service:
                                       (await cloud.raw('listVirtualMachines', {'name': name})).get('virtualmachine', [])):
             raise ValueError(f'A VM named {name} already exists in this account; choose another name')
         request = {**params, 'name': name, 'userdata': base64.b64encode(cloud_init.encode()).decode()}
-        with self.store.connect() as conn:
-            conn.execute('INSERT INTO vm_deployments VALUES(?,?,?,?,NULL,?,?)',
-                         (op_id, agent['id'], name, self.store.seal(request), 'prepared', time.time()))
-            conn.execute('INSERT INTO vm_access(vm_id,owner_agent,username,private_key,host_key,port) '
-                         'VALUES(?,?,?,?,?,?)',
-                         ('pending-' + op_id, agent['id'], access['username'], access['private_key'],
-                          access['host_key'], access['port']))
-        self.store.execute("UPDATE vm_deployments SET phase='dispatched',updated=? WHERE id=?", (time.time(), op_id))
-        # Keep a returned job ID durable: never redeploy after an ambiguous timeout or crash.
+        self._inflight_deploys.add(op_id)
         try:
-            result = await cloud.raw('deployVirtualMachine', request)
-        except CloudError as exc:
-            if exc.rejected:
-                self.store.execute("UPDATE vm_deployments SET phase='rejected',updated=? WHERE id=?",
-                                   (time.time(), op_id))
-                raise
-            raise CloudError(f'Managed deployment {op_id} has an uncertain outcome; recover before retrying', operation_id=op_id) from None
-        except (TimeoutError, OSError):
-            raise CloudError(f'Managed deployment {op_id} has an uncertain outcome; recover before retrying', operation_id=op_id) from None
-        self.store.execute('UPDATE vm_deployments SET params=?,updated=? WHERE id=?',
-                           (self.store.seal({'request': request, 'result': result}), time.time(), op_id))
-        if result.get('jobid'):
-            deadline = time.monotonic() + 600
-            while time.monotonic() < deadline:
-                status = await cloud.raw('queryAsyncJobResult', {'jobid': result['jobid']})
-                if status.get('jobstatus') == 2:
-                    # Failed deployment jobs can retain a Stopped VM and its already-injected SSH identity.
-                    self.store.execute("UPDATE vm_deployments SET phase='failed',updated=? WHERE id=?",
+            with self.store.connect() as conn:
+                conn.execute('INSERT INTO vm_deployments VALUES(?,?,?,?,NULL,?,?)',
+                             (op_id, agent['id'], name, self.store.seal(request), 'prepared', time.time()))
+                conn.execute('INSERT INTO vm_access(vm_id,owner_agent,username,private_key,host_key,port) '
+                             'VALUES(?,?,?,?,?,?)',
+                             ('pending-' + op_id, agent['id'], access['username'], access['private_key'],
+                              access['host_key'], access['port']))
+            self.store.execute("UPDATE vm_deployments SET phase='dispatched',updated=? WHERE id=?", (time.time(), op_id))
+            # Keep a returned job ID durable: never redeploy after an ambiguous timeout or crash.
+            try:
+                result = await cloud.raw('deployVirtualMachine', request)
+            except CloudError as exc:
+                if exc.rejected:
+                    self.store.execute("UPDATE vm_deployments SET phase='rejected',updated=? WHERE id=?",
                                        (time.time(), op_id))
-                    failure = status.get('jobresult')
-                    detail = cloud._error_detail(failure.get('errortext', 'Native operation failed')
-                                                 if isinstance(failure, dict) else 'Native operation failed', request)
-                    raise CloudError(f'Managed deployment {op_id} failed; recover before retrying',
-                                     operation_id=op_id, public_detail=detail)
-                if status.get('jobstatus') == 1:
-                    result = status['jobresult']
-                    break
-                await asyncio.sleep(2)
-            else:
-                raise CloudError(f'Managed deployment {op_id} pending; do not retry until recovered', operation_id=op_id)
-        vm = first(result, 'virtualmachine')
-        self._bind_vm(op_id, vm['id'])
-        return result
+                    raise
+                raise CloudError(f'Managed deployment {op_id} has an uncertain outcome; recover before retrying', operation_id=op_id) from None
+            except (TimeoutError, OSError):
+                raise CloudError(f'Managed deployment {op_id} has an uncertain outcome; recover before retrying', operation_id=op_id) from None
+            self.store.execute('UPDATE vm_deployments SET params=?,updated=? WHERE id=?',
+                               (self.store.seal({'request': request, 'result': result}), time.time(), op_id))
+            if result.get('jobid'):
+                deadline = time.monotonic() + 600
+                while time.monotonic() < deadline:
+                    status = await cloud.raw('queryAsyncJobResult', {'jobid': result['jobid']})
+                    if status.get('jobstatus') == 2:
+                        # Failed deployment jobs can retain a Stopped VM and its already-injected SSH identity.
+                        self.store.execute("UPDATE vm_deployments SET phase='failed',updated=? "
+                                           "WHERE id=? AND phase NOT IN ('bound','complete','rejected')",
+                                           (time.time(), op_id))
+                        failure = status.get('jobresult')
+                        detail = cloud._error_detail(failure.get('errortext', 'Native operation failed')
+                                                     if isinstance(failure, dict) else 'Native operation failed', request)
+                        raise CloudError(f'Managed deployment {op_id} failed; recover before retrying',
+                                         operation_id=op_id, public_detail=detail)
+                    if status.get('jobstatus') == 1:
+                        result = status['jobresult']
+                        break
+                    await asyncio.sleep(2)
+                else:
+                    raise CloudError(f'Managed deployment {op_id} pending; do not retry until recovered', operation_id=op_id)
+            vm = first(result, 'virtualmachine')
+            self._bind_vm(op_id, vm['id'])
+            return result
+        finally:
+            self._inflight_deploys.discard(op_id)
 
     async def _create_private_template(self, agent, cloud, params):
         metadata = (await cloud.catalogue()).get('createTemplate')
@@ -930,6 +941,8 @@ class Service:
     async def recover_deployments(self, operation_id=None):
         query = "SELECT * FROM vm_deployments WHERE phase IN ('prepared','dispatched','failed')"
         for op in self.store.all(query + (' AND id=?' if operation_id else ''), (operation_id,) if operation_id else ()):
+            if op['id'] in getattr(self, '_inflight_deploys', ()):
+                continue
             if not await self._bind_usable_vm(op):
                 self.store.audit(op['agent_id'], 'deployment-recovery-needs-review', op['id'], 'pending')
         # Absence is not proof that dispatch never reached CloudStack. Never create a second VM here.
@@ -940,6 +953,8 @@ class Service:
         Returns None once closed, otherwise the reason it stays open. Only reads CloudStack. With prepared_grace
         (automatic reconciliation) a deployment without a saved job is closed only if it is still `prepared` and
         older than that many seconds."""
+        if op['id'] in getattr(self, '_inflight_deploys', ()):
+            return 'Deployment is actively in flight; wait before abandoning'
         saved = self.store.open(op['params'])
         jobid = (saved.get('result') or {}).get('jobid') if isinstance(saved, dict) else None
         if jobid:
@@ -983,6 +998,8 @@ class Service:
         logged and skipped."""
         query = "SELECT * FROM vm_deployments WHERE phase IN ('prepared','dispatched','failed')"
         for op in self.store.all(query + (' AND agent_id=?' if agent_id else ''), (agent_id,) if agent_id else ()):
+            if op['id'] in getattr(self, '_inflight_deploys', ()):
+                continue
             try:
                 if not await self._bind_usable_vm(op):
                     await self._close_deployment(op, op['agent_id'], 'deployment-auto-reconciled',
@@ -1169,6 +1186,7 @@ class Service:
             raise PermissionError('A CloudStack administrator account is required')
         result = []
         for row in self.store.all('SELECT id,creator_agent_id,name,description,revision,global_revision,shared_agent_ids FROM skills ORDER BY name,id'):
+            global_shared = row['global_revision'] == row['revision']
             try:
                 creator = await self.agent(row['creator_agent_id'])
                 if actor_id:
@@ -1177,11 +1195,13 @@ class Service:
                     await self.authorize(identity, creator['id'])
                     can_edit = True
             except PermissionError:
-                continue
+                if not global_shared:
+                    continue
+                can_edit = False
             selected = actor_id in json.loads(row['shared_agent_ids'])
-            if selected and not can_edit:
+            if selected and not can_edit and not global_shared:
                 selected = row['creator_agent_id'] in {a['id'] for a in (await self.agent_chain(await self.agent(actor_id)))[:-1]}
-            if can_edit or row['global_revision'] == row['revision'] or selected:
+            if can_edit or global_shared or selected:
                 result.append(self._skill_metadata(row, can_edit))
         return result
 
@@ -1447,10 +1467,16 @@ class Service:
                     result = (await self.gpu_assign_devices(current, agent, params['uuids']) if command == 'assignGpuDevices'
                               else {'applied': await self.gpu_apply_policy(current, await self.gpu_grant_plan(current, request_id))})
                     status = 'approved'
-                except Exception as exc:
-                    status, result = 'failed', {'error': self.redact(str(exc))}
-                self.store.execute('UPDATE escalation_requests SET status=?,result=?,updated=? WHERE id=?',
-                                   (status, self.store.seal(self.redact(result)), time.time(), request_id))
+                except BaseException as exc:
+                    status, result = 'failed', {'error': self.redact(str(exc)) or 'GPU request interrupted'}
+                    self.store.execute('UPDATE escalation_requests SET status=?,result=?,updated=? WHERE id=?',
+                                       (status, self.store.seal(self.redact(result)), time.time(), request_id))
+                    if not isinstance(exc, Exception):
+                        self.store.audit(current['userid'], 'decide-escalation', request_id, status)
+                        raise
+                else:
+                    self.store.execute('UPDATE escalation_requests SET status=?,result=?,updated=? WHERE id=?',
+                                       (status, self.store.seal(self.redact(result)), time.time(), request_id))
             else:
                 self.store.execute('UPDATE escalation_requests SET status=?,updated=? WHERE id=?', (status, time.time(), request_id))
             self.store.audit(current['userid'], 'decide-escalation', request_id, status)
@@ -1467,12 +1493,22 @@ class Service:
                     target = await self._shell_target(row['agent_id'], params['agent_id'])
                     await self.authorize(current, target['id'])
                     spec = shell_image.merge(await self.shell_spec(target), shell_image.normalize(params['additions']))
-                    self._write_shell_spec(target['id'], spec)
                     status, result = 'approved', {'agent_id': target['id'], 'spec': spec}
-                except Exception as exc:
-                    status, result = 'failed', {'error': self.redact(str(exc))}
-                self.store.execute('UPDATE escalation_requests SET result=? WHERE id=?', (self.store.seal(self.redact(result)), request_id))
-            self.store.execute('UPDATE escalation_requests SET status=?,updated=? WHERE id=?', (status, time.time(), request_id))
+                    sealed = self.store.seal(self.redact(result))
+                    with self.store.connect() as conn:
+                        conn.execute('UPDATE agents SET shell_image=? WHERE id=?',
+                                     (json.dumps(spec, sort_keys=True) if spec else None, target['id']))
+                        conn.execute('UPDATE escalation_requests SET status=?,result=?,updated=? WHERE id=?',
+                                     (status, sealed, time.time(), request_id))
+                except BaseException as exc:
+                    status, result = 'failed', {'error': self.redact(str(exc)) or 'Shell image update interrupted'}
+                    self.store.execute('UPDATE escalation_requests SET status=?,result=?,updated=? WHERE id=?',
+                                       (status, self.store.seal(self.redact(result)), time.time(), request_id))
+                    if not isinstance(exc, Exception):
+                        self.store.audit(current['userid'], 'decide-escalation', request_id, status)
+                        raise
+            else:
+                self.store.execute('UPDATE escalation_requests SET status=?,updated=? WHERE id=?', (status, time.time(), request_id))
             self.store.audit(current['userid'], 'decide-escalation', request_id, status)
             return self._escalation_request(self.store.one('SELECT * FROM escalation_requests WHERE id=?', (request_id,)))
         if command in {'shareSkillGlobally', 'removeSkill'}:
@@ -1483,6 +1519,7 @@ class Service:
                 if (command == 'shareSkillGlobally' and not skill['can_edit']
                         or params != {key: skill[key] for key in ('id', 'revision', 'name', 'description', 'text')}):
                     raise ValueError('Skill changed; request approval for its current revision')
+            changed = False
             with self.store.connect() as conn:
                 conn.execute('BEGIN IMMEDIATE')
                 pending = conn.execute("SELECT id FROM escalation_requests WHERE id=? AND status='pending'", (request_id,)).fetchone()
@@ -1493,10 +1530,13 @@ class Service:
                         elif not conn.execute('UPDATE skills SET global_revision=revision WHERE id=? AND revision=?',
                                               (params['id'], params['revision'])).rowcount:
                             raise ValueError('Skill changed; request approval for its current revision')
-                    conn.execute('UPDATE escalation_requests SET status=?,result=?,updated=? WHERE id=?',
-                                 ('approved' if approve else 'deferred', self.store.seal({'skill_id': params['id'], 'revision': params['revision']}),
-                                  time.time(), request_id))
-            self.store.audit(current['userid'], 'decide-escalation', request_id, 'approved' if approve else 'deferred')
+                    changed = conn.execute(
+                        "UPDATE escalation_requests SET status=?,result=?,updated=? WHERE id=? AND status='pending'",
+                        ('approved' if approve else 'deferred',
+                         self.store.seal({'skill_id': params['id'], 'revision': params['revision']}),
+                         time.time(), request_id)).rowcount == 1
+            if changed:
+                self.store.audit(current['userid'], 'decide-escalation', request_id, 'approved' if approve else 'deferred')
             return self._escalation_request(self.store.one('SELECT * FROM escalation_requests WHERE id=?', (request_id,)))
         if approve:
             if not (await self.escalation_access(agent))['enabled']:
@@ -1706,12 +1746,13 @@ class Service:
 
     async def tagged_shell_hosts(self):
         """Eligible VMs carrying the CloudStack tag, as seen by the agents allowed to own a host."""
-        eligible, found = set(self.agent_shell_hosts()), set()
+        eligible = set(self.agent_shell_hosts())
+        if not eligible:
+            return []
+        found = set()
         for owner in SHELL_HOST_OWNERS:
-            agent = await self.agent(owner)
-            if not agent or not eligible:
-                continue
             try:
+                agent = await self.agent(owner)
                 tags = (await (await self.cloud_client(agent)).raw(
                     'listTags', {'key': SHELL_TAG, 'resourcetype': 'UserVm', 'listall': True})).get('tag', [])
             except Exception:
@@ -1975,14 +2016,17 @@ class Service:
             have = int((await host('stat', '-c', '%s', img, what='Could not inspect the home image')).stdout.strip() or 0)
             if have < gib << 30:  # grow only, offline
                 progress('Growing home…')
+                await unmount(mnt)
+                resizing = False
                 try:
-                    await unmount(mnt)
                     await host('truncate', '-s', size, img, what='Could not grow the home image')
                     if (await docker('e2fsck', '-fy', img, run=True)).returncode > 1:
                         raise RuntimeError('Home filesystem check failed')
+                    resizing = True
                     await host('resize2fs', img, what='Could not resize the home filesystem')
                 except BaseException:
-                    await docker('truncate', '-s', str(have), img, run=True)
+                    if not resizing:
+                        await docker('truncate', '-s', str(have), img, run=True)
                     raise
             await mount(img, mnt, True)  # also after a host reboot that dropped the mount
             if device == mnt:  # first layout bound the filesystem root itself
@@ -2059,7 +2103,10 @@ class Service:
                 raise ValueError('MCP tools must map server IDs to selected tool names')
             for server_id, tools in mcp_tools.items():
                 await MCP(self).validate_assignment(identity, target_id, server_id, tools)
-        async with self.configuration_change(await self.affected_agents(target_id)):
+        inherited_keys = {'enabled_providers', 'enabled_mcp_servers', 'enabled_secrets',
+                          'owner_ssh_key_enabled', 'escalation_requests_enabled'}
+        scope = await self.affected_agents(target_id) if (mcp_tools is not None or inherited_keys & set(updates)) else [target_id]
+        async with self.configuration_change(scope):
             await self.update_agent(identity, target_id, updates.pop('provider_id', target['provider_id']),
                                     updates.pop('model', target['model']), updates.pop('instructions', target['instructions']), **updates)
             if mcp_tools is not None:
@@ -2094,7 +2141,9 @@ class Service:
             merged = validate_headers({name: value.strip() or saved.get(name, '') if isinstance(value, str) else value
                                        for name, value in (headers or {}).items()})
             extra = self.store.seal(merged) if merged else None
-        async with self.configuration_change([row['id'] for row in self.store.all('SELECT id FROM agents')]):
+        affected = [row['id'] for row in self.store.all(
+            'SELECT id FROM agents WHERE provider_id=? OR compaction_provider_id=?', (provider_id, provider_id))]
+        async with self.configuration_change(affected):
             self.store.execute('INSERT INTO providers(id,name,protocol,base_url,api_key,default_model,extra_headers) VALUES(?,?,?,?,?,?,?) '
                                'ON CONFLICT(id) DO UPDATE SET name=excluded.name,protocol=excluded.protocol,'
                                'base_url=excluded.base_url,api_key=excluded.api_key,default_model=excluded.default_model,extra_headers=excluded.extra_headers',
@@ -2206,7 +2255,14 @@ class Service:
                 secret_ceiling &= await self.effective_secrets(await self.agent(actor_id))
             if not secrets - self.selected_secrets(agent) <= secret_ceiling:
                 raise PermissionError('Secret selections cannot widen ancestor access')
-        affected = await self.affected_agents(agent_id)
+        inherited_changed = (
+            enabled_providers is not _UNSET and (agent.get('enabled_providers') is None or selection != self.selected_providers(agent))
+            or enabled_mcp_servers is not _UNSET and (agent.get('enabled_mcp_servers') is None or selected_servers != policy.selected_servers(agent))
+            or enabled_secrets is not _UNSET and (agent.get('enabled_secrets') is None or secrets != self.selected_secrets(agent))
+            or owner_ssh_key_enabled is not _UNSET and bool(owner_ssh_key_enabled) != bool(agent['owner_ssh_key_enabled'])
+            or escalation_requests_enabled is not _UNSET and bool(escalation_requests_enabled) != bool(agent['escalation_requests_enabled'])
+        )
+        affected = await self.affected_agents(agent_id) if inherited_changed else [agent_id]
         async with self.configuration_change(affected):
             self.store.execute('UPDATE agents SET provider_id=?,model=?,instructions=?,thinking=COALESCE(?,thinking),'
                                'compaction_provider_id=?,compaction_model=?,auto_compact_percent=?,context_window=?,'

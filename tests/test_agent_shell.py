@@ -120,7 +120,7 @@ class FakeConn:
             else:
                 out.stdout = self.image_ids.get(tag, 'sha256:base') + '\n'
         if any(part in command for part in self.fail):
-            out.returncode, out.stderr = 1, 'boom'
+            out.returncode, out.stderr = (2 if 'e2fsck' in command else 1), 'boom'
             return out
         if 'volume inspect' in command:
             name = command.split()[-1]
@@ -366,11 +366,17 @@ async def test_home_grows_on_recreation_and_never_shrinks(svc, agent):
     smaller.volumes, smaller.files = {f'ws-home-{AGENT}': SRC}, {IMG: 8 << 30}
     await svc.ensure_agent_shell(smaller, agent, 'key1', 't')
     assert not any('truncate' in c or 'resize2fs' in c for c in smaller.commands)
+    fsck_failing = FakeConn()
+    fsck_failing.volumes, fsck_failing.files, fsck_failing.fail = {f'ws-home-{AGENT}': SRC}, {IMG: 1 << 30}, ('e2fsck',)
+    with pytest.raises(RuntimeError, match='filesystem check failed'):
+        await svc.ensure_agent_shell(fsck_failing, agent, 'key1', 't')
+    assert f'sudo -n truncate -s {1 << 30} {IMG}' in fsck_failing.commands  # rolled back before resize2fs
+
     failing = FakeConn()
     failing.volumes, failing.files, failing.fail = {f'ws-home-{AGENT}': SRC}, {IMG: 1 << 30}, ('resize2fs',)
     with pytest.raises(RuntimeError, match='Could not resize'):
         await svc.ensure_agent_shell(failing, agent, 'key1', 't')
-    assert f'sudo -n truncate -s {1 << 30} {IMG}' in failing.commands  # rolled back
+    assert f'sudo -n truncate -s {1 << 30} {IMG}' not in failing.commands  # never truncate once resize2fs started
 
 
 def test_login_script_links_heals_and_never_touches_configs(tmp_path):

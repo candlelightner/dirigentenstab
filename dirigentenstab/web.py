@@ -374,6 +374,16 @@ def main():
     app.on_startup(start_shell_tunnel)
     app.on_shutdown(service.shell_tunnel.stop)
     app.on_startup(lambda: setattr(auth, 'keepalive_task', asyncio.create_task(auth.keepalive_periodically())))
+
+    async def shutdown():
+        tasks = [t for t in (getattr(service, 'reconciler', None), getattr(auth, 'keepalive_task', None)) if t]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        service.close_all_terminal_sessions()
+    app.on_shutdown(shutdown)
     tls = {}
     if os.getenv('APP_TLS_CERT') or os.getenv('APP_TLS_KEY'):
         tls = {'ssl_certfile': os.environ['APP_TLS_CERT'], 'ssl_keyfile': os.environ['APP_TLS_KEY']}

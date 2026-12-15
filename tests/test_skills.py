@@ -361,3 +361,26 @@ async def test_generic_removal_request_cannot_bypass_skill_visibility(env):
         await e.service.request_escalation('child', 'Remove hidden skill', 'Obsolete', 'removeSkill', snapshot,
                                           conversation_id='conversation', run_id='run', call_id='bypass')
     assert not e.store.all('SELECT * FROM escalation_requests')
+
+
+async def test_globally_approved_skills_stay_visible_to_domain_admins_and_survive_creator_revocation(env):
+    e = env
+    skill = await create(e)
+    await e.service.approve_skill_global(e.owner, skill['id'], 1)
+    e.store.execute("UPDATE agents SET enabled=0 WHERE id='creator'")
+    domain_admin = {'userid': 'sub-admin', 'account': 'sub', 'domainid': 'sibling-domain', 'type': 2, '_session': 'sub'}
+    original_authorize = e.service.authorize
+
+    async def scoped_authorize(identity, agent_id, **kwargs):
+        if identity.get('type') == 2 and agent_id != 'sibling':
+            raise PermissionError('Agent outside your CloudStack domain')
+        return await original_authorize(identity, agent_id, **kwargs)
+
+    e.service.authorize = scoped_authorize
+    visible_to_admin = await e.service.list_skills(domain_admin)
+    assert [s['id'] for s in visible_to_admin] == [skill['id']]
+    assert visible_to_admin[0]['can_edit'] is False and visible_to_admin[0]['global_shared'] is True
+    assert (await e.service.get_skill(domain_admin, skill['id']))['text'] == '@literal full text secret'
+    visible_to_sibling = await e.service.list_skills(e.sibling)
+    assert [s['id'] for s in visible_to_sibling] == [skill['id']]
+    assert visible_to_sibling[0]['can_edit'] is False

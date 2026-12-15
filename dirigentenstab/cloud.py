@@ -14,11 +14,12 @@ from uuid import UUID
 
 
 class CloudError(RuntimeError):
-    def __init__(self, message, *, rejected=False, operation_id=None, public_detail=None):
+    def __init__(self, message, *, rejected=False, operation_id=None, public_detail=None, job_id=None):
         super().__init__(message)
         self.rejected = rejected
         self.operation_id = operation_id
         self.public_detail = public_detail
+        self.job_id = job_id
 
 
 AUTH_PARAMS = frozenset({'apikey', 'secretkey', 'signature', 'signatureversion', 'sessionkey',
@@ -110,7 +111,7 @@ async def wait_for_job(call, result, detail_for):
                 job = await call('queryAsyncJobResult', {'jobid': job_id})
             except (CloudError, PermissionError):
                 raise CloudError(f'CloudStack job status unavailable; job ID {job_id}. '
-                                 'Check status before retrying') from None
+                                 'Check status before retrying', job_id=job_id) from None
             if job.get('jobstatus') == 1:
                 return job.get('jobresult', {})
             if job.get('jobstatus') == 2:
@@ -119,9 +120,10 @@ async def wait_for_job(call, result, detail_for):
                     failure = {}
                 detail = detail_for(failure.get('errortext', 'Native operation rejected'))
                 raise CloudError(f"CloudStack asynchronous operation failed ({failure.get('errorcode', 'unknown')}): "
-                                 f'{detail}; job ID {job_id}', public_detail=f'{detail}; job ID {job_id}'[:500])
+                                 f'{detail}; job ID {job_id}', public_detail=f'{detail}; job ID {job_id}'[:500],
+                                 job_id=job_id)
             await asyncio.sleep(2)
-        raise CloudError(f'CloudStack job remains pending; job ID {job_id}. Check status before retrying')
+        raise CloudError(f'CloudStack job remains pending; job ID {job_id}. Check status before retrying', job_id=job_id)
     return result
 
 
