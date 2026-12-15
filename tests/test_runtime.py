@@ -2139,11 +2139,11 @@ async def test_compaction_blocks_only_running_mutations_and_allows_compaction_wi
     service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
                           (cid, 'parent', 'human', 'T', 1, service.store.seal([])))
     old_history = [
-        ModelRequest(parts=[UserPromptPart('Old request ' * 1200)]),
-        ModelResponse(parts=[TextPart('Old answer ' * 1200)]),
         ModelRequest(parts=[UserPromptPart('Run ssh')]),
         ModelResponse(parts=[ToolCallPart('run_vm_command', {'vm_id': 'vm-1', 'command': 'touch /tmp/x'}, tool_call_id='ssh-1')]),
         ModelRequest(parts=[ToolReturnPart('run_vm_command', {'error': 'interrupted'}, tool_call_id='ssh-1')]),
+        ModelRequest(parts=[UserPromptPart('Old request ' * 1200)]),
+        ModelResponse(parts=[TextPart('Old answer ' * 1200)]),
     ]
     service.store.execute('UPDATE conversations SET messages=? WHERE id=?',
                           (service.store.seal(json.loads(ModelMessagesTypeAdapter.dump_json(old_history))), cid))
@@ -2276,3 +2276,42 @@ async def test_send_now_reserves_queued_item_and_accept_failure_keeps_active_run
     monkeypatch.setattr(manager, '_accept', original_accept)
     release.set()
     await asyncio.wait_for(manager.active[first['operation_id']], 2)
+
+
+async def test_cancelled_pause_agents_does_not_leak_configuring_context_into_relaunch(service, monkeypatch):
+    import asyncio
+    from dirigentenstab.service import _CONFIGURING, Service
+    manager = runtime.Runtime(service)
+    entered, in_pause_cleanup, release_cleanup = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    observed_contexts = []
+
+    async def model(messages, info):
+        observed_contexts.append(_CONFIGURING.get())
+        if len(observed_contexts) == 1:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                in_pause_cleanup.set()
+                await release_cleanup.wait()
+        yield 'Resumed cleanly'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *a: FunctionModel(stream_function=model))
+    await manager.submit({'userid': 'human'}, 'parent', None, 'Running')
+    await asyncio.wait_for(entered.wait(), 2)
+
+    async def do_config():
+        async with Service.configuration_change(service, ['parent']):
+            pass
+
+    cfg = asyncio.create_task(do_config())
+    await asyncio.wait_for(in_pause_cleanup.wait(), 2)
+    cfg.cancel()
+    release_cleanup.set()
+    with pytest.raises(asyncio.CancelledError):
+        await cfg
+    for _ in range(50):
+        if len(observed_contexts) >= 2:
+            break
+        await asyncio.sleep(0.02)
+    assert observed_contexts == [frozenset(), frozenset()]

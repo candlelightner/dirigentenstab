@@ -62,3 +62,32 @@ async def test_ttl_caches_and_swallows_failures():
 
     cache = Ttl()
     assert await cache.get('k', fetch) is None and await cache.get('k', fetch) is None and len(calls) == 1
+
+
+async def test_build_resources_handles_zero_domain_quota_without_crashing():
+    from types import SimpleNamespace
+    from nicegui import ui
+    from nicegui.testing.user_simulation import user_simulation
+    from dirigentenstab.web_resources import build_resources
+
+    async with user_simulation() as user:
+        @ui.page('/')
+        def page():
+            ctx = SimpleNamespace(
+                state={'agent': 'a1', 'data': {'domains': [{
+                    'id': 'd1', 'name': 'ZeroQuota', 'vmtotal': 0, 'vmlimit': 0,
+                    'primarystoragetotal': 5, 'primarystoragelimit': 0}]}},
+                agents={'a1': {'id': 'a1', 'domain_id': 'd1'}},
+                identity={'userid': 'u1', 'type': 2},
+                service=SimpleNamespace(platform_status=lambda: None),
+                actor=lambda: None,
+                client=ui.context.client,
+            )
+            build_resources(ctx)
+            next(iter(el for el in ui.context.client.elements.values() if isinstance(el, ui.expansion))).set_value(True)
+            ctx.refresh_resources()
+
+        await user.open('/')
+        await user.should_see('Domain ZeroQuota')
+        await user.should_see('VMs 0 of 0')
+        await user.should_see('Primary storage 5 GB of 0 GB')

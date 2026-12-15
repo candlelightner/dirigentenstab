@@ -15,6 +15,10 @@ from .web_mcp_export import keys_panel
 def setup_agent_dialogs(ctx):
     actor, agents, protect, runtime, service, state = ctx.actor, ctx.agents, ctx.protect, ctx.runtime, ctx.service, ctx.state
 
+    def safe_delete(element):
+        if not element.is_deleted:
+            element.delete()
+
     async def open_skill(skill_id=None):
         ctx.tree.props['selected'] = None
         ctx.tree.update()
@@ -25,6 +29,8 @@ def setup_agent_dialogs(ctx):
         }
         if not skill['creator_agent_id']:
             raise ValueError('Select an agent before creating a skill')
+        if ctx.client.is_deleted:
+            return
         editable = skill['can_edit']
         with ui.dialog() as skill_dialog, ui.card().classes('w-full max-w-2xl min-w-0 gap-3'):
             ui.label('Skill' if skill_id else 'New skill').classes('text-xl font-semibold')
@@ -55,7 +61,8 @@ def setup_agent_dialogs(ctx):
                     if skill_id:
                         await service.share_skill(await actor(), saved['id'], sharing.value or [])
                     await ctx.refresh()
-                    skill_dialog.close()
+                    if not skill_dialog.is_deleted:
+                        skill_dialog.close()
                     ui.notify('Skill saved', type='positive')
                 finally:
                     if not skill_dialog.is_deleted:
@@ -73,14 +80,16 @@ def setup_agent_dialogs(ctx):
                     async def approve():
                         await service.approve_skill_global(await actor(), skill_id, skill['revision'])
                         await ctx.refresh()
-                        approval_dialog.close()
-                        skill_dialog.close()
+                        if not approval_dialog.is_deleted:
+                            approval_dialog.close()
+                        if not skill_dialog.is_deleted:
+                            skill_dialog.close()
                         ui.notify('Skill shared globally', type='positive')
 
                     with ui.row():
                         ui.button('Approve', on_click=lambda: protect(approve))
                         ui.button('Cancel', on_click=approval_dialog.close).props('flat')
-                approval_dialog.on('hide', approval_dialog.delete)
+                approval_dialog.on('hide', lambda: safe_delete(approval_dialog))
                 approval_dialog.open()
 
             async def delete():
@@ -90,11 +99,12 @@ def setup_agent_dialogs(ctx):
                         ui.button('Delete', on_click=lambda: confirm_dialog.submit(True)).props('color=negative')
                         ui.button('Cancel', on_click=lambda: confirm_dialog.submit(False)).props('flat')
                 confirmed = await confirm_dialog
-                confirm_dialog.delete()
+                safe_delete(confirm_dialog)
                 if confirmed:
                     await service.delete_skill(await actor(), skill_id)
                     await ctx.refresh()
-                    skill_dialog.close()
+                    if not skill_dialog.is_deleted:
+                        skill_dialog.close()
                     ui.notify('Skill deleted', type='positive')
 
             with ui.row().classes('w-full items-center gap-2'):
@@ -114,7 +124,7 @@ def setup_agent_dialogs(ctx):
                 ui.button('Close', on_click=skill_dialog.close).props('flat')
         ctx.close_drawer()
         ctx.sync_url(skill_id)
-        skill_dialog.on('hide', lambda: (ctx.sync_url(), skill_dialog.delete()))
+        skill_dialog.on('hide', lambda: (ctx.sync_url(), safe_delete(skill_dialog)))
         skill_dialog.open()
     ctx.open_skill = open_skill
 
@@ -123,6 +133,8 @@ def setup_agent_dialogs(ctx):
 
         integration = MCP(service)
         configuration = await integration.configuration(await actor(), agent_id)
+        if ctx.client.is_deleted:
+            return
         servers = {server['id']: server for server in configuration['servers']}
         manage = configuration['can_manage_servers']
         with ui.dialog() as dialog, ui.card().classes('w-full max-w-xl gap-3'):
@@ -200,11 +212,11 @@ def setup_agent_dialogs(ctx):
                 try:
                     tools = await integration.discover(await actor(), agent_id, server_id)
                 except Exception as exc:
-                    if generation == request_generation and selected.value == server_id:
+                    if not dialog.is_deleted and generation == request_generation and selected.value == server_id:
                         error = diagnose(exc, agent_id=agent_id, tool='discover_mcp_tools')
                         discovery_status.set_text(str(error) + ' Refresh tools to retry. Your selections are preserved.')
                 else:
-                    if generation == request_generation and selected.value == server_id:
+                    if not dialog.is_deleted and generation == request_generation and selected.value == server_id:
                         remember()
                         catalogues[server_id] = {tool['name']: tool['description'] for tool in tools}
                         render(server_id)
@@ -212,11 +224,13 @@ def setup_agent_dialogs(ctx):
                         assignment_button.enable()
                         discovery_status.set_text(f'{len(tools)} tools available. Select tools to allow for this agent.')
                 finally:
-                    if generation == request_generation and selected.value == server_id:
+                    if not dialog.is_deleted and generation == request_generation and selected.value == server_id:
                         refresh_tools.enable()
 
             async def selection_changed():
                 await actor()
+                if dialog.is_deleted:
+                    return
                 remember()
                 load()
                 await discover()
@@ -235,8 +249,12 @@ def setup_agent_dialogs(ctx):
                 try:
                     server_id = await integration.save_server(
                         await actor(), *values[:3], server_id=previous or None, enabled=values[3])
+                    if dialog.is_deleted:
+                        return
                     token.set_value('')
                     updated = await integration.configuration(await actor(), agent_id)
+                    if dialog.is_deleted:
+                        return
                 except Exception:
                     if generation == save_generation and selected.value == previous and not dialog.is_deleted:
                         refresh_tools.set_enabled(bool(previous))
@@ -285,7 +303,7 @@ def setup_agent_dialogs(ctx):
             assignment_button.disable()
             ui.button('Close MCP tools', on_click=dialog.close).props('flat')
             load()
-        dialog.on('hide', dialog.delete)
+        dialog.on('hide', lambda: safe_delete(dialog))
         dialog.open()
         await discover()
 
@@ -294,6 +312,8 @@ def setup_agent_dialogs(ctx):
         current = await actor()
         agent = await service.authorize(current, state['agent'])
         provider_rows = await service.providers(current)
+        if ctx.client.is_deleted:
+            return
         options = {p['id']: p['name'] for p in provider_rows}
         default_models = {p['id']: p.get('default_model') for p in provider_rows}
         with ui.dialog() as dialog, ui.card().classes('w-full max-w-xl gap-4'):
@@ -350,7 +370,7 @@ def setup_agent_dialogs(ctx):
                     capabilities = (await runtime.thinking_capabilities(current, selected_provider, selected_model)
                                     if selected_provider else {'options': {'default': 'Model default'},
                                                               'source': 'Select a provider and model to discover thinking support.'})
-                    if (generation != thinking_generation or provider.value != selected_provider
+                    if (dialog.is_deleted or generation != thinking_generation or provider.value != selected_provider
                             or (model.value or '').strip() != selected_model):
                         return
                     options = capabilities['options']
@@ -362,13 +382,13 @@ def setup_agent_dialogs(ctx):
                     thinking.set_options(options, value=chosen)
                     thinking_source.set_text(source)
                 except Exception as exc:
-                    if generation == thinking_generation and provider.value == selected_provider and (model.value or '').strip() == selected_model:
+                    if not dialog.is_deleted and generation == thinking_generation and provider.value == selected_provider and (model.value or '').strip() == selected_model:
                         thinking_choice = 'default'
                         thinking.set_options({'default': 'Model default'}, value='default')
                         error = diagnose(exc, agent_id=agent['id'], tool='thinking_capabilities')
                         thinking_source.set_text(str(error) + ' Thinking support could not be verified; only Model default is available.')
                 finally:
-                    if generation == thinking_generation and provider.value == selected_provider and (model.value or '').strip() == selected_model:
+                    if not dialog.is_deleted and generation == thinking_generation and provider.value == selected_provider and (model.value or '').strip() == selected_model:
                         thinking.props(remove='loading')
                         thinking.enable()
                         save_button.enable()
@@ -411,7 +431,7 @@ def setup_agent_dialogs(ctx):
                     limits = (await runtime.context_limits(current, selected_provider, selected_model, override)
                               if selected_provider else {'usable_tokens': None,
                                                         'source': 'Select a conversation provider and model.'})
-                    if (generation != context_generation or provider.value != selected_provider
+                    if (dialog.is_deleted or generation != context_generation or provider.value != selected_provider
                             or (model.value or '').strip() != selected_model):
                         return
                     context_info = limits
@@ -422,7 +442,7 @@ def setup_agent_dialogs(ctx):
                     else:
                         context_source.set_text(limits['source'] + ' Enter a context window override before enabling automatic compaction.')
                 except Exception as exc:
-                    if generation == context_generation:
+                    if not dialog.is_deleted and generation == context_generation:
                         context_info = {'usable_tokens': None}
                         error = diagnose(exc, agent_id=agent['id'], tool='context_limits')
                         context_source.set_text(str(error) + ' Context limit unavailable; enter a manual override for automatic compaction.')
@@ -435,17 +455,17 @@ def setup_agent_dialogs(ctx):
                 compaction_model.props('loading')
                 try:
                     choices = await runtime.models(await actor(), selected_provider)
-                    if compaction_provider.value == selected_provider:
+                    if not dialog.is_deleted and compaction_provider.value == selected_provider:
                         selected_model = compaction_model.value
                         compaction_model.set_options(list(dict.fromkeys(([selected_model] if selected_model else []) + choices)),
                                                      value=selected_model)
                         compaction_model_status.set_text('Choose a model or enter a custom model ID.')
                 except Exception as exc:
-                    if compaction_provider.value == selected_provider:
+                    if not dialog.is_deleted and compaction_provider.value == selected_provider:
                         error = diagnose(exc, agent_id=agent['id'], tool='discover_compaction_models')
                         compaction_model_status.set_text(str(error) + ' Enter a compaction model ID manually.')
                 finally:
-                    if compaction_provider.value == selected_provider:
+                    if not dialog.is_deleted and compaction_provider.value == selected_provider:
                         compaction_model.props(remove='loading')
 
             model.on_value_change(lambda: None if suppress_model_change else protect(load_context))
@@ -462,7 +482,7 @@ def setup_agent_dialogs(ctx):
                 model_status.set_text('Loading models…')
                 try:
                     choices = await runtime.models(await actor(), selected_provider) if selected_provider else []
-                    if provider.value != selected_provider:
+                    if dialog.is_deleted or provider.value != selected_provider:
                         return
                     # A model equal to the previous provider's default is not a custom choice: follow the provider.
                     selected_model = model.value
@@ -478,21 +498,23 @@ def setup_agent_dialogs(ctx):
                     model_status.set_text(f'{len(choices)} models available. Custom IDs can be entered.' if choices
                                           else 'No models discovered. Enter a custom Model ID and press Enter.')
                 except Exception as exc:
-                    if provider.value == selected_provider:
+                    if not dialog.is_deleted and provider.value == selected_provider:
                         error = diagnose(exc, agent_id=agent['id'], tool='discover_models')
                         unsupported = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {404, 405, 501}
                         model_status.set_text(('This provider does not support model discovery.' if unsupported else str(error))
                                               + ' Enter a custom Model ID and press Enter.')
                 finally:
-                    if provider.value == selected_provider:
+                    if not dialog.is_deleted and provider.value == selected_provider:
                         model.props(remove='loading')
 
             async def provider_changed():
                 selected_provider = provider.value
                 await load_models()
-                if provider.value != selected_provider:
+                if dialog.is_deleted or provider.value != selected_provider:
                     return
                 await load_thinking()
+                if dialog.is_deleted or provider.value != selected_provider:
+                    return
                 await load_context()
 
             provider.on_value_change(lambda: protect(provider_changed))
@@ -537,11 +559,13 @@ def setup_agent_dialogs(ctx):
                     gpu = await service.gpu_agent_settings(await actor(), agent['id'])
                 except Exception as exc:
                     gpu = None
+                    if dialog.is_deleted:
+                        return
                     gpu_box.clear()
                     with gpu_box:
                         ui.label(str(diagnose(exc, agent_id=agent['id'], tool='gpu_agent_settings'))).classes('text-sm')
                 gpu_loading = False
-                if not gpu:
+                if not gpu or dialog.is_deleted:
                     return
                 gpu_box.clear()
                 with gpu_box:
@@ -580,7 +604,11 @@ def setup_agent_dialogs(ctx):
                         btn.disable()
                         try:
                             await service.gpu_admin(await actor(), 'release', uuid=uuid)
+                            if dialog.is_deleted or btn.is_deleted:
+                                return
                             gpu.update(await service.gpu_agent_settings(await actor(), agent['id']))
+                            if dialog.is_deleted or btn.is_deleted:
+                                return
                             free_device.set_options(gpu['free'], value=None)
                             render_owned()
                             ui.notify('GPU released; it is now free and unassigned.', type='positive')
@@ -595,7 +623,11 @@ def setup_agent_dialogs(ctx):
                         claim_button.disable()
                         try:
                             await service.gpu_admin(await actor(), 'claim', domain_id=agent['domain_id'], uuid=free_device.value)
+                            if dialog.is_deleted:
+                                return
                             gpu.update(await service.gpu_agent_settings(await actor(), agent['id']))
+                            if dialog.is_deleted:
+                                return
                             free_device.set_options(gpu['free'], value=None)
                             render_owned()
                             ui.notify('GPU assigned to this agent.', type='positive')
@@ -620,7 +652,8 @@ def setup_agent_dialogs(ctx):
                                 result = await service.gpu_admin(await actor(), 'offering', domain_id=agent['domain_id'],
                                                                  profile=offering_profile.value, cpus=cpus,
                                                                  memory=memory, root_disk=root_disk)
-                                ui.notify('Authorized native GPU offering: ' + result['offering_id'], type='positive')
+                                if not dialog.is_deleted:
+                                    ui.notify('Authorized native GPU offering: ' + result['offering_id'], type='positive')
                             finally:
                                 if not dialog.is_deleted:
                                     offering_button.enable()
@@ -632,6 +665,8 @@ def setup_agent_dialogs(ctx):
                         if new == policy:
                             return True
                         plan = await service.gpu_policy_plan(await actor(), agent['id'], new)
+                        if dialog.is_deleted:
+                            return False
                         if plan['changes']:
                             with ui.dialog() as confirm_dialog, ui.card().classes('w-full max-w-xl min-w-0'):
                                 ui.label('Widen ancestor GPU policies?').classes('text-lg font-semibold')
@@ -641,8 +676,8 @@ def setup_agent_dialogs(ctx):
                                     ui.button('Widen and save', on_click=lambda: confirm_dialog.submit(True))
                                     ui.button('Cancel', on_click=lambda: confirm_dialog.submit(False)).props('flat')
                             confirmed = await confirm_dialog
-                            confirm_dialog.delete()
-                            if not confirmed:
+                            safe_delete(confirm_dialog)
+                            if not confirmed or dialog.is_deleted:
                                 return False
                         await service.gpu_apply_policy(await actor(), plan)
                         return True
@@ -678,7 +713,11 @@ def setup_agent_dialogs(ctx):
                         shell_save()
                     if gpu_save and not await gpu_save():
                         return
+                    if dialog.is_deleted:
+                        return
                     save_actor = await actor()
+                    if dialog.is_deleted:
+                        return
                     if shell_save:
                         shell_save(save_actor)
                     await service.update_agent(save_actor, agent['id'], provider.value,
@@ -690,7 +729,8 @@ def setup_agent_dialogs(ctx):
                     if selected_conversation:
                         await ctx.render_history(await runtime.restore(await actor(), selected_conversation))
                         ctx.prompt.set_value(selected_draft)
-                    dialog.close()
+                    if not dialog.is_deleted:
+                        dialog.close()
                 finally:
                     if not dialog.is_deleted and thinking.enabled:
                         save_button.enable()
@@ -706,11 +746,12 @@ def setup_agent_dialogs(ctx):
                         ui.button('Revoke access', on_click=lambda: confirm_dialog.submit(True), color='negative')
                         ui.button('Cancel', on_click=lambda: confirm_dialog.submit(False)).props('flat')
                 confirmed = await confirm_dialog
-                confirm_dialog.delete()
+                safe_delete(confirm_dialog)
                 if not confirmed:
                     return
                 await service.revoke_agent(await actor(), agent['id'])
-                dialog.close()
+                if not dialog.is_deleted:
+                    dialog.close()
                 if state.get('terminal_agent'):
                     ctx.leave_agent_terminal()
                 state.update(agent=None, conversation=None, readonly=False, busy=False, active_operation=None, imported=False)
@@ -742,7 +783,7 @@ def setup_agent_dialogs(ctx):
                 ui.button('Cancel', on_click=dialog.close).props('flat')
                 save_button = ui.button('Save', on_click=lambda: protect(save))
                 save_button.disable()
-        dialog.on('hide', dialog.delete)
+        dialog.on('hide', lambda: safe_delete(dialog))
         dialog.open()
     ctx.configure_agent = configure_agent
 
@@ -780,15 +821,17 @@ def setup_agent_dialogs(ctx):
                 finally:
                     if generation == view['generation'] and not dialog.is_deleted:
                         more.enable()
-            await load()
-        dialog.on('hide', dialog.delete)
+        dialog.on('hide', lambda: safe_delete(dialog))
         dialog.open()
+        await load()
     ctx.activity_dialog = activity_dialog
 
     async def subgroup_dialog():
         ctx.details_menu.close()
         current = await actor()
         parent = await service.authorize(current, state['agent'])
+        if ctx.client.is_deleted:
+            return
         with ui.dialog() as dialog, ui.card().classes('w-full max-w-xl gap-4'):
             ui.label('Create subgroup under ' + parent['name']).classes('text-xl font-semibold')
             name = ui.input('Name').props('autofocus maxlength=64').classes('w-full')
@@ -803,10 +846,13 @@ def setup_agent_dialogs(ctx):
                 result_label.set_text('Provisioning CloudStack identity…')
                 try:
                     await service.authorize(await actor(), parent['id'])
+                    if dialog.is_deleted:
+                        return
                     child = await service.create_subgroup(parent['id'], (name.value or '').strip(),
                                                           (model.value or '').strip() or None,
                                                           instructions.value or None)
-                    dialog.close()
+                    if not dialog.is_deleted:
+                        dialog.close()
                     await ctx.refresh()
                     await ctx.show_agent(child['id'])
                 finally:
@@ -818,6 +864,6 @@ def setup_agent_dialogs(ctx):
             with ui.row().classes('w-full justify-end'):
                 ui.button('Cancel', on_click=dialog.close).props('flat')
                 create_button = ui.button('Create subgroup', on_click=lambda: protect(create))
-        dialog.on('hide', dialog.delete)
+        dialog.on('hide', lambda: safe_delete(dialog))
         dialog.open()
     ctx.subgroup_dialog = subgroup_dialog

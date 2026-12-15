@@ -1999,3 +1999,45 @@ async def test_cross_process_inflight_deploy_is_protected_across_service_instanc
     await task
     assert store.one('SELECT phase FROM vm_deployments WHERE id=?', (op['id'],))['phase'] == 'complete'
     assert store.one('SELECT 1 FROM inflight_deploys WHERE id=?', (op['id'],)) is None
+
+
+async def test_deploy_managed_lease_renewal_survives_transient_lock_and_never_masks_bound_vm(store, monkeypatch, caplog):
+    import sqlite3
+    from dirigentenstab import service as svc_mod
+    add_parent(store)
+    service, cloud = _named_deploy_cloud(store)
+    raw = cloud.raw
+    lease_ticks = 0
+    two_ticks = asyncio.Event()
+    original_sleep = asyncio.sleep
+    original_execute = store.execute
+
+    async def fast_sleep(delay, *args, **kwargs):
+        if delay == 30:
+            await original_sleep(0.01)
+            return
+        await original_sleep(delay, *args, **kwargs)
+
+    def flaky_execute(sql, params=()):
+        nonlocal lease_ticks
+        if sql.startswith('UPDATE inflight_deploys SET expires='):
+            lease_ticks += 1
+            if lease_ticks == 1:
+                raise sqlite3.OperationalError('database is locked')
+            two_ticks.set()
+        return original_execute(sql, params)
+
+    async def slow_deploy(command, request):
+        if command == 'deployVirtualMachine':
+            await asyncio.wait_for(two_ticks.wait(), 2)
+        return await raw(command, request)
+
+    monkeypatch.setattr(svc_mod.asyncio, 'sleep', fast_sleep)
+    monkeypatch.setattr(store, 'execute', flaky_execute)
+    cloud.raw = slow_deploy
+    with caplog.at_level('WARNING'):
+        result = await service.execute('parent', 'deployVirtualMachine',
+                                       {'serviceofferingid': OFFER, 'name': 'lease-vm'}, managed=True)
+    assert result['virtualmachine'][0]['name'] == 'lease-vm'
+    assert lease_ticks >= 2
+    assert 'Failed to renew deploy lease' in caplog.text

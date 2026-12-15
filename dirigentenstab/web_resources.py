@@ -102,10 +102,10 @@ def build_resources(ctx):
             if domain:
                 ui.label(f"Domain {domain['name']}").classes('text-xs font-semibold mt-1')
                 for label, used, limit, pct in domain_usage(domain):
-                    if limit:
+                    if limit and pct is not None:
                         bar(label, pct, None, f'{used} of {limit}')
                     else:
-                        ui.label(f'{label} {used}').classes('text-xs')
+                        ui.label(f'{label} {used}' + (f' of {limit}' if limit else '')).classes('text-xs')
 
     def platform_section(status):
         now = time.time()

@@ -432,12 +432,13 @@ def setup_chat(ctx):
                 'whitespace-pre-wrap font-mono text-xs break-all')
 
     def show_image(url):
-        with ui.dialog() as dialog, ui.card().style('width:900px;max-width:90vw'):
-            ui.element('img').props(f'src="{url}" alt="Image"').classes('chat-image-large w-full')
-            with ui.row().classes('w-full justify-end'):
-                ui.button('Close', on_click=dialog.close).props('flat')
-        dialog.on('hide', dialog.delete)
-        dialog.open()
+        with client:
+            with ui.dialog() as dialog, ui.card().style('width:900px;max-width:90vw'):
+                ui.element('img').props(f'src="{url}" alt="Image"').classes('chat-image-large w-full')
+                with ui.row().classes('w-full justify-end'):
+                    ui.button('Close', on_click=dialog.close).props('flat')
+            dialog.on('hide', lambda: not dialog.is_deleted and dialog.delete())
+            dialog.open()
 
     def edit(text):
         # Fill the composer; the input event lets the draft saver store it like typed text.
@@ -576,7 +577,7 @@ def setup_chat(ctx):
             current = await actor()
             agent = await service.authorize(current, agent_id)
         finally:
-            ctx.prompt.enable()
+            sync_composer()
         ctx.prompt.set_value(state['drafts'].get((agent_id, None), ''))
         state.update(agent=agent_id, conversation=None, imported=False, readonly=False, active_operation=None, busy=False, indicator='Thinking…', activity_token=None)
         ctx.sync_url()
@@ -879,7 +880,8 @@ def setup_chat(ctx):
                 ui.button('Cancel', on_click=lambda: dialog.submit(False)).props('flat')
                 ui.button('Delete', color='negative', on_click=lambda: dialog.submit(True)).mark('confirm_delete')
         confirmed = await dialog
-        dialog.delete()
+        if not dialog.is_deleted:
+            dialog.delete()
         if not confirmed:
             return
         ctx.run_details_menu.close()
@@ -906,7 +908,8 @@ def setup_chat(ctx):
                 ui.button('Cancel', on_click=lambda: dialog.submit(None)).props('flat')
                 ui.button('Rename', on_click=lambda: dialog.submit(field.value)).mark('confirm_rename')
         new_title = await dialog
-        dialog.delete()
+        if not dialog.is_deleted:
+            dialog.delete()
         if new_title is None:
             return
         ctx.run_details_menu.close()
@@ -958,7 +961,8 @@ def setup_chat(ctx):
                 ui.button('Close', on_click=lambda: dialog.submit(None)).props('flat')
                 search_btn = ui.button('Search', on_click=lambda: protect(run)).mark('run_search')
         picked = await dialog
-        dialog.delete()
+        if not dialog.is_deleted:
+            dialog.delete()
         if picked:
             ctx.history_select.set_value(picked)
 

@@ -778,7 +778,10 @@ class Service:
         async def keep_lease():
             while True:
                 await asyncio.sleep(30)
-                self.store.execute('UPDATE inflight_deploys SET expires=? WHERE id=?', (time.time() + 120, op_id))
+                try:
+                    self.store.execute('UPDATE inflight_deploys SET expires=? WHERE id=?', (time.time() + 120, op_id))
+                except Exception as exc:
+                    logging.getLogger(__name__).warning('Failed to renew deploy lease for %s: %s', op_id, exc)
 
         lease = asyncio.create_task(keep_lease())
         try:
@@ -830,7 +833,7 @@ class Service:
             lease.cancel()
             self._inflight_deploys.discard(op_id)
             self.store.execute('DELETE FROM inflight_deploys WHERE id=?', (op_id,))
-            with suppress(asyncio.CancelledError):
+            with suppress(asyncio.CancelledError, Exception):
                 await lease
 
     async def _create_private_template(self, agent, cloud, params):
@@ -1186,16 +1189,18 @@ class Service:
     async def configuration_change(self, agent_ids):
         runtime = getattr(self, 'runtime', None)
         new_ids = set(agent_ids) - _CONFIGURING.get()
-        token = _CONFIGURING.set(_CONFIGURING.get() | new_ids)
+        token = None
         paused = False
         try:
             if runtime and new_ids:
                 await runtime.pause_agents(new_ids)
                 paused = True
+            token = _CONFIGURING.set(_CONFIGURING.get() | new_ids)
             yield
         finally:
             # Resumed tasks must inherit the cleared transition context.
-            _CONFIGURING.reset(token)
+            if token is not None:
+                _CONFIGURING.reset(token)
             if paused:
                 await runtime.resume_agents(new_ids)
 
@@ -2047,19 +2052,21 @@ class Service:
             if have < gib << 30 or resize_pending:  # grow only, offline
                 progress('Growing home…')
                 await unmount(mnt)
+                await host('touch', marker, what='Could not record home resize state')
                 resizing = False
                 try:
                     if have < gib << 30:
                         await host('truncate', '-s', size, img, what='Could not grow the home image')
                     if (await docker('e2fsck', '-fy', img, run=True)).returncode > 1:
                         raise RuntimeError('Home filesystem check failed')
-                    await host('touch', marker, what='Could not record home resize state')
                     resizing = True
                     await host('resize2fs', img, what='Could not resize the home filesystem')
                     await host('rm', '-f', marker, what='Could not clear home resize state')
                 except BaseException:
                     if not resizing and have < gib << 30:
-                        await docker('truncate', '-s', str(have), img, run=True)
+                        with suppress(Exception):
+                            if (await docker('truncate', '-s', str(have), img, run=True)).returncode == 0 and not resize_pending:
+                                await docker('rm', '-f', marker, run=True)
                     raise
             await mount(img, mnt, True)  # also after a host reboot that dropped the mount
             if device == mnt:  # first layout bound the filesystem root itself

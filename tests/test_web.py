@@ -1385,10 +1385,14 @@ async def test_readonly_mcp_log_guards_actions_and_resets_state_and_queue_on_swi
             return {'userid': 'owner', 'username': 'owner', 'domainid': 'd1', 'type': 1, 'csrf': 'csrf'}
 
     class Service(AgentCapabilities):
+        fail_a2 = False
+
         async def hierarchy(self, current):
             return {'domains': [{'id': 'd1', 'name': 'D1'}, {'id': 'd2', 'name': 'D2'}], 'agents': [a1, a2]}
 
         async def authorize(self, current, agent_id):
+            if self.fail_a2 and agent_id == 'a2':
+                raise PermissionError('denied')
             return a1 if agent_id == 'a1' else a2
 
         async def providers(self, current):
@@ -1421,8 +1425,9 @@ async def test_readonly_mcp_log_guards_actions_and_resets_state_and_queue_on_swi
             return {'conversation_id': cid or 'new', 'operation_id': 'op', 'status': 'completed'}
 
     runtime = Runtime()
+    service = Service()
     async with user_simulation() as user:
-        build_ui(Service(), Auth(), runtime)
+        build_ui(service, Auth(), runtime)
         user.http_client.cookies.set('ds_session', 'session')
         await user.open('/')
         await user.should_see('Stale queued')
@@ -1463,6 +1468,16 @@ async def test_readonly_mcp_log_guards_actions_and_resets_state_and_queue_on_swi
         await user.should_see('Beta')
         await asyncio.sleep(0.05)
         assert prompt.enabled
+        # Failed agent switch while on MCP log must leave composer disabled.
+        user.find('hierarchy').trigger('update:selected', 'agent:a1')
+        await user.should_see('Alpha')
+        selector.set_value('c-mcp')
+        await user.should_see('Done')
+        assert not prompt.enabled
+        service.fail_a2 = True
+        user.find('hierarchy').trigger('update:selected', 'agent:a2')
+        await asyncio.sleep(0.05)
+        assert not prompt.enabled
 
 
 async def test_vm_mode_reload_skips_ssh_and_files_guards_disconnect_and_quotes(tmp_path):
@@ -1491,7 +1506,8 @@ async def test_vm_mode_reload_skips_ssh_and_files_guards_disconnect_and_quotes(t
 
         async def readdir(self, path):
             attrs = SimpleNamespace(permissions=0o100644, size=12, mtime=0)
-            return [SimpleNamespace(filename='bad"quote.txt', attrs=attrs)]
+            return [SimpleNamespace(filename='bad"quote.txt', attrs=attrs),
+                    SimpleNamespace(filename='🔥.png', attrs=attrs)]
 
     class FakeConn:
         def close(self):
@@ -1528,12 +1544,15 @@ async def test_vm_mode_reload_skips_ssh_and_files_guards_disconnect_and_quotes(t
         user.http_client.cookies.set('ds_session', 'session')
         await user.open('/?vm=vm-1&mode=files')
         await user.should_see('bad"quote.txt')
+        await user.should_see('🔥.png')
         await user.should_see('12 B')
         await user.should_not_see('12 B ·')
         assert not ssh_calls
         assert not next(iter(user.find('files_up').elements)).enabled
-        dl = next(el for el in user.find(kind=ui.button).elements if el.props.get('icon') == 'download')
-        assert dl.props['aria-label'] == 'Download bad"quote.txt'
+        import orjson
+        dls = [el for el in user.find(kind=ui.button).elements if el.props.get('icon') == 'download']
+        assert sorted(el.props['aria-label'] for el in dls) == ['Download bad"quote.txt', 'Download 🔥.png']
+        assert all(b'\\ud83d' not in orjson.dumps(el.props) for el in dls)
         user.find('terminal_disconnect').click()
         await user.should_see('Disconnected')
         user.find('files_path').trigger('keydown.enter')
@@ -1870,6 +1889,7 @@ async def test_resources_skips_hidden_metrics_renders_cached_first_and_clears_mc
         build_ui(Service(), Auth(), Runtime())
         user.http_client.cookies.set('ds_session', 'session')
         await user.open('/')
+        initial_dialogs = {el.id for el in user.client.elements.values() if isinstance(el, ui.dialog)}
         user.find('hierarchy').trigger('update:selected', 'agent:a1')
         await user.should_see('Configure')
         panel = next(iter(user.find('resources_panel').elements))
@@ -1908,8 +1928,140 @@ async def test_resources_skips_hidden_metrics_renders_cached_first_and_clears_mc
         user.find('MCP server').trigger('update:modelValue', {'value': 2})
         await user.should_not_see('Server saved. Select tools to enable access for this agent.')
         # Dynamic dialogs delete themselves when Quasar emits 'hide'.
-        from nicegui.testing.user_interaction import UserInteraction
-        for d in [el for el in list(user.client.elements.values()) if isinstance(el, ui.dialog) and el.id > 200]:
+        dynamic_dialogs = [el for el in list(user.client.elements.values())
+                           if isinstance(el, ui.dialog) and el.id not in initial_dialogs]
+        assert dynamic_dialogs
+        for d in dynamic_dialogs:
             UserInteraction(user, {d}, ui.dialog).trigger('hide')
             await asyncio.sleep(0.01)
             assert d.is_deleted
+
+
+async def test_closing_dialog_mid_async_load_and_image_lightbox_survives_transcript_clear():
+    from types import SimpleNamespace
+    from nicegui.testing.user_interaction import UserInteraction
+
+    identity = {'userid': 'owner', 'username': 'owner', 'domainid': 'd1', 'type': 1, 'csrf': 'csrf'}
+    agent = {'id': 'a1', 'name': 'Alpha', 'domain_id': 'd1', 'account_id': 'acc1', 'is_main': True, 'provider_id': 'p1', 'model': 'm1'}
+    activity_entered, activity_release = asyncio.Event(), asyncio.Event()
+    models_entered, models_release = asyncio.Event(), asyncio.Event()
+    fail_activity = False
+
+    class Auth:
+        async def identity(self, token, renew=True):
+            return identity
+
+    class Service(AgentCapabilities):
+        settings = SimpleNamespace(gpu_helper_socket='')
+
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'd1', 'name': 'D1'}], 'agents': [agent]}
+
+        async def authorize(self, current, agent_id):
+            return agent
+
+        async def providers(self, current):
+            return [{'id': 'p1', 'name': 'P1', 'default_model': 'm1'}]
+
+        async def owner_ssh_key_access(self, ag):
+            return {'allowed': True, 'selected': False}
+
+        async def escalation_access(self, ag):
+            return {'allowed': True, 'selected': False}
+
+        async def provider_configuration(self, current, aid):
+            return {'allowed': None, 'selected': []}
+
+        async def secret_configuration(self, current, ag):
+            return {'names': [], 'selected': []}
+
+        async def shell_image_view(self, ag):
+            return {'source': 'default', 'from': None, 'spec': {}, 'pending': []}
+
+        async def list_escalation_requests(self, current):
+            return []
+
+        async def activity(self, current, agent_id, level, limit):
+            if fail_activity:
+                raise RuntimeError('activity boom')
+            activity_entered.set()
+            await activity_release.wait()
+            return ([{'time': 1, 'source': 'CS', 'level': 'INFO', 'text': 'event'}], False)
+
+    class Runtime:
+        queue = staticmethod(lambda cid: [])
+        queued = set()
+
+        async def conversations(self, current, agent_id):
+            return [{'id': 'c1', 'title': 'With Image', 'pinned': 0, 'activity': 1}]
+
+        async def restore(self, current, cid):
+            return {'id': cid, 'agent_id': 'a1', 'messages': [
+                {'parts': [{'part_kind': 'user-prompt', 'content': [{'kind': 'binary', 'media_type': 'image/png', 'data': 'AAAA'}]}]},
+            ], 'runs': []}
+
+        async def models(self, current, pid):
+            models_entered.set()
+            await models_release.wait()
+            return ['m1', 'm2']
+
+        async def thinking_capabilities(self, current, pid, mid):
+            return {'options': {'default': 'Model default'}, 'source': 'default'}
+
+        async def context_limits(self, current, pid, mid, override):
+            return {'usable_tokens': 1000, 'context_window': 1200, 'response_reserve': 200, 'source': 'default'}
+
+    async with user_simulation() as user:
+        build_ui(Service(), Auth(), Runtime())
+        user.http_client.cookies.set('ds_session', 'session')
+        await user.open('/')
+        initial_dialogs = {el.id for el in user.client.elements.values() if isinstance(el, ui.dialog)}
+        # 1. Close Activity dialog while initial load is in flight, then release loader.
+        act_btn = next(el for el in user.client.elements.values()
+                       if isinstance(el, ui.button) and el.props.get('aria-label') == 'Activity')
+        UserInteraction(user, {act_btn}, ui.button).click()
+        await asyncio.wait_for(activity_entered.wait(), 2)
+        act_dlg = next(el for el in user.client.elements.values() if isinstance(el, ui.dialog) and el.id not in initial_dialogs)
+        UserInteraction(user, {act_dlg}, ui.dialog).trigger('hide')
+        await asyncio.sleep(0.01)
+        assert act_dlg.is_deleted
+        activity_release.set()
+        await asyncio.sleep(0.02)
+        assert not [el for el in user.client.elements.values() if isinstance(el, ui.dialog) and el.id not in initial_dialogs]
+
+        # 2. Failed initial activity load still opens and attaches hide handler so closing cleans up.
+        fail_activity = True
+        UserInteraction(user, {act_btn}, ui.button).click()
+        await user.should_see('activity boom')
+        err_dlg = next(el for el in user.client.elements.values() if isinstance(el, ui.dialog) and el.id not in initial_dialogs)
+        UserInteraction(user, {err_dlg}, ui.dialog).trigger('hide')
+        await asyncio.sleep(0.01)
+        assert err_dlg.is_deleted
+
+        # 3. Close Configure dialog while async model loader is in flight.
+        user.find('Configure').click()
+        await asyncio.wait_for(models_entered.wait(), 2)
+        cfg_dlg = next(el for el in user.client.elements.values() if isinstance(el, ui.dialog) and el.id not in initial_dialogs)
+        UserInteraction(user, {cfg_dlg}, ui.dialog).trigger('hide')
+        await asyncio.sleep(0.01)
+        assert cfg_dlg.is_deleted
+        models_release.set()
+        await asyncio.sleep(0.02)
+        assert not [el for el in user.client.elements.values() if isinstance(el, ui.dialog) and el.id not in initial_dialogs]
+
+        # 4. Image lightbox dialog is parented to client, surviving transcript.clear().
+        selector = next(iter(user.find(kind=ui.select, content='Conversation').elements))
+        selector.set_value('c1')
+        await asyncio.sleep(0.05)
+        thumb = next(el for el in user.client.elements.values() if el.tag == 'img' and 'chat-image' in el.classes)
+        UserInteraction(user, {thumb}, ui.element).click()
+        await asyncio.sleep(0.02)
+        lightbox = next(el for el in user.client.elements.values() if isinstance(el, ui.dialog) and el.id not in initial_dialogs)
+        transcript = next(el for el in user.client.elements.values() if 'messages' in el.classes)
+        transcript.clear()
+        assert not lightbox.is_deleted
+        # Double-hide is safe and does not raise ValueError.
+        UserInteraction(user, {lightbox}, ui.dialog).trigger('hide')
+        UserInteraction(user, {lightbox}, ui.dialog).trigger('hide')
+        await asyncio.sleep(0.01)
+        assert lightbox.is_deleted

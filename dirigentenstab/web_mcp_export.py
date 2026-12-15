@@ -33,10 +33,13 @@ def keys_panel(ctx, agent_id=None):
 
         async def revoke(key_id):
             await mcp_export.revoke_key(service, await actor(), key_id)
-            await load()
+            if not rows.is_deleted:
+                await load()
 
         async def load():
             keys = await mcp_export.list_keys(service, await actor(), agent_id)
+            if rows.is_deleted:
+                return
             rows.clear()
             with rows:
                 for key in keys:
@@ -53,8 +56,12 @@ def keys_panel(ctx, agent_id=None):
             create_button.disable()
             try:
                 token = await mcp_export.create_key(service, await actor(), agent_id, label.value or '')
+                if rows.is_deleted:
+                    return
                 label.set_value('')
                 await load()
+                if rows.is_deleted:
+                    return
             finally:
                 if not create_button.is_deleted:
                     create_button.enable()
@@ -67,7 +74,7 @@ def keys_panel(ctx, agent_id=None):
                 code = ui.code(shown['Claude Code'], language='text').classes('w-full').mark('mcp-snippet')
                 harness.on_value_change(lambda event: code.set_content(shown[event.value]))
                 ui.button('Close', on_click=dialog.close).props('flat')
-            dialog.on('hide', dialog.delete)
+            dialog.on('hide', lambda: not dialog.is_deleted and dialog.delete())
             dialog.open()
 
         label.on('keydown.enter', lambda: protect(create))

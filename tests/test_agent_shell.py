@@ -394,6 +394,15 @@ async def test_home_grows_on_recreation_and_never_shrinks(svc, agent):
     assert f'sudo -n resize2fs {IMG}' in retried.commands
     assert f'{IMG}.resize' not in retried.files
 
+    rollback_failed = FakeConn()
+    rollback_failed.volumes, rollback_failed.files = {f'ws-home-{AGENT}': SRC}, {IMG: 1 << 30}
+    rollback_failed.fail = ('e2fsck', f'truncate -s {1 << 30}')
+    with pytest.raises(RuntimeError, match='filesystem check failed'):
+        await svc.ensure_agent_shell(rollback_failed, agent, 'key1', 't')
+    assert rollback_failed.commands.index(f'sudo -n touch {IMG}.resize') < rollback_failed.commands.index(f'sudo -n truncate -s 2G {IMG}')
+    assert f'{IMG}.resize' in rollback_failed.files  # failed rollback keeps .resize so next boot retries resize2fs
+    assert f'sudo -n rm -f {IMG}.resize' not in rollback_failed.commands
+
 
 def test_login_script_links_heals_and_never_touches_configs(tmp_path):
     script = Path(__file__).parent.parent / 'docker' / 'agent-shell' / 'dirigentenstab.sh'

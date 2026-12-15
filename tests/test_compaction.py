@@ -370,3 +370,72 @@ async def test_pending_callable_blocks_compaction_for_running_and_uncertain_stat
     wrapper.context_window = estimate_tokens(history, ModelRequestParameters()) + 500
     await wrapper.request(history, None, ModelRequestParameters())
     assert len(state.summaries) == 1
+
+
+async def test_safe_unresolved_cut_uses_full_view_filters_unresolved_actions_and_retries_full_cut(store):
+    # 1. safe[-1] is measured with _view (which keeps SystemPromptPart), so a huge system prompt pushes
+    #    _view(messages, safe[-1], '') over threshold even though bare messages[safe[-1]:] is tiny.
+    big_sys = [
+        ModelRequest(parts=[SystemPromptPart('Sys ' * 600), UserPromptPart('Initial')]),
+        ModelResponse(parts=[TextPart('Turn 1')]),
+        ModelRequest(parts=[UserPromptPart('Run ssh')]),
+        ModelResponse(parts=[ToolCallPart('run_vm_command', {}, tool_call_id='ssh-1')]),
+        ModelRequest(parts=[ToolReturnPart('run_vm_command', 'err', tool_call_id='ssh-1')]),
+        ModelRequest(parts=[UserPromptPart('Recent')]),
+        ModelResponse(parts=[TextPart('Recent reply')]),
+        ModelRequest(parts=[UserPromptPart('Current')]),
+    ]
+    threshold_pct = 50
+    total = estimate_tokens(big_sys, ModelRequestParameters())
+    # Make usable budget so bare messages[2:] is well below threshold, while _view(big_sys, 2, '') exceeds it.
+    usable = total - 10
+    sources = []
+
+    def summary(messages, info):
+        sources.append(json.loads(messages[-1].parts[0].content))
+        return ModelResponse(parts=[TextPart('Compact summary')])
+
+    wrapper, state = engine(store, big_sys, summary_model=FunctionModel(summary),
+                            context_window=usable + 100, response_reserve=100, threshold_percent=threshold_pct,
+                            unresolved=lambda: [{'status': 'uncertain', 'call_id': 'ssh-1'}])
+    await wrapper.request(big_sys, None, ModelRequestParameters())
+    assert store.one('SELECT covered_messages FROM conversation_compactions')['covered_messages'] == 6
+    assert [u['call_id'] for u in sources[0]['unresolved_actions']] == ['ssh-1']
+
+    # 2. When safe[-1] keeps unresolved verbatim in messages[cut:], source omits unresolved_actions.
+    # 3. If safe[-1] still fails the shrink/fit check after summary generation, retry with cuts[-1].
+    store.execute('DELETE FROM conversation_compactions')
+    history = [
+        ModelRequest(parts=[UserPromptPart('First')]),
+        ModelResponse(parts=[TextPart('Filler ' * 1500)]),
+        ModelRequest(parts=[UserPromptPart('Run ssh')]),
+        ModelResponse(parts=[ToolCallPart('run_vm_command', {}, tool_call_id='ssh-2')]),
+        ModelRequest(parts=[ToolReturnPart('run_vm_command', 'Result ' * 200, tool_call_id='ssh-2')]),
+        ModelResponse(parts=[TextPart('Done')]),
+        ModelRequest(parts=[UserPromptPart('Current')]),
+    ]
+    # _view(history, 2, '') fits under 50% of usable, so safe[-1] == 2 is tried first; summary for cut=2
+    # is made too large to fit usable, forcing retry at cuts[-1] == 5 which drops the tool exchange too.
+    total_h = estimate_tokens(history, ModelRequestParameters())
+    view_2 = estimate_tokens(history[2:], ModelRequestParameters()) + 120
+    usable_h = view_2 * 3  # threshold 50% > view_2, while total_h > threshold
+    assert total_h > usable_h * 0.5
+    attempts = []
+
+    def retry_summary(messages, info):
+        payload = json.loads(messages[-1].parts[0].content)
+        attempts.append(payload)
+        if 'unresolved_actions' not in payload:
+            # Summary for safe[-1]=2: push compacted view over usable_h so shrink/fit fails.
+            return ModelResponse(parts=[TextPart('Oversized summary ' * (usable_h // 4))])
+        return ModelResponse(parts=[TextPart('Short summary covering ssh-2')])
+
+    wrapper2, state2 = engine(store, history, summary_model=FunctionModel(retry_summary),
+                              context_window=usable_h + 100, response_reserve=100, threshold_percent=50,
+                              unresolved=lambda: [{'status': 'uncertain', 'call_id': 'ssh-2'}])
+    await wrapper2.request(history, None, ModelRequestParameters())
+    assert len(attempts) == 2
+    assert 'unresolved_actions' not in attempts[0]
+    assert [u['call_id'] for u in attempts[1]['unresolved_actions']] == ['ssh-2']
+    assert store.one('SELECT covered_messages FROM conversation_compactions')['covered_messages'] == 5
+    assert [e['phase'] for e in state2.events if e['type'] == 'compaction'] == ['started', 'completed']

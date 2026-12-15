@@ -556,8 +556,8 @@ def setup_vm(ctx):
                             ui.item_label(' · '.join(meta)).props('caption')
                     if is_file:
                         with ui.item_section().props('side'):
-                            ui.button(icon='download', on_click=lambda n=name: protect(lambda: download_file(n))).props(
-                                f'flat round dense aria-label={json.dumps("Download " + name)}')
+                            btn = ui.button(icon='download', on_click=lambda n=name: protect(lambda: download_file(n))).props('flat round dense')
+                            btn.props['aria-label'] = 'Download ' + name
     ctx.list_dir = list_dir
 
     async def connect_files():
@@ -613,7 +613,8 @@ def setup_vm(ctx):
                                 ui.button('Overwrite', on_click=lambda: dialog.submit(True))
                                 ui.button('Cancel', on_click=lambda: dialog.submit(False)).props('flat')
                         confirmed = await dialog
-                        dialog.delete()
+                        if not dialog.is_deleted:
+                            dialog.delete()
                         if not confirmed:
                             continue
                         await store_upload(files_sftp, ctx.files_dir, upload, overwrite=True)

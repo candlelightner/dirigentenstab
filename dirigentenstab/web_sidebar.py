@@ -352,7 +352,8 @@ def setup_sidebar(ctx):
                 ui.label(domain.get('path', '')).classes('text-stone-600')
                 ui.label('CloudStack domain: ' + identifier).classes('text-xs text-stone-500 break-all')
                 async def choose_domain_agent(agent_id):
-                    domain_dialog.close()
+                    if not domain_dialog.is_deleted:
+                        domain_dialog.close()
                     await ctx.show_agent(agent_id)
                 for agent in updated.get('agents', []):
                     if agent['domain_id'] == identifier:
@@ -360,6 +361,8 @@ def setup_sidebar(ctx):
                                   on_click=lambda _, aid=agent['id']: protect(lambda: choose_domain_agent(aid)))
                 if not any(a['domain_id'] == identifier for a in updated.get('agents', [])):
                     allowed = await service.can_add_agent(current)
+                    if domain_dialog.is_deleted:
+                        return
                     with ui.row().classes('w-full items-center no-wrap') as add_row:
                         name = ui.input('Agent name', value=domain['name'][:64]).props('maxlength=64').classes('flex-1')
                         add_button = ui.button('Add agent here', icon='add', on_click=lambda: protect(add_agent)).props(
@@ -375,7 +378,8 @@ def setup_sidebar(ctx):
                         finally:
                             if not domain_dialog.is_deleted:
                                 add_button.enable()
-                        domain_dialog.close()
+                        if not domain_dialog.is_deleted:
+                            domain_dialog.close()
                         await ctx.refresh()
                         await ctx.show_agent(child['id'])
                 ui.button('Close', on_click=domain_dialog.close).props('flat')
@@ -384,7 +388,7 @@ def setup_sidebar(ctx):
                 if ctx.tree.props.get('selected') == 'domain:' + identifier:
                     ctx.tree.props['selected'] = 'agent:' + state['agent'] if state.get('agent') and not state.get('current_vm') else None
                     ctx.tree.update()
-            domain_dialog.on('hide', lambda: (restore_selection(), domain_dialog.delete()))
+            domain_dialog.on('hide', lambda: (restore_selection(), not domain_dialog.is_deleted and domain_dialog.delete()))
             ctx.close_drawer()
             domain_dialog.open()
         elif kind == 'vm':

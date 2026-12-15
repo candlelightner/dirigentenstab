@@ -66,8 +66,8 @@ HELPER_JS = """<script>(() => { const LIMIT = 1568, TYPES = %s;
     files: list => [...(list || [])].filter(wanted),
     async add(id, files) { const ok = this.files(files); if (!ok.length) return false;
       getElement(id).$refs.qRef.addFiles(await Promise.all(ok.map(shrink))); return true; },
-    pick(id) { const i = document.createElement('input'); i.type = 'file'; i.accept = TYPES.join(','); i.multiple = true;
-      i.onchange = () => this.add(id, i.files); i.click(); },
+    pick(id) { const i = this._input = document.createElement('input'); i.type = 'file'; i.accept = TYPES.join(','); i.multiple = true;
+      i.onchange = () => { this._input = null; this.add(id, i.files); }; i.click(); },
   };
   // Capture-phase paste/drop inside any [data-ds-upload=<uploader id>] box; only events carrying an image file are claimed.
   const take = (e, list) => { const box = e.target.closest?.('[data-ds-upload]');
