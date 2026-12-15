@@ -9,6 +9,10 @@ TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,100}")
 PLACEHOLDER = re.compile(r'\{\{(conversation_id|app_version)\}\}')
 RESERVED = frozenset({'authorization', 'proxy-authorization', 'host', 'content-length', 'transfer-encoding',
                       'connection', 'proxy-connection', 'cookie', 'upgrade', 'te', 'trailer', 'keep-alive', 'api-key'})
+try:
+    APP_VERSION = version('dirigentenstab')
+except PackageNotFoundError:
+    APP_VERSION = 'unknown'
 
 
 def validate_headers(headers):
@@ -31,10 +35,6 @@ def validate_headers(headers):
 
 def expand_headers(headers, conversation_id=None):
     """Expand templates at request time; without a conversation use a fresh request-session id."""
-    values = {'conversation_id': conversation_id or str(uuid.uuid4())}
-    try:
-        values['app_version'] = version('dirigentenstab')
-    except PackageNotFoundError:
-        values['app_version'] = 'unknown'
+    values = {'conversation_id': conversation_id or str(uuid.uuid4()), 'app_version': APP_VERSION}
     return {name: PLACEHOLDER.sub(lambda match: values[match.group(1)], value)
             for name, value in (headers or {}).items()}

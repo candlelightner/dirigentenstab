@@ -48,7 +48,7 @@ def test_native_public_detail_is_bounded_and_kept_out_of_logs(caplog):
     ('CloudStack asynchronous operation failed (533): Unable to create a deployment for VM[User|x]; job ID 391', 'disablethreshold'),
     ('CloudStack error 535: Maximum number of resources of type \'cpu\' for account x has been exceeded', 'resource type cpu'),
     ('CloudStack error 431: Unable to execute API command deployvirtualmachine due to invalid value. Invalid parameter zoneid', 'invalid parameter zoneid'),
-    ('CloudStack error 432: The API [foo] does not exist or is not available for the account', 'available_api_names'),
+    ('CloudStack error 432: The API [foo] does not exist or is not available for the account', 'search_api'),
     ('CloudStack asynchronous operation failed (530): VM is not in a state to stop', 'current state'),
 ])
 def test_known_cloudstack_errors_keep_native_text_first_then_hint(message, expected):

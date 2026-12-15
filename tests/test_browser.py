@@ -3165,3 +3165,51 @@ async def test_browser_part_b_qol_accessibility_mobile_wrap_and_dialog_cleanup(b
         await files.get_by_text('Empty folder', exact=True).wait_for()
         assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
         await browser.close()
+
+
+async def test_browser_builtin_skill_is_readonly_and_provider_timeout_persists(browser_app):
+    from dirigentenstab.store import Store
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    builtin = store.one("SELECT id FROM skills WHERE builtin=1 AND name='workspace'")
+    assert builtin
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        await login(page, url)
+        await page.goto(url + f'/?skill={builtin["id"]}')
+        dialog = page.get_by_role('dialog')
+        await dialog.get_by_text('Built-in skill (updated with the hub). Create a new skill to customize it.', exact=True).wait_for()
+        await playwright.expect(dialog.get_by_label('Skill name', exact=True)).to_be_disabled()
+        await playwright.expect(dialog.get_by_label('Short description', exact=True)).to_be_disabled()
+        await playwright.expect(dialog.get_by_label('Full text', exact=True)).to_be_disabled()
+        assert await dialog.get_by_role('button', name='Save skill', exact=True).count() == 0
+        assert await dialog.get_by_role('button', name='Delete', exact=True).count() == 0
+        assert await dialog.get_by_role('button', name='Approve global sharing', exact=True).count() == 0
+        await dialog.get_by_role('button', name='Close', exact=True).click()
+        await dialog.wait_for(state='detached')
+
+        await open_sidebar(page)
+        await page.get_by_role('button', name='Settings', exact=True).click()
+        await page.get_by_role('button', name='Model providers', exact=True).click()
+        await page.get_by_label('Provider', exact=True).click()
+        await page.get_by_role('option', name='Local fixture', exact=True).click()
+        timeout_field = page.get_by_label('Request timeout (seconds)', exact=True)
+        await timeout_field.fill('240')
+        await page.get_by_role('button', name='Save', exact=True).first.click()
+        await page.get_by_text('Provider saved.', exact=False).wait_for()
+        assert store.one("SELECT timeout_seconds FROM providers WHERE id='fixture'")['timeout_seconds'] == 240
+        await page.reload()
+        await wait_ready(page)
+        await open_sidebar(page)
+        await page.get_by_role('button', name='Settings', exact=True).click()
+        await page.get_by_role('button', name='Model providers', exact=True).click()
+        await page.get_by_label('Provider', exact=True).click()
+        await page.get_by_role('option', name='Local fixture', exact=True).click()
+        await playwright.expect(page.get_by_label('Request timeout (seconds)', exact=True)).to_have_value('240')
+        await page.get_by_label('Request timeout (seconds)', exact=True).fill('')
+        await page.get_by_role('button', name='Save', exact=True).first.click()
+        await page.get_by_text('Provider saved.', exact=False).wait_for()
+        assert store.one("SELECT timeout_seconds FROM providers WHERE id='fixture'")['timeout_seconds'] is None
+        await browser.close()

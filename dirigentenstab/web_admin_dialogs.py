@@ -301,6 +301,8 @@ def setup_admin_dialogs(ctx):
             base_url = ui.input('Base URL (including /v1)').classes('w-full')
             key = ui.input('API key (blank keeps existing)', password=True, password_toggle_button=True).classes('w-full')
             model = ui.input('Default model / test model').classes('w-full')
+            timeout_input = ui.number('Request timeout (seconds)', value=None, min=10, max=1800, step=1,
+                                      precision=0, placeholder='60').props('clearable').classes('w-full')
             header_rows = []
             with ui.expansion('Advanced settings').classes('w-full'):
                 ui.label('Additional HTTP headers').classes('font-semibold')
@@ -337,6 +339,7 @@ def setup_admin_dialogs(ctx):
                 protocol.set_value(provider.get('protocol', 'chat'))
                 base_url.set_value(provider.get('base_url', ''))
                 model.set_value(provider.get('default_model', ''))
+                timeout_input.set_value(provider.get('timeout_seconds'))
                 key.set_value('')
                 test_status.set_text('')
                 health_rows.set_text('\n'.join(usage_rows(usage.get(event.value))) if event.value else '')
@@ -350,11 +353,20 @@ def setup_admin_dialogs(ctx):
                     add_header(header, saved=True)
 
             async def save():
+                timeout_val = timeout_input.value
+                if timeout_val in (None, ''):
+                    timeout_seconds = None
+                elif (type(timeout_val) not in {int, float} or not math.isfinite(timeout_val)
+                      or int(timeout_val) != timeout_val):
+                    raise ValueError('Provider request timeout must be a whole number of seconds from 10 to 1800')
+                else:
+                    timeout_seconds = int(timeout_val)
                 provider_id = await service.save_provider(await actor(), (name.value or '').strip(), protocol.value,
                                                           (base_url.value or '').strip(), key.value or '',
                                                           (model.value or '').strip(), existing.value or None,
                                                           {(n.value or '').strip(): (v.value or '') for n, v in header_rows
-                                                           if (n.value or '').strip() or (v.value or '')})
+                                                           if (n.value or '').strip() or (v.value or '')},
+                                                          timeout_seconds=timeout_seconds)
                 if dialog.is_deleted:
                     return provider_id
                 key.set_value('')

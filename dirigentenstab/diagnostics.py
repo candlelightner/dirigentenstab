@@ -27,7 +27,7 @@ ERROR_HINTS = (
     ({532, 535}, ('maximum number of resources of type',),
      'quota or resource limit of the account or domain{resource}. Check resource limits and usage, free resources or ask the owner.'),
     ({432}, ('does not exist or is not available', 'is not available for user'),
-     'your role lacks this API. Do not retry with other identities; use APIs in available_api_names or request_escalation if truly required.'),
+     'your role lacks this API. Do not retry with other identities; use search_api to inspect available APIs or request_escalation if truly required.'),
     ({431}, ('due to invalid value',),
      'invalid parameter{parameter}. Use describe_api to check names, types and allowed values.'),
     (set(), ('is not in a state', ' in state '),

@@ -447,8 +447,8 @@ async def test_managed_gpu_dispatch_uses_private_server_context_without_exposing
 
     async def model(messages, info):
         assert session not in str(messages) + str(info.instructions) + str(info.function_tools)
-        assert 'managed=True for controller-prepared GPU deployment and lifecycle operations' in info.instructions
-        assert all(section in info.instructions for section in ('Ownership.', 'Never delegate work')
+        assert 'runs controller-prepared GPU deployment and lifecycle operations' in info.instructions
+        assert all(section in info.instructions for section in ('Ownership and delegation:', 'never delegate or assign work')
                    ) and not any(section in info.instructions for section in ('How to work.', 'Permissions.', 'Diagnosis.', 'Reporting.'))
         if messages[-1].parts[0].part_kind == 'tool-return':
             yield 'GPU VM ready'
@@ -2536,3 +2536,165 @@ async def test_failed_checkpoint_retains_injected_queue_ids_until_commit_succeed
     assert 'Queued persistent' not in str(saved2)
     assert len(service.store.all('SELECT id FROM queued_messages WHERE conversation_id=?', (cid2,))) == 1
     assert not manager.injected_queue
+
+
+async def test_pinned_tool_rules_dynamic_tools_and_running_only_saved_state(service, monkeypatch):
+    from types import MethodType
+    from dirigentenstab.service import Service
+    service._human_types = {}
+    service.execution_identity = MethodType(Service.execution_identity, service)
+    service.store.execute("UPDATE agents SET instructions='' WHERE id='parent'")
+    service.settings.gpu_helper_socket = ''
+    captured = []
+
+    async def context(agent):
+        return {
+            'agent': {'id': agent['id'], 'name': agent['name'], 'role': 'CloudStack account'},
+            'cloudstack': {'domain_id': agent['domain_id']},
+            'available_api_count': 42,
+        }
+
+    service.context = context
+    calls = 0
+
+    async def model(messages, info):
+        nonlocal calls
+        calls += 1
+        captured.append((info.instructions, {t.name for t in info.function_tools}))
+        if calls == 1:
+            yield {0: DeltaToolCall(name='execute_api', json_args=json.dumps({'command': 'deployVirtualMachine', 'params': {'name': 'one'}}), tool_call_id='m1')}
+        elif calls == 2:
+            yield {0: DeltaToolCall(name='execution_state', json_args='{}', tool_call_id='es1')}
+        elif calls == 3:
+            assert 'escalation_requests' in messages[-1].parts[0].content
+            assert 'escalation_limit' in messages[-1].parts[0].content
+            yield 'Completed'
+        else:
+            yield 'Completed'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    first = await manager.chat({'userid': 'human', 'type': 1}, 'parent', None, 'Deploy one')
+    assert first['status'] == 'completed'
+    first_instr, tool_names = captured[0]
+    assert 'Tool rules.' in first_instr
+    assert 'request_gpu_profiles' not in first_instr
+    assert 'External MCP:' not in first_instr
+    assert 'Agent shell:' not in first_instr
+    env_json = json.loads(first_instr.split('Administrative environment (informational; tools enforce access):\n', 1)[1].split('\nActive conversations', 1)[0])
+    assert env_json['tools'] == sorted(tool_names)
+    assert env_json['human_type'] == 'root'
+    assert env_json['conversation_id'] == first['conversation_id']
+    # Completed mutation must NOT appear in Saved execution state in the prompt on turn 2.
+    second = await manager.chat({'userid': 'human', 'type': 2}, 'parent', first['conversation_id'], 'Follow up')
+    assert second['status'] == 'completed'
+    later_instr = captured[-1][0]
+    saved_line = later_instr.split('\nSaved execution state: ', 1)[1].split('\nExecution recovery:', 1)[0]
+    assert json.loads(saved_line) == {}
+
+
+async def test_peer_chat_context_tools_scope_cache_compaction_and_redaction(service, monkeypatch):
+    from pydantic_ai.models.function import FunctionModel
+    from dirigentenstab.compaction import _prefix_hash
+
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                          ('peer-conv', 'parent', 'human', 'Peer work with SUPERSECRET', 10,
+                           service.store.seal(json.loads(ModelMessagesTypeAdapter.dump_json([
+                               ModelRequest(parts=[UserPromptPart('Deploy VM with SUPERSECRET')]),
+                               ModelResponse(parts=[TextPart('Created vm-123')]),
+                           ])))))
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                          ('other-human', 'parent', 'other-user', 'Hidden', 20, service.store.seal([])))
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                          ('empty-conv', 'parent', 'human', 'Empty', 5, service.store.seal([])))
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                          ('compacted-conv', 'parent', 'human', 'Compacted', 8,
+                           service.store.seal(json.loads(ModelMessagesTypeAdapter.dump_json([
+                               ModelRequest(parts=[UserPromptPart('Old task')]),
+                               ModelResponse(parts=[TextPart('Done vm-999')]),
+                           ])))))
+    comp_msgs = runtime.load_history(service.store.open(service.store.one("SELECT messages FROM conversations WHERE id='compacted-conv'")['messages']), close_pending=False)
+    service.store.execute('INSERT INTO conversation_compactions VALUES(?,?,?,?,?)',
+                          ('compacted-conv', len(comp_msgs), _prefix_hash(comp_msgs), service.store.seal('Full compaction summary for vm-999'), 8))
+
+    summarizer_calls = []
+
+    def build(provider, model_id, store, conversation_id=None):
+        if conversation_id == 'peer-conv':
+            def summarize(messages, info):
+                summarizer_calls.append((messages, info))
+                assert 'SUPERSECRET' not in str(messages)
+                assert info.function_tools == [] and info.output_tools == []
+                return ModelResponse(parts=[TextPart('Peer deployed vm-123 with SUPERSECRET')])
+            return FunctionModel(summarize)
+
+        step = {'n': 0}
+
+        async def main(messages, info):
+            step['n'] += 1
+            if step['n'] == 1:
+                yield {0: DeltaToolCall(name='list_conversations', json_args='{}', tool_call_id='lc1')}
+            elif step['n'] == 2:
+                listed = messages[-1].parts[0].content
+                assert {c['id'] for c in listed} == {'peer-conv', 'empty-conv', 'compacted-conv', conv_id_holder['id']}
+                assert 'SUPERSECRET' not in json.dumps(listed)
+                yield {0: DeltaToolCall(name='get_conversation_context', json_args=json.dumps({'conversation_id': 'peer-conv'}), tool_call_id='gc1')}
+            elif step['n'] == 3:
+                res = messages[-1].parts[0].content
+                assert res['cached'] is False and 'vm-123' in res['summary'] and 'SUPERSECRET' not in res['summary']
+                yield {0: DeltaToolCall(name='get_conversation_context', json_args=json.dumps({'conversation_id': 'peer-conv'}), tool_call_id='gc2')}
+            elif step['n'] == 4:
+                assert messages[-1].parts[0].content['cached'] is True
+                yield {0: DeltaToolCall(name='get_conversation_context', json_args=json.dumps({'conversation_id': 'compacted-conv'}), tool_call_id='gc3')}
+            elif step['n'] == 5:
+                assert messages[-1].parts[0].content['summary'] == 'Full compaction summary for vm-999'
+                yield {0: DeltaToolCall(name='get_conversation_context', json_args=json.dumps({'conversation_id': 'empty-conv'}), tool_call_id='gc4')}
+            elif step['n'] == 6:
+                assert messages[-1].parts[0].content['summary'] == ''
+                yield {0: DeltaToolCall(name='get_conversation_context', json_args=json.dumps({'conversation_id': 'other-human'}), tool_call_id='gc5')}
+            else:
+                assert 'unavailable' in messages[-1].parts[0].content['error']
+                yield 'Checked peer conversations'
+
+        return FunctionModel(stream_function=main)
+
+    monkeypatch.setattr(runtime, 'build_model', build)
+    manager = runtime.Runtime(service)
+    conv_id_holder = {'id': 'current-conv'}
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                          ('current-conv', 'parent', 'human', 'Current', 30, service.store.seal([])))
+    result = await manager.chat({'userid': 'human'}, 'parent', 'current-conv', 'Check peers')
+    assert result['status'] == 'completed'
+    assert len(summarizer_calls) == 1
+    cache_row = service.store.one("SELECT * FROM conversation_context_cache WHERE conversation_id='peer-conv'")
+    assert cache_row and 'SUPERSECRET' not in service.store.open(cache_row['summary'])
+
+
+async def test_provider_timeout_seconds_wired_across_runtime_calls(service, monkeypatch):
+    service.store.execute('UPDATE providers SET timeout_seconds=180')
+    provider = service.store.one('SELECT * FROM providers')
+    model = runtime.build_model(provider, 'm', service.store)
+    assert model.settings['timeout'] == 180
+
+    seen_timeouts = []
+    real_client = runtime.httpx.AsyncClient
+
+    def fake_client(**kwargs):
+        seen_timeouts.append(kwargs.get('timeout'))
+        return real_client(**kwargs, transport=runtime.httpx.MockTransport(lambda req: runtime.httpx.Response(200, json={'data': [{'id': 'm'}]})))
+
+    monkeypatch.setattr(runtime.httpx, 'AsyncClient', fake_client)
+    assert await runtime.provider_models(provider, service.store) == ['m']
+    assert seen_timeouts == [180]
+
+    def probe_model(messages, info):
+        seen_timeouts.append(info.model_settings.get('timeout'))
+        if any(p.part_kind == 'tool-return' for p in messages[-1].parts):
+            return ModelResponse(parts=[TextPart('ok')])
+        nonce = messages[-1].parts[0].content.split('value ')[1].split(',')[0]
+        return ModelResponse(parts=[ToolCallPart('probe', {'value': nonce})])
+
+    monkeypatch.setattr(runtime, 'provider_models', lambda *a: __import__('asyncio').sleep(0, result=['m']))
+    monkeypatch.setattr(runtime, 'build_model', lambda *a: FunctionModel(probe_model))
+    await runtime.test_provider(provider, 'm', service.store)
+    assert seen_timeouts[-1] == 180

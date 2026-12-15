@@ -327,3 +327,42 @@ async def test_concurrent_vm_and_shell_key_minting_creates_one_key(e):
     assert len(set(shell_keys)) == 1
     assert e.store.one("SELECT COUNT(*) AS n FROM mcp_export_keys WHERE agent_id='child' AND label='vm:vm-race'")['n'] == 1
     assert e.store.one("SELECT COUNT(*) AS n FROM mcp_export_keys WHERE agent_id='child' AND label='shell'")['n'] == 1
+
+
+async def test_mcp_export_exposes_scoped_peer_conversation_tools(e):
+    from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, TextPart, UserPromptPart
+    from pydantic_ai.models.function import FunctionModel
+    from dirigentenstab import runtime as runtime_module
+
+    e.store.execute('INSERT INTO providers(id,name,protocol,base_url,api_key,default_model) VALUES(?,?,?,?,?,?)',
+                    ('p1', 'Local', 'chat', 'http://localhost/v1', e.store.seal(''), 'm1'))
+    e.store.execute("UPDATE agents SET provider_id='p1', model='m1' WHERE id='child'")
+    e.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                    ('peer-1', 'child', 'owner', 'Owned peer', 10,
+                     e.store.seal(json.loads(ModelMessagesTypeAdapter.dump_json([
+                         ModelRequest(parts=[UserPromptPart('Hello')]),
+                         ModelResponse(parts=[TextPart('World')]),
+                     ])))))
+    e.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                    ('other-owner', 'child', 'someone-else', 'Other human', 20, e.store.seal([])))
+
+    token = await mcp_export.create_key(e.service, OWNER, 'child', 'laptop')
+    names = {t['name'] for t in (await rpc(e, token, 'tools/list')).json()['result']['tools']}
+    assert {'list_conversations', 'get_conversation_context'} <= names
+
+    listed = json.loads((await call(e, token, 'list_conversations', {}))['content'][0]['text'])
+    assert 'peer-1' in [c['id'] for c in listed] and 'other-owner' not in [c['id'] for c in listed]
+    assert any(c['id'] == 'peer-1' and not c['current'] for c in listed)
+    assert any(c['current'] for c in listed)
+
+    orig_build = runtime_module.build_model
+    runtime_module.build_model = lambda *a: FunctionModel(lambda msgs, info: ModelResponse(parts=[TextPart('Summary ok')]))
+    try:
+        ctx = json.loads((await call(e, token, 'get_conversation_context', {'conversation_id': 'peer-1'}))['content'][0]['text'])
+        assert ctx == {'conversation_id': 'peer-1', 'title': 'Owned peer', 'summary': 'Summary ok', 'cached': False}
+        ctx2 = json.loads((await call(e, token, 'get_conversation_context', {'conversation_id': 'peer-1'}))['content'][0]['text'])
+        assert ctx2['cached'] is True
+        denied = (await call(e, token, 'get_conversation_context', {'conversation_id': 'other-owner'}))['content'][0]['text']
+        assert 'unavailable' in denied
+    finally:
+        runtime_module.build_model = orig_build

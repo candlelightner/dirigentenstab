@@ -384,3 +384,72 @@ async def test_globally_approved_skills_stay_visible_to_domain_admins_and_surviv
     visible_to_sibling = await e.service.list_skills(e.sibling)
     assert [s['id'] for s in visible_to_sibling] == [skill['id']]
     assert visible_to_sibling[0]['can_edit'] is False
+
+
+async def test_builtin_skills_sync_preserves_ids_and_enforces_readonly(tmp_path):
+    from pathlib import Path
+    from dirigentenstab.limits import APP_ROOT_AGENT
+    from dirigentenstab.runtime import TOOL_RULES
+    from dirigentenstab.service import DEFAULT_INSTRUCTIONS
+
+    assert 'Dirigentenstab-small' not in DEFAULT_INSTRUCTIONS
+    assert 'Dirigentenstab-small' not in TOOL_RULES
+
+    key = tmp_path / 'key'
+    key.write_bytes(Fernet.generate_key())
+    store = Store(str(tmp_path / 'state.db'), str(key))
+    for aid, domain in ((APP_ROOT_AGENT, 'main-domain'), ('child', 'child-domain')):
+        store.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials) VALUES(?,?,?,?,?,?)',
+                      (aid, aid, domain, 'account', 'user', store.seal({})))
+    # Pre-seed a legacy agent-shell-host skill row with a custom UUID to verify ID preservation.
+    store.execute("INSERT INTO skills(id,creator_agent_id,name,description,text,revision,created,updated) "
+                  "VALUES('legacy-shell-id',?,'agent-shell-host','old desc',?,1,1,1)",
+                  (APP_ROOT_AGENT, store.seal('old text')))
+    service = Service(store, SimpleNamespace())
+    domains = [{'id': 'main-domain', 'level': 0}, {'id': 'child-domain', 'level': 1, 'parentdomainid': 'main-domain'}]
+    service.agent_chain = lambda a: __import__('asyncio').sleep(
+        0, result=[store.one('SELECT * FROM agents WHERE id=?', (APP_ROOT_AGENT,)), a] if a['id'] == 'child' else [a])
+    service.cloud_client = lambda a: __import__('asyncio').sleep(
+        0, result=SimpleNamespace(raw=lambda cmd, params=None: __import__('asyncio').sleep(0, result={'domain': domains})))
+    async def human_call(ident, cmd, params=None):
+        if cmd == 'listUsers':
+            return {'user': [{'id': 'owner', 'state': 'enabled'}]}
+        if cmd == 'listAccounts':
+            return {'account': [{'name': 'admin', 'domainid': 'main-domain', 'accounttype': 1, 'state': 'enabled'}]}
+        return {'domain': domains}
+
+    service.human_call = human_call
+    owner = {'userid': 'owner', 'account': 'admin', 'domainid': 'main-domain', 'type': 1, '_session': 'sess'}
+    store.execute('INSERT INTO sessions VALUES(?,?,?,?)', ('sess', 'csrf', store.seal(owner), 99999999999))
+    store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                  ('conv', APP_ROOT_AGENT, 'owner', 'S', 1, store.seal([])))
+    store.execute('INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) VALUES(?,?,?,?,?,?,?)',
+                  ('run', 'conv', 'running', APP_ROOT_AGENT, 1, 1, store.seal([])))
+
+    skills = await service.list_skills({'_agent_id': 'child'})
+    assert {s['name'] for s in skills} == {
+        'agent-shell-host', 'workspace', 'cloudstack-vm-lifecycle',
+        'cloudstack-triage-and-recovery', 'guest-and-escalations',
+    }
+    assert all(s['builtin'] is True and s['global_shared'] is True and s['can_edit'] is False for s in skills)
+    shell = next(s for s in skills if s['name'] == 'agent-shell-host')
+    assert shell['id'] == 'legacy-shell-id' and shell['revision'] == 2
+
+    # Idempotent re-sync does not bump revisions when description and text match.
+    service.sync_builtin_skills()
+    assert store.one('SELECT revision FROM skills WHERE id=?', (shell['id'],))['revision'] == 2
+    assert (await service.get_skill({'_agent_id': 'child'}, shell['id']))['builtin'] is True
+
+    # Built-in skills are read-only for agents and the human owner across every mutation path.
+    for make_call in (
+        lambda: service.save_skill({'_agent_id': APP_ROOT_AGENT}, APP_ROOT_AGENT, 'x', 'd', 't', shell['id']),
+        lambda: service.save_skill(owner, APP_ROOT_AGENT, 'x', 'd', 't', shell['id']),
+        lambda: service.share_skill(owner, shell['id'], ['child']),
+        lambda: service.approve_skill_global(owner, shell['id'], shell['revision']),
+        lambda: service.delete_skill(owner, shell['id']),
+        lambda: service.request_skill_global(APP_ROOT_AGENT, shell['id'], 'Reason', conversation_id='conv', run_id='run', call_id='c1'),
+        lambda: service.remove_skill(APP_ROOT_AGENT, shell['id'], 'Reason', conversation_id='conv', run_id='run', call_id='c2'),
+    ):
+        with pytest.raises(PermissionError, match='Built-in skills'):
+            await make_call()
+    assert not (Path(__file__).parent.parent / 'docs' / 'skills').exists()

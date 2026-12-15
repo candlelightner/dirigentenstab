@@ -610,6 +610,9 @@ def test_single_key_migration_preserves_encrypted_legacy_pair_and_interrupted_jo
     store.execute('ALTER TABLE conversations DROP COLUMN mcp_key_id')
     store.execute('DROP TABLE mcp_export_keys')
     store.execute('ALTER TABLE providers DROP COLUMN extra_headers')
+    store.execute('ALTER TABLE providers DROP COLUMN timeout_seconds')
+    store.execute('ALTER TABLE skills DROP COLUMN builtin')
+    store.execute('DROP TABLE conversation_context_cache')
     store.execute('PRAGMA user_version=11')
     journal = store.seal({'runtime': original, 'provisioning': {'id': 'pending', 'apikey': 'pending-api', 'secretkey': 'pending-secret'}})
     store.execute('INSERT INTO credential_rotations VALUES(?,?,?,?,?,?)', ('parent', 'pending', journal, journal, 'validating', 1))
@@ -1618,11 +1621,11 @@ async def test_bootstrap_seeds_default_instructions_for_main_agent_and_global_ad
     rows = {r['id']: r['instructions'] for r in store.all('SELECT id,instructions FROM provisioning')}
     assert rows == {APP_ROOT_AGENT: DEFAULT_INSTRUCTIONS, GLOBAL_ADMIN_AGENT: GLOBAL_ADMIN_INSTRUCTIONS}
     assert GLOBAL_ADMIN_INSTRUCTIONS.startswith('Manage CloudStack globally using your own native root administrator identity.\n\n')
-    assert DEFAULT_INSTRUCTIONS.count('\n') >= 40 and 'Only the human owner assigns work' in DEFAULT_INSTRUCTIONS
+    assert DEFAULT_INSTRUCTIONS.count('\n') >= 20 and 'Only the human owner assigns work' in DEFAULT_INSTRUCTIONS
 
 
 def test_migration_replaces_only_exact_old_default_instructions(tmp_path):
-    from dirigentenstab.service import DEFAULT_INSTRUCTIONS
+    from dirigentenstab.service import DEFAULT_INSTRUCTIONS, GLOBAL_ADMIN_INSTRUCTIONS
     master = tmp_path / 'master'
     master.write_bytes(Fernet.generate_key())
     path = tmp_path / 'state.db'
@@ -1638,6 +1641,9 @@ def test_migration_replaces_only_exact_old_default_instructions(tmp_path):
     store.execute('ALTER TABLE conversations DROP COLUMN pinned')
     store.execute('DROP TABLE mcp_export_keys')
     store.execute('ALTER TABLE providers DROP COLUMN extra_headers')
+    store.execute('ALTER TABLE providers DROP COLUMN timeout_seconds')
+    store.execute('ALTER TABLE skills DROP COLUMN builtin')
+    store.execute('DROP TABLE conversation_context_cache')
     store.execute('PRAGMA user_version=21')
     old_admin = ('Manage CloudStack globally using your own native root administrator identity. '
                  'Only the human owner assigns work.')
@@ -1647,11 +1653,9 @@ def test_migration_replaces_only_exact_old_default_instructions(tmp_path):
         store.execute('INSERT INTO provisioning(id,parent_id,name,model,instructions,updated) VALUES(?,?,?,?,?,?)',
                       (name, None, name, 'm', text, 1))
     reopened = Store(str(path), str(master))
-    # Migration 022 ships a frozen snapshot of the defaults; later default edits do not rewrite it.
-    frozen = ''.join(line for line in DEFAULT_INSTRUCTIONS.splitlines(True) if 'hostname-style' not in line)
     for table in ('agents', 'provisioning'):
         rows = {row['id']: row['instructions'] for row in reopened.all(f'SELECT id,instructions FROM {table}')}
-        assert rows['old'] == frozen and rows['admin'] == 'Manage CloudStack globally using your own native root administrator identity.\n\n' + frozen
+        assert rows['old'] == DEFAULT_INSTRUCTIONS and rows['admin'] == GLOBAL_ADMIN_INSTRUCTIONS
         assert rows['custom'] == old + ' Extra.' and rows['empty'] == ''
 
 
@@ -1798,6 +1802,9 @@ def test_migration_025_drops_deployment_name_uniqueness_and_keeps_rows(tmp_path)
     store.execute('ALTER TABLE conversations DROP COLUMN mcp_key_id')
     store.execute('DROP TABLE mcp_export_keys')
     store.execute('ALTER TABLE agents DROP COLUMN shell_image')
+    store.execute('ALTER TABLE providers DROP COLUMN timeout_seconds')
+    store.execute('ALTER TABLE skills DROP COLUMN builtin')
+    store.execute('DROP TABLE conversation_context_cache')
     store.execute('PRAGMA user_version=24')
     reopened = Store(str(path), str(master))
     reopened.execute("INSERT INTO vm_deployments VALUES('two','a','web',x'02',NULL,'rejected',6)")
@@ -2071,3 +2078,101 @@ async def test_deploy_managed_lease_delete_failure_preserves_result_and_error(st
         await service.execute('parent', 'deployVirtualMachine',
                               {'serviceofferingid': OFFER, 'name': 'lease-err-vm'}, managed=True)
     assert caught.value.operation_id
+
+
+async def test_context_includes_cache_friendly_orientation_zones_and_quotas(store):
+    import re
+    add_parent(store)
+    store.execute('INSERT INTO providers(id,name,protocol,base_url,api_key,default_model) VALUES(?,?,?,?,?,?)',
+                  ('prov-1', 'CustomLocal', 'chat', 'http://localhost/v1', store.seal(''), 'qwen-32b'))
+    store.execute("UPDATE agents SET provider_id='prov-1', model='', context_window=32768 WHERE id='parent'")
+    service = Service(store, SimpleNamespace(max_output=65536))
+
+    async def raw(command, params=None):
+        if command == 'listDomains':
+            return {'domain': [{'id': 'parent-domain', 'name': 'Parent', 'path': 'ROOT/Parent',
+                                'vmtotal': 2, 'vmlimit': 10, 'cputotal': 4, 'cpulimit': 'Unlimited',
+                                'memorytotal': None, 'memorylimit': ''}]}
+        if command == 'listZones':
+            return {'zone': [{'id': 'zone-1', 'name': 'LocalZone', 'networktype': 'Basic', 'extra': 'ignored'}]}
+        return {}
+
+    async def cloud_client(agent):
+        return SimpleNamespace(raw=raw, catalogue=lambda refresh=False: __import__('asyncio').sleep(0, result={'listZones': {}}))
+
+    service.cloud_client = cloud_client
+    service.agent_chain = lambda a: __import__('asyncio').sleep(0, result=[a])
+    ctx = await service.context(await service.agent('parent'))
+    assert re.fullmatch(r'\d{4}-\d{2}-\d{2}', ctx['date_utc'])
+    assert ctx['app_version']
+    assert ctx['agent'] == {
+        'id': 'parent', 'name': 'Parent', 'role': 'CloudStack account',
+        'provider_id': 'prov-1', 'model': 'qwen-32b', 'context_window': 32768,
+    }
+    assert ctx['cloudstack'] == {
+        'domain_id': 'parent-domain', 'domain_name': 'Parent', 'domain_path': 'ROOT/Parent',
+        'account_id': 'parent-account',
+        'zones': [{'id': 'zone-1', 'name': 'LocalZone', 'networktype': 'Basic'}],
+        'quotas': {'vm': {'used': 2, 'limit': 10}, 'cpu': {'used': 4, 'limit': 'Unlimited'}},
+    }
+    assert ctx['available_api_count'] == 1
+    assert 'available_api_names' not in ctx and 'tools' not in ctx
+
+    async def failing_zones(command, params=None):
+        if command == 'listZones':
+            raise CloudError('denied')
+        return await raw(command, params)
+
+    service.cloud_client = lambda agent: __import__('asyncio').sleep(
+        0, result=SimpleNamespace(raw=failing_zones, catalogue=lambda refresh=False: __import__('asyncio').sleep(0, result={})))
+    ctx2 = await service.context(await service.agent('parent'))
+    assert ctx2['cloudstack']['zones'] == []
+
+
+async def test_provider_timeout_seconds_validation_and_persistence(store):
+    from dirigentenstab.service import provider_timeout
+    service = Service(store, SimpleNamespace())
+    owner = {'userid': 'owner', 'type': 1}
+    pid = await service.save_provider(owner, 'Local', 'chat', 'http://localhost/v1', '', timeout_seconds=300)
+    assert (await service.get_provider(owner, pid))['timeout_seconds'] == 300
+    assert (await service.providers(owner))[0]['timeout_seconds'] == 300
+    assert provider_timeout(await service.get_provider(owner, pid)) == 300
+    await service.save_provider(owner, 'Local', 'chat', 'http://localhost/v1', '', provider_id=pid)
+    assert (await service.get_provider(owner, pid))['timeout_seconds'] == 300
+    await service.save_provider(owner, 'Local', 'chat', 'http://localhost/v1', '', provider_id=pid, timeout_seconds=None)
+    assert (await service.get_provider(owner, pid))['timeout_seconds'] is None
+    assert provider_timeout(await service.get_provider(owner, pid)) == 60
+    for bad in (9, 1801, '60', True):
+        with pytest.raises(ValueError, match='timeout'):
+            await service.save_provider(owner, 'Local', 'chat', 'http://localhost/v1', '', provider_id=pid, timeout_seconds=bad)
+
+
+def test_migration_032_upgrades_98_default_instructions_only(tmp_path):
+    from pathlib import Path
+    from dirigentenstab.service import DEFAULT_INSTRUCTIONS, GLOBAL_ADMIN_INSTRUCTIONS
+    master = tmp_path / 'master'
+    master.write_bytes(Fernet.generate_key())
+    path = tmp_path / 'state98.db'
+    store = Store(str(path), str(master))
+    old_98 = store.all('SELECT 1')  # ensure migrated first
+    assert old_98 is not None
+    # Load the exact #98 default from migration 032 test fixtures by downgrading to 31.
+    store.execute('ALTER TABLE providers DROP COLUMN timeout_seconds')
+    store.execute('ALTER TABLE skills DROP COLUMN builtin')
+    store.execute('DROP TABLE conversation_context_cache')
+    store.execute('PRAGMA user_version=31')
+    shipped_022 = (Path(__file__).parent.parent / 'dirigentenstab' / 'migrations' / '022.sql').read_text().split("SET instructions='", 1)[1].split("' WHERE instructions='Manage this domain safely.", 1)[0].replace("''", "'")
+    shipped_98 = shipped_022.replace(
+        '- Check current VM state before any lifecycle change and again afterwards.\n',
+        '- Check current VM state before any lifecycle change and again afterwards.\n'
+        '- When creating a VM, always give it a meaningful hostname-style `name` and a human-readable `displayname` alias describing its purpose. Use what the owner supplied, otherwise make one up.\n',
+    )
+    shipped_98_admin = 'Manage CloudStack globally using your own native root administrator identity.\n\n' + shipped_98
+    for aid, instr in (('a98', shipped_98), ('g98', shipped_98_admin), ('custom', shipped_98 + 'Custom.')):
+        store.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials,model,instructions) '
+                      'VALUES(?,?,?,?,?,?,?,?)', (aid, aid, 'd-' + aid, 'acc', 'u', store.seal({}), 'm', instr))
+    reopened = Store(str(path), str(master))
+    rows = {r['id']: r['instructions'] for r in reopened.all('SELECT id,instructions FROM agents')}
+    assert rows['a98'] == DEFAULT_INSTRUCTIONS
+    assert rows['g98'] == GLOBAL_ADMIN_INSTRUCTIONS
+    assert rows['custom'] == shipped_98 + 'Custom.'
