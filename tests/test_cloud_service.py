@@ -2113,7 +2113,7 @@ async def test_context_includes_cache_friendly_orientation_zones_and_quotas(stor
         'domain_id': 'parent-domain', 'domain_name': 'Parent', 'domain_path': 'ROOT/Parent',
         'account_id': 'parent-account',
         'zones': [{'id': 'zone-1', 'name': 'LocalZone', 'networktype': 'Basic'}],
-        'quotas': {'vm': {'used': 2, 'limit': 10}, 'cpu': {'used': 4, 'limit': 'Unlimited'}},
+        'quotas': {'vm': {'limit': 10}, 'cpu': {'limit': 'Unlimited'}},
     }
     assert ctx['available_api_count'] == 1
     assert 'available_api_names' not in ctx and 'tools' not in ctx

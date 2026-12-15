@@ -75,6 +75,19 @@ def _view(messages, covered, summary):
     return [*view, *messages[covered:]]
 
 
+def saved_compaction(store, conversation_id, messages):
+    """Return `(covered_messages, summary)` when a valid saved compaction matches `messages`."""
+    row = store.one('SELECT covered_messages,prefix_hash,summary FROM conversation_compactions WHERE conversation_id=?',
+                    (conversation_id,))
+    if (row and type(row['covered_messages']) is int and 0 < row['covered_messages'] <= len(messages)
+            and row['covered_messages'] in _boundaries(messages)
+            and row['prefix_hash'] == _prefix_hash(messages[:row['covered_messages']])):
+        candidate = store.open(row['summary'])
+        if isinstance(candidate, str) and candidate.strip():
+            return row['covered_messages'], candidate
+    return 0, None
+
+
 class CompactionModel(WrapperModel):
     def __init__(self, wrapped, *, store, conversation_id, summary_model, context_window,
                  threshold_percent, response_reserve, summary_timeout=60, on_event=None,
@@ -107,14 +120,9 @@ class CompactionModel(WrapperModel):
                     or type(self.response_reserve) is not int or not 0 < self.response_reserve < self.context_window):
                 await self._event({'type': 'context_usage', 'context': self._usage(messages, parameters)})
                 raise ValueError('Context compaction requires a known context window, output reserve and threshold of 1–99 percent')
-            row = self.store.one('SELECT * FROM conversation_compactions WHERE conversation_id=?', (self.conversation_id,))
-            if (row and type(row['covered_messages']) is int and 0 < row['covered_messages'] <= len(messages)
-                    and row['covered_messages'] in _boundaries(messages)
-                    and row['prefix_hash'] == _prefix_hash(messages[:row['covered_messages']])):
-                candidate = self.store.open(row['summary'])
-                if isinstance(candidate, str) and candidate.strip():
-                    covered, summary = row['covered_messages'], candidate
-                    view = _view(messages, covered, summary)
+            covered, summary = saved_compaction(self.store, self.conversation_id, messages)
+            if summary:
+                view = _view(messages, covered, summary)
         usage = self._usage(view, parameters)
         await self._event({'type': 'context_usage', 'context': usage})
         if not enabled or usage['estimated_tokens'] < self.threshold_percent * usage['usable_tokens'] / 100:

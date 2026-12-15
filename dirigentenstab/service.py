@@ -133,7 +133,6 @@ class Service:
         self._secrets = set()
         self._terminal_sessions = {}
         self._visible_domains = {}
-        self._human_types = {}
         self.gpu_local = False
         self.gpu_deployment_id = None
         for row in store.all('SELECT credentials FROM agents UNION ALL SELECT credentials FROM legacy_agent_credentials'):
@@ -357,13 +356,8 @@ class Service:
             zones = []
         quotas = {}
         for key in ('vm', 'cpu', 'memory', 'primarystorage'):
-            entry = {}
-            if domain.get(key + 'total') not in (None, ''):
-                entry['used'] = domain[key + 'total']
             if domain.get(key + 'limit') not in (None, ''):
-                entry['limit'] = domain[key + 'limit']
-            if entry:
-                quotas[key] = entry
+                quotas[key] = {'limit': domain[key + 'limit']}
         agent_model = agent.get('model') or ''
         if not agent_model and agent.get('provider_id') and hasattr(self.store, 'one'):
             provider = self.store.one('SELECT default_model FROM providers WHERE id=?', (agent['provider_id'],))
@@ -1091,14 +1085,7 @@ class Service:
         raise ValueError('No saved managed VM or template operation has this id; recover the deployment_id returned with the original error, not the Reference')
 
     async def execution_identity(self, agent_id, human_id):
-        human_type = 1 if agent_id == GLOBAL_ADMIN_AGENT else self._human_types.get(human_id)
-        if human_type is None and hasattr(self.store, 'all'):
-            for row in self.store.all('SELECT identity FROM sessions WHERE expires>? ORDER BY expires DESC', (time.time(),)):
-                data = self.store.open(row['identity'])
-                if data.get('userid') == human_id and data.get('type') in {1, 2}:
-                    human_type = self._human_types[human_id] = data['type']
-                    break
-        identity = {'_agent_id': agent_id, 'userid': human_id, 'type': human_type or 2}
+        identity = {'_agent_id': agent_id, 'userid': human_id, 'type': 2}
         await self.authorize(identity, agent_id)
         return identity
 
@@ -1924,9 +1911,12 @@ class Service:
         for path in sorted((Path(__file__).parent / 'skills').glob('*.md')):
             name, description, text = self._parse_skill_file(path)
             default_id = f'builtin-{path.stem}'
-            existing = (self.store.one('SELECT * FROM skills WHERE id=?', (default_id,))
-                        or self.store.one('SELECT * FROM skills WHERE creator_agent_id=? AND name=? ORDER BY builtin DESC, created ASC LIMIT 1',
-                                          (APP_ROOT_AGENT, name)))
+            existing = self.store.one('SELECT * FROM skills WHERE id=?', (default_id,))
+            if not existing and path.stem == 'agent-shell-host':
+                existing = self.store.one(
+                    'SELECT * FROM skills WHERE creator_agent_id=? AND name=? ORDER BY builtin DESC, created ASC LIMIT 1',
+                    (APP_ROOT_AGENT, name),
+                )
             if existing:
                 skill_id = existing['id']
                 if existing['name'] != name or existing['description'] != description or self.store.open(existing['text']) != text:
@@ -1951,7 +1941,10 @@ class Service:
         if identity.get('_agent_id') or identity.get('type') != 1:
             raise PermissionError('Platform settings require platform administrator')
         skills = self.sync_builtin_skills()
-        return next(s for s in skills if s['name'] == 'agent-shell-host')
+        skill = next((s for s in skills if s['name'] == 'agent-shell-host'), None)
+        if not skill:
+            raise ValueError('Built-in agent-shell-host skill is unavailable')
+        return skill
 
     async def open_agent_shell(self, identity, agent_id, progress=None):
         """Connect to the shell host and ensure the agent's container; returns (connection, fixed exec command).

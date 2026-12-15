@@ -2539,10 +2539,6 @@ async def test_failed_checkpoint_retains_injected_queue_ids_until_commit_succeed
 
 
 async def test_pinned_tool_rules_dynamic_tools_and_running_only_saved_state(service, monkeypatch):
-    from types import MethodType
-    from dirigentenstab.service import Service
-    service._human_types = {}
-    service.execution_identity = MethodType(Service.execution_identity, service)
     service.store.execute("UPDATE agents SET instructions='' WHERE id='parent'")
     service.settings.gpu_helper_socket = ''
     captured = []
@@ -2578,13 +2574,12 @@ async def test_pinned_tool_rules_dynamic_tools_and_running_only_saved_state(serv
     assert first['status'] == 'completed'
     first_instr, tool_names = captured[0]
     assert 'Tool rules.' in first_instr
+    assert '{{mcp_hosts}}' in first_instr
+    assert 'Agent shell:' in first_instr
     assert 'request_gpu_profiles' not in first_instr
-    assert 'External MCP:' not in first_instr
-    assert 'Agent shell:' not in first_instr
     env_json = json.loads(first_instr.split('Administrative environment (informational; tools enforce access):\n', 1)[1].split('\nActive conversations', 1)[0])
     assert env_json['tools'] == sorted(tool_names)
-    assert env_json['human_type'] == 'root'
-    assert env_json['conversation_id'] == first['conversation_id']
+    assert 'human_type' not in env_json and 'conversation_id' not in env_json
     # Completed mutation must NOT appear in Saved execution state in the prompt on turn 2.
     second = await manager.chat({'userid': 'human', 'type': 2}, 'parent', first['conversation_id'], 'Follow up')
     assert second['status'] == 'completed'
@@ -2616,6 +2611,17 @@ async def test_peer_chat_context_tools_scope_cache_compaction_and_redaction(serv
     comp_msgs = runtime.load_history(service.store.open(service.store.one("SELECT messages FROM conversations WHERE id='compacted-conv'")['messages']), close_pending=False)
     service.store.execute('INSERT INTO conversation_compactions VALUES(?,?,?,?,?)',
                           ('compacted-conv', len(comp_msgs), _prefix_hash(comp_msgs), service.store.seal('Full compaction summary for vm-999'), 8))
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                          ('partial-comp-conv', 'parent', 'human', 'Partial Comp', 9,
+                           service.store.seal(json.loads(ModelMessagesTypeAdapter.dump_json([
+                               ModelRequest(parts=[UserPromptPart('HUGE_COVERED_PREFIX_TOKEN')]),
+                               ModelResponse(parts=[TextPart('Old compacted reply')]),
+                               ModelRequest(parts=[UserPromptPart('Recent tail request')]),
+                               ModelResponse(parts=[TextPart('Tail built vm-777')]),
+                           ])))))
+    partial_msgs = runtime.load_history(service.store.open(service.store.one("SELECT messages FROM conversations WHERE id='partial-comp-conv'")['messages']), close_pending=False)
+    service.store.execute('INSERT INTO conversation_compactions VALUES(?,?,?,?,?)',
+                          ('partial-comp-conv', 2, _prefix_hash(partial_msgs[:2]), service.store.seal('Covered summary with SUPERSECRET'), 9))
 
     summarizer_calls = []
 
@@ -2627,6 +2633,14 @@ async def test_peer_chat_context_tools_scope_cache_compaction_and_redaction(serv
                 assert info.function_tools == [] and info.output_tools == []
                 return ModelResponse(parts=[TextPart('Peer deployed vm-123 with SUPERSECRET')])
             return FunctionModel(summarize)
+        if conversation_id == 'partial-comp-conv':
+            def summarize_partial(messages, info):
+                body = str(messages)
+                assert 'HUGE_COVERED_PREFIX_TOKEN' not in body
+                assert 'Covered summary with [redacted]' in body
+                assert 'Tail built vm-777' in body
+                return ModelResponse(parts=[TextPart('Combined summary: vm-777')])
+            return FunctionModel(summarize_partial)
 
         step = {'n': 0}
 
@@ -2636,7 +2650,7 @@ async def test_peer_chat_context_tools_scope_cache_compaction_and_redaction(serv
                 yield {0: DeltaToolCall(name='list_conversations', json_args='{}', tool_call_id='lc1')}
             elif step['n'] == 2:
                 listed = messages[-1].parts[0].content
-                assert {c['id'] for c in listed} == {'peer-conv', 'empty-conv', 'compacted-conv', conv_id_holder['id']}
+                assert {c['id'] for c in listed} == {'peer-conv', 'empty-conv', 'compacted-conv', 'partial-comp-conv', conv_id_holder['id']}
                 assert 'SUPERSECRET' not in json.dumps(listed)
                 yield {0: DeltaToolCall(name='get_conversation_context', json_args=json.dumps({'conversation_id': 'peer-conv'}), tool_call_id='gc1')}
             elif step['n'] == 3:
@@ -2648,8 +2662,11 @@ async def test_peer_chat_context_tools_scope_cache_compaction_and_redaction(serv
                 yield {0: DeltaToolCall(name='get_conversation_context', json_args=json.dumps({'conversation_id': 'compacted-conv'}), tool_call_id='gc3')}
             elif step['n'] == 5:
                 assert messages[-1].parts[0].content['summary'] == 'Full compaction summary for vm-999'
-                yield {0: DeltaToolCall(name='get_conversation_context', json_args=json.dumps({'conversation_id': 'empty-conv'}), tool_call_id='gc4')}
+                yield {0: DeltaToolCall(name='get_conversation_context', json_args=json.dumps({'conversation_id': 'partial-comp-conv'}), tool_call_id='gc3b')}
             elif step['n'] == 6:
+                assert messages[-1].parts[0].content['summary'] == 'Combined summary: vm-777'
+                yield {0: DeltaToolCall(name='get_conversation_context', json_args=json.dumps({'conversation_id': 'empty-conv'}), tool_call_id='gc4')}
+            elif step['n'] == 7:
                 assert messages[-1].parts[0].content['summary'] == ''
                 yield {0: DeltaToolCall(name='get_conversation_context', json_args=json.dumps({'conversation_id': 'other-human'}), tool_call_id='gc5')}
             else:

@@ -401,10 +401,13 @@ async def test_builtin_skills_sync_preserves_ids_and_enforces_readonly(tmp_path)
     for aid, domain in ((APP_ROOT_AGENT, 'main-domain'), ('child', 'child-domain')):
         store.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials) VALUES(?,?,?,?,?,?)',
                       (aid, aid, domain, 'account', 'user', store.seal({})))
-    # Pre-seed a legacy agent-shell-host skill row with a custom UUID to verify ID preservation.
+    # Pre-seed a legacy agent-shell-host skill row with a custom UUID and a custom Main Agent skill named 'workspace'.
     store.execute("INSERT INTO skills(id,creator_agent_id,name,description,text,revision,created,updated) "
                   "VALUES('legacy-shell-id',?,'agent-shell-host','old desc',?,1,1,1)",
                   (APP_ROOT_AGENT, store.seal('old text')))
+    store.execute("INSERT INTO skills(id,creator_agent_id,name,description,text,revision,shared_agent_ids,created,updated) "
+                  "VALUES('custom-ws-id',?,'workspace','Custom ws',?,3,'[\"child\"]',1,1)",
+                  (APP_ROOT_AGENT, store.seal('Owner custom workspace procedure')))
     service = Service(store, SimpleNamespace())
     domains = [{'id': 'main-domain', 'level': 0}, {'id': 'child-domain', 'level': 1, 'parentdomainid': 'main-domain'}]
     service.agent_chain = lambda a: __import__('asyncio').sleep(
@@ -427,12 +430,16 @@ async def test_builtin_skills_sync_preserves_ids_and_enforces_readonly(tmp_path)
                   ('run', 'conv', 'running', APP_ROOT_AGENT, 1, 1, store.seal([])))
 
     skills = await service.list_skills({'_agent_id': 'child'})
-    assert {s['name'] for s in skills} == {
+    builtin_skills = [s for s in skills if s['builtin']]
+    assert {s['name'] for s in builtin_skills} == {
         'agent-shell-host', 'workspace', 'cloudstack-vm-lifecycle',
         'cloudstack-triage-and-recovery', 'guest-and-escalations',
     }
-    assert all(s['builtin'] is True and s['global_shared'] is True and s['can_edit'] is False for s in skills)
-    shell = next(s for s in skills if s['name'] == 'agent-shell-host')
+    assert all(s['global_shared'] is True and s['can_edit'] is False for s in builtin_skills)
+    custom_ws = next(s for s in skills if s['id'] == 'custom-ws-id')
+    assert custom_ws['builtin'] is False and custom_ws['revision'] == 3
+    assert (await service.get_skill({'_agent_id': 'child'}, 'custom-ws-id'))['text'] == 'Owner custom workspace procedure'
+    shell = next(s for s in builtin_skills if s['name'] == 'agent-shell-host')
     assert shell['id'] == 'legacy-shell-id' and shell['revision'] == 2
 
     # Idempotent re-sync does not bump revisions when description and text match.

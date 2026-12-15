@@ -278,12 +278,12 @@ The Main Agent and Global Admin start with a shipped default system prompt
 (`DEFAULT_INSTRUCTIONS`): short sections on role and method, CloudStack footguns,
 guests/escalations/retries, and safety/verification/reporting. It
 is only an editable default: the owner, a parent, or the agent itself can change
-or clear it, and the hub hardcodes no behavioral guidance beyond it. The runtime
-pins `TOOL_RULES` (trust boundaries, secrets, ownership/delegation prohibition,
-execution/recovery, API/VM semantics, skill lock-down, plus conditional GPU,
-external MCP, and shell clauses) and supplies cache-friendly environment state
-(`date_utc`, `app_version`, `agent`, `conversation_id`, `human_type`,
-`cloudstack` domain/account/`zones`/`quotas`, `available_api_count`, dynamic
+or clear it. Beyond that editable prompt, the runtime
+pins `TOOL_RULES` (trust boundaries, secrets and MCP-export placeholders,
+ownership/delegation prohibition, execution/recovery, API/VM/shell semantics,
+skill lock-down, plus conditional GPU request clauses) and supplies cache-friendly
+environment state (`date_utc`, `app_version`, `agent`, `cloudstack`
+domain/account/`zones`/`quotas` limits, `available_api_count`, dynamic
 `tools`, `skills` metadata, `secret_names`, `owner_ssh_public_key`, active-conversation
 count, pending/uncertain `Saved execution state`, and `Execution recovery`).
 A migration upgrades untouched shipped defaults and leaves customized prompts untouched.
@@ -419,9 +419,10 @@ Each of those is refused for a domain administrator and for every agent identity
   and descriptions are listed without loading full text.
 - Agents also have read-only `list_conversations` and `get_conversation_context`
   tools (hub runs and MCP export), strictly scoped to `(agent_id, human_id)`,
-  returning cached fingerprint-keyed summaries (reusing full-conversation
-  compaction summaries when available, otherwise summarizing with the agent's
-  compaction or chat model and caching encrypted in `conversation_context_cache`).
+  returning cached fingerprint-keyed summaries (reusing saved compaction
+  summaries when available so only any uncovered tail is summarized, otherwise
+  summarizing with the agent's compaction or chat model and caching encrypted in
+  `conversation_context_cache`).
 
 ## Quick switcher
 
