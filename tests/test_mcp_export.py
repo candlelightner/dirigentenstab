@@ -274,6 +274,9 @@ async def test_global_admin_key_acts_as_main_and_descendant_and_invalid_agent_re
     assert (await rpc(e, glob, 'tools/list', path='/mcp/nonexistent')).status_code == 403
     assert (await rpc(e, glob, 'tools/list', path='/mcp/disabled')).status_code == 403
     assert (await rpc(e, ga_key, 'tools/list', path='/mcp/disabled')).status_code == 403
+    _, ga_shell = mcp_export.shell_key(e.service, GLOBAL_ADMIN_AGENT, 'owner')
+    assert (await rpc(e, ga_shell, 'tools/list')).status_code == 200
+    assert (await rpc(e, ga_shell, 'tools/list', path='/mcp/child')).status_code == 403
 
 
 async def test_exports_start_propagates_startup_failure_without_deadlocking(e):
@@ -291,6 +294,12 @@ async def test_exports_start_propagates_startup_failure_without_deadlocking(e):
     with pytest.raises(RuntimeError, match='manager failed'):
         await asyncio.wait_for(broken.start(), timeout=2)
     assert broken.task is None
+
+    restarted = Exports(e.service, e.runtime)
+    await restarted.start()
+    await restarted.stop()
+    await restarted.start()
+    await restarted.stop()
 
 
 async def test_concurrent_vm_and_shell_key_minting_creates_one_key(e):

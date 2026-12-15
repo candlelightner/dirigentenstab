@@ -8,7 +8,6 @@ import ipaddress
 import re
 import secrets
 import socket
-import threading
 import time
 import uuid
 from urllib.parse import urlsplit
@@ -55,9 +54,6 @@ def export_hosts(service):
 
 def _digest(secret):
     return hashlib.sha256(secret.encode()).hexdigest()
-
-
-_MINT_LOCK = threading.Lock()
 
 
 def _mint(service, agent_id, label, created_by, *, seal=False, conn=None):
@@ -114,7 +110,7 @@ def vm_key(service, agent_id, vm_id):
     """The agent's reusable export token for one VM, minted on first use so the agent never sees it."""
     from .runtime import CURRENT_RUN
     label = 'vm:' + str(vm_id)
-    with _MINT_LOCK, service.store.connect() as conn:
+    with service.store.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
         row = conn.execute('SELECT sealed FROM mcp_export_keys WHERE agent_id=? AND label=? AND sealed IS NOT NULL '
                            'AND revoked IS NULL', (agent_id, label)).fetchone()
@@ -131,7 +127,7 @@ def vm_key(service, agent_id, vm_id):
 
 def shell_key(service, agent_id, created_by):
     """The agent's reusable export token for its shell container as (key id, token); minted on first use or after revocation."""
-    with _MINT_LOCK, service.store.connect() as conn:
+    with service.store.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
         row = conn.execute("SELECT id,sealed FROM mcp_export_keys WHERE agent_id=? AND label='shell' AND sealed IS NOT NULL "
                            'AND revoked IS NULL', (agent_id,)).fetchone()
@@ -151,6 +147,8 @@ async def authenticate(service, authorization, path_agent):
     acting = path_agent or key['agent_id'] or GLOBAL_ADMIN_AGENT
     target = await service.agent(acting)
     if key['agent_id'] and acting != key['agent_id']:
+        if key['sealed'] is not None:
+            raise PermissionError('This key cannot act as that agent')
         if key['agent_id'] == GLOBAL_ADMIN_AGENT:
             await service.agent(GLOBAL_ADMIN_AGENT)
         else:
@@ -183,6 +181,8 @@ class Exports:
             await self._start()
 
     async def _start(self):
+        if getattr(self.manager, '_has_started', False):
+            self.manager = StreamableHTTPSessionManager(self.server, json_response=True, stateless=True)
         ready = asyncio.Event()
 
         async def serve():

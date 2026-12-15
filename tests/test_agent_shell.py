@@ -567,39 +567,57 @@ async def test_shell_url_uses_the_tunnel_gateway_and_changes_the_config_label(sv
     assert any(c.startswith('sudo -n docker rm -f') for c in stale.commands)
 
 
-def test_shell_script_preserves_codex_sections_parses_jsonc_and_stays_quiet_noninteractive(tmp_path):
+def test_shell_script_preserves_codex_sections_mtime_and_stays_quiet_noninteractive(tmp_path):
     script = Path(__file__).parent.parent / 'docker' / 'agent-shell' / 'dirigentenstab.sh'
     home = tmp_path / 'home'
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
-    for tool in ('codex', 'opencode'):
-        stub = bin_dir / tool
-        stub.write_text('#!/bin/sh\nexit 0\n')
-        stub.chmod(0o755)
+    stub = bin_dir / 'codex'
+    stub.write_text('#!/bin/sh\nexit 0\n')
+    stub.chmod(0o755)
     (home / '.codex').mkdir(parents=True)
     (home / '.codex/config.toml').write_text(
         'model = "o3"\n\n[mcp_servers.dirigentenstab]\nurl = "http://old:3901/mcp/a"\n\n[mcp_servers.other]\ncommand = "echo"\n')
+    # Cross-volume login migration must preserve source mtime so an older local file never beats a newer one later.
+    (home / '.logins').mkdir()
+    (home / '.codex/auth.json').write_text('older-login')
+    os.utime(home / '.codex/auth.json', (1000, 1000))
+    env = {'HOME': str(home), 'PATH': f"{bin_dir}:{os.environ['PATH']}",
+           'DIRIGENTENSTAB_MCP_URL': URL, 'DIRIGENTENSTAB_MCP_KEY': 'dsk_dummy',
+           'DIRIGENTENSTAB_SHARED_LOGINS': '1'}
+    non_interactive = subprocess.run(['bash', '-c', f'. {script}'], env=env, check=True, capture_output=True, text=True)
+    assert non_interactive.stdout == '' and non_interactive.stderr == ''
+    assert int((home / '.logins/codex/auth.json').stat().st_mtime) == 1000
+    toml = (home / '.codex/config.toml').read_text()
+    assert 'model = "o3"' in toml and '[mcp_servers.other]' in toml and 'command = "echo"' in toml
+    assert 'http://old:3901' not in toml and URL in toml
+
+    # Interactive shell prints the login banner.
+    interactive = subprocess.run(['bash', '-ic', f'. {script}'], env=env, check=True, capture_output=True, text=True)
+    assert 'Hub MCP registered.' in interactive.stdout
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node not installed')
+def test_shell_script_parses_jsonc_opencode_config_and_ignores_broken_json(tmp_path):
+    script = Path(__file__).parent.parent / 'docker' / 'agent-shell' / 'dirigentenstab.sh'
+    home = tmp_path / 'home'
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    stub = bin_dir / 'opencode'
+    stub.write_text('#!/bin/sh\nexit 0\n')
+    stub.chmod(0o755)
     (home / '.config/opencode').mkdir(parents=True)
     (home / '.config/opencode/opencode.json').write_text(
         '{\n  // JSONC comment with "https://x"\n  "theme": "dark", /* block */\n  "arr": [1, 2,],\n}\n')
     env = {'HOME': str(home), 'PATH': f"{bin_dir}:{os.environ['PATH']}",
            'DIRIGENTENSTAB_MCP_URL': URL, 'DIRIGENTENSTAB_MCP_KEY': 'dsk_dummy'}
-    non_interactive = subprocess.run(['bash', '-c', f'. {script}'], env=env, check=True, capture_output=True, text=True)
-    assert non_interactive.stdout == '' and non_interactive.stderr == ''
-    toml = (home / '.codex/config.toml').read_text()
-    assert 'model = "o3"' in toml and '[mcp_servers.other]' in toml and 'command = "echo"' in toml
-    assert 'http://old:3901' not in toml and URL in toml
+    subprocess.run(['bash', '-c', f'. {script}'], env=env, check=True, capture_output=True, text=True)
     opencode = json.loads((home / '.config/opencode/opencode.json').read_text())
     assert opencode['theme'] == 'dark' and opencode['mcp']['dirigentenstab']['url'] == URL
 
-    # Broken opencode.json fails gracefully without stack trace or clobbering.
     (home / '.config/opencode/opencode.json').write_text('{not valid json')
     broken = subprocess.run(['bash', '-c', f'. {script}'], env=env, check=True, capture_output=True, text=True)
     assert broken.stderr == '' and (home / '.config/opencode/opencode.json').read_text() == '{not valid json'
-
-    # Interactive shell prints the login banner.
-    interactive = subprocess.run(['bash', '-ic', f'. {script}'], env=env, check=True, capture_output=True, text=True)
-    assert 'Hub MCP registered.' in interactive.stdout
 
 
 def test_dockerfile_and_host_skill_harden_sudoers_and_default_docker_bridge():

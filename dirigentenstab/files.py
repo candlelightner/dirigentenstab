@@ -1,5 +1,6 @@
 """VM file transfers over the managed SFTP connection: session-bound download grants and upload helper."""
 import asyncio
+from contextlib import suppress
 import posixpath
 import os
 import re
@@ -88,10 +89,32 @@ async def store_upload(sftp, directory, upload, overwrite=False):
             raise FileExistsError(name)
         except (asyncssh.SFTPNoSuchFile, FileNotFoundError):
             pass
-    async with asyncio.timeout(120):
-        async with sftp.open(target, 'wb') as out:
-            async for chunk in upload.iterate(chunk_size=CHUNK):
-                await out.write(chunk)
+    temp = posixpath.join(directory, f'.upload-{secrets.token_hex(8)}')
+    try:
+        async with asyncio.timeout(30):
+            handle = await sftp.open(temp, 'wb')
+        async with handle:
+            chunks = upload.iterate(chunk_size=CHUNK)
+            while True:
+                async with asyncio.timeout(30):
+                    chunk = await anext(chunks, None)
+                if chunk is None:
+                    break
+                async with asyncio.timeout(30):
+                    await handle.write(chunk)
+        async with asyncio.timeout(15):
+            if overwrite:
+                await sftp.posix_rename(temp, target)
+            else:
+                try:
+                    await sftp.rename(temp, target)
+                except asyncssh.SFTPFailure:
+                    raise FileExistsError(name) from None
+    except BaseException:
+        with suppress(Exception):
+            async with asyncio.timeout(10):
+                await sftp.remove(temp)
+        raise
 
 
 class VMFiles:

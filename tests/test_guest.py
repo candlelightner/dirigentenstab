@@ -332,6 +332,43 @@ async def test_unauthorized_vm_never_expands_secrets(guest, monkeypatch):
     assert expanded == []
 
 
+async def test_queued_secret_write_revalidates_target_inside_slot_and_rejects_directories(guest, tmp_path, monkeypatch):
+    allowed = True
+    ssh_calls = []
+
+    async def target(agent_id, vm_id):
+        if not allowed:
+            raise PermissionError('revoked while queued')
+        return '127.0.0.1', {'username': 'dirigent', 'private_key': b'', 'host_key': '', 'port': 22}
+
+    def conn(address, record):
+        ssh_calls.append(address)
+        raise OSError('should not connect')
+
+    monkeypatch.setattr(guest, '_target', target)
+    monkeypatch.setattr(guest, '_connection', conn)
+    guest.slots = asyncio.Semaphore(1)
+    async with guest.slots:
+        queued = asyncio.create_task(guest.write_vm_secret_file('agent', 'vm', '/tmp/s', '{{secret:GH_TOKEN}}'))
+        await asyncio.sleep(0)
+        allowed = False
+    with pytest.raises(PermissionError, match='revoked while queued'):
+        await queued
+    assert ssh_calls == []
+
+
+def test_secret_write_script_rejects_existing_directory(tmp_path):
+    import subprocess
+    target_dir = tmp_path / 'existing-dir'
+    target_dir.mkdir()
+    script = ('umask 077; p=$1; case $p in "~/"*) p=$HOME/${p#"~/"};; esac; '
+              'case $p in */) exit 1;; esac; [ -d "$p" ] && exit 1; '
+              'd=$(dirname "$p"); mkdir -p "$d" && t=$(mktemp "$d/.tmp.XXXXXX") && '
+              '{ cat > "$t" && chmod 600 "$t" && [ ! -d "$p" ] && mv -f "$t" "$p" || { rm -f "$t"; exit 1; }; }')
+    proc = subprocess.run(['sh', '-c', script, 'sh', str(target_dir)], input='secret', text=True, capture_output=True)
+    assert proc.returncode != 0 and list(target_dir.iterdir()) == []
+
+
 async def test_asset_size_limit_error_reports_asset_limit_not_8_mib(guest, tmp_path, monkeypatch):
     import hashlib
     from scripts.stage_guest_asset import stage

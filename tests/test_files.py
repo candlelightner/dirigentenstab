@@ -157,6 +157,32 @@ async def test_store_upload_detects_dangling_symlink_as_existing(sftp_server):
             await store_upload(sftp, '/', Upload('dangling', b'payload'))
 
 
+async def test_store_upload_timeout_preserves_existing_file_and_cleans_temp(sftp_server, monkeypatch):
+    import asyncio
+    from dirigentenstab import files as files_module
+
+    port, root = sftp_server
+
+    class StallingUpload:
+        name = 'b.txt'
+
+        def size(self):
+            return 10
+
+        async def iterate(self, chunk_size=1024):
+            yield b'part'
+            await asyncio.sleep(5)
+
+    real_timeout = asyncio.timeout
+    monkeypatch.setattr(files_module.asyncio, 'timeout', lambda seconds: real_timeout(0.05 if seconds == 30 else seconds))
+    async with asyncssh.connect('127.0.0.1', port, known_hosts=None, config=None) as conn:
+        sftp = await conn.start_sftp_client()
+        with pytest.raises(TimeoutError):
+            await store_upload(sftp, '/', StallingUpload(), overwrite=True)
+    assert (root / 'b.txt').read_text() == 'hello'
+    assert not list(root.glob('.upload-*'))
+
+
 async def test_download_closes_connection_when_cancelled_during_setup():
     import asyncio
     from dirigentenstab.files import VMFiles

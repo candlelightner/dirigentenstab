@@ -24,16 +24,20 @@ def refusal(status):
     """Message for the first host that is not Up in a fresh status, else None."""
     if not status or status['stale']:
         return None
-    for host in status.get('hosts') or []:
+    hosts = status.get('hosts')
+    if not isinstance(hosts, list):
+        return None
+    for host in hosts:
         if not isinstance(host, dict):
             continue
-        if host.get('status') != 'Up':
+        host_status = host.get('status')
+        if isinstance(host_status, str) and host_status != 'Up':
             try:
                 since = time.strftime('%H:%M', time.localtime(float(host['since'])))
                 when = f' since {since}'
             except (KeyError, TypeError, ValueError, OverflowError, OSError):
                 when = ''
-            return (f"CloudStack host {host.get('name')} is {host.get('status')}{when}; managed deployment "
+            return (f"CloudStack host {host.get('name')} is {host_status}{when}; managed deployment "
                     'refused before dispatch. Check platform_status and retry once the host is Up.')
     return None
 

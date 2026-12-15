@@ -73,7 +73,9 @@ async def test_preflight_proceeds_when_stale_or_missing(service, tmp_path, stale
         await service._deploy_managed({'id': 'parent'}, NoCloud(), {})
 
 
-def test_refusal_handles_missing_or_none_since():
+def test_refusal_handles_missing_or_none_since_and_malformed_hosts():
     for host in ({'name': 'kvm1', 'status': 'Disconnected'}, {'name': 'kvm1', 'status': 'Disconnected', 'since': None}):
         msg = refusal({'stale': False, 'hosts': [host]})
         assert msg and 'CloudStack host kvm1 is Disconnected' in msg and 'refused before dispatch' in msg
+    assert refusal({'stale': False, 'hosts': 1}) is None
+    assert refusal({'stale': False, 'hosts': [{}]}) is None

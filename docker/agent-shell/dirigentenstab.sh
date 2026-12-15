@@ -11,7 +11,7 @@ dirigentenstab_share_login() {  # $1 path under $HOME, $2 path under ~/.logins
         mkdir -p "$(dirname "$store")" && chmod 700 "$(dirname "$store")"
         if [ ! -e "$store" ] || [ "$path" -nt "$store" ]; then
             local tmp
-            tmp=$(mktemp "$(dirname "$store")/.tmp.XXXXXX") && chmod 600 "$tmp" && cat "$path" > "$tmp" && mv -f "$tmp" "$store" && rm -f "$path" || rm -f "$tmp"
+            tmp=$(mktemp "$(dirname "$store")/.tmp.XXXXXX") && chmod 600 "$tmp" && cat "$path" > "$tmp" && touch -r "$path" "$tmp" && mv -f "$tmp" "$store" && rm -f "$path" || rm -f "$tmp"
         else
             rm -f "$path"
         fi

@@ -103,10 +103,15 @@ class Guest:
         )
 
     async def run_vm_command(self, agent_id: str, vm_id: str, command: str, timeout: int = 120,  # noqa: ASYNC109
-                             env: dict | None = None, *, _stdin: str | None = None, _target: tuple | None = None):
+                             env: dict | None = None, *, _stdin: str | None = None):
+        result, _ = await self._run_vm(agent_id, vm_id, command, timeout, env, stdin=_stdin)
+        return result
+
+    async def _run_vm(self, agent_id: str, vm_id: str, command: str, seconds: int = 120,
+                      env: dict | None = None, *, stdin: str | None = None, expand_stdin: bool = False):
         if not isinstance(command, str) or not command.strip() or len(command) > 32768 or '\0' in command:
             raise ValueError('Command must contain 1–32768 characters without NUL')
-        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 600:
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or not 1 <= seconds <= 600:
             raise ValueError('Timeout must be between 1 and 600 seconds')
         if env:
             if (not isinstance(env, dict) or len(env) > 32 or any(
@@ -117,6 +122,7 @@ class Guest:
         output = {'stdout': bytearray(), 'stderr': bytearray()}
         result = {'exit_code': None, 'stdout': '', 'stderr': '', 'timeout': False, 'error': None, 'executed': False}
         limit = self.service.settings.max_output
+        stdin_bytes = 0
 
         async def drain(reader, name):
             while data := await reader.read(8192):
@@ -126,8 +132,8 @@ class Guest:
                     raise OutputLimit()
 
         try:
-            async with self.slots, asyncio.timeout(timeout):
-                address, record = _target or await self._target(agent_id, vm_id)
+            async with self.slots, asyncio.timeout(seconds):
+                address, record = await self._target(agent_id, vm_id)
                 if env:
                     # The script travels over stdin, so expanded secrets never appear in a process list on either side.
                     exports = ''
@@ -136,13 +142,17 @@ class Guest:
                         if '\0' in expanded:
                             raise ValueError('env values must not contain NUL')
                         exports += f'export {key}={shlex.quote(expanded)}\n'
-                    _stdin = exports + command
+                    stdin = exports + command
                     command = 'if command -v bash >/dev/null 2>&1; then exec bash -c \'eval "$(cat)"\'; else exec sh -c \'eval "$(cat)"\'; fi'
+                elif expand_stdin and stdin is not None:
+                    stdin = await self.service.expand_secrets(agent_id, stdin, vm_id)
+                if stdin is not None:
+                    stdin_bytes = len(stdin.encode())
                 async with self._connection(address, record) as connection:
                     async with connection.create_process(command, encoding=None) as process:
                         result['executed'] = True
-                        if _stdin is not None:
-                            process.stdin.write(_stdin.encode())
+                        if stdin is not None:
+                            process.stdin.write(stdin.encode())
                             process.stdin.write_eof()
                         tasks = [asyncio.create_task(drain(process.stdout, 'stdout')),
                                  asyncio.create_task(drain(process.stderr, 'stderr')),
@@ -168,25 +178,21 @@ class Guest:
             result['error'] = 'SSH connection or guest execution failed; verify access and host key'
         result.update({name: value.decode('utf-8', errors='replace') for name, value in output.items()})
         self.service.store.audit(agent_id, 'run_vm_command', vm_id, 'error' if result['error'] else 'ok')
-        return self.service.redact(result)
+        return self.service.redact(result), stdin_bytes
 
     async def write_vm_secret_file(self, agent_id: str, vm_id: str, path: str, content: str):
         """Write content with {{secret:NAME}} placeholders to a mode 600 file on an enrolled VM, fed through stdin."""
         if (not isinstance(path, str) or not isinstance(content, str) or not 1 <= len(path) <= 1024 or '\0' in path
                 or not path.startswith(('/', '~/')) or len(content) > MAX_FILE):
             raise ValueError('Path must be absolute or start with ~/ and content must fit the transfer limit')
-        try:
-            target = await self._target(agent_id, vm_id)
-        except (PermissionError, ValueError):
-            self.service.store.audit(agent_id, 'run_vm_command', vm_id, 'denied')
-            raise
-        content = await self.service.expand_secrets(agent_id, content, vm_id)
         script = ('umask 077; p=$1; case $p in "~/"*) p=$HOME/${p#"~/"};; esac; '
+                  'case $p in */) exit 1;; esac; [ -d "$p" ] && exit 1; '
                   'd=$(dirname "$p"); mkdir -p "$d" && t=$(mktemp "$d/.tmp.XXXXXX") && '
-                  '{ cat > "$t" && chmod 600 "$t" && mv -f "$t" "$p" || { rm -f "$t"; exit 1; }; }')
-        result = await self.run_vm_command(agent_id, vm_id, f'sh -c {shlex.quote(script)} sh {shlex.quote(path)}',
-                                           _stdin=content, _target=target)
-        return {**result, 'path': path, 'bytes': len(content.encode())} if result['exit_code'] == 0 else result
+                  '{ cat > "$t" && chmod 600 "$t" && [ ! -d "$p" ] && mv -f "$t" "$p" || { rm -f "$t"; exit 1; }; }')
+        result, written = await self._run_vm(
+            agent_id, vm_id, f'sh -c {shlex.quote(script)} sh {shlex.quote(path)}',
+            stdin=content, expand_stdin=True)
+        return {**result, 'path': path, 'bytes': written} if result['exit_code'] == 0 else result
 
     def _workspace(self, agent_id):
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', agent_id):
