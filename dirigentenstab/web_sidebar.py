@@ -161,11 +161,11 @@ def build_sidebar(ctx):
         with ui.column().classes('h-full w-full no-wrap p-3 gap-3'):
             with ui.row().classes('w-full items-center no-wrap'):
                 ctx.sidebar_select = ui.select(['Agents', 'VMs', 'Workspaces', 'Skills'], multiple=True, value=['Agents']).props(
-                    'dense options-dense').classes('sidebar-view-select text-base font-semibold min-w-[140px] max-w-[180px]').mark('sidebar_view_select')
+                    'dense options-dense aria-label="Sidebar view"').classes('sidebar-view-select text-base font-semibold min-w-[140px] max-w-[180px]').mark('sidebar_view_select')
                 ctx.sidebar_select.disable()
                 ui.space()
                 ui.button(icon='close', on_click=lambda: ctx.drawer.run_method('hide')).props('flat round aria-label="Close agent hierarchy"')
-                ctx.sort_button = ui.button(icon='sort').props('flat round aria-label="Sort hierarchy"').mark('sidebar_sort')
+                ctx.sort_button = ui.button(icon='sort').props('flat round aria-label="Sort hierarchy" aria-haspopup="menu"').mark('sidebar_sort')
                 ctx.sort_button.disable()
                 ctx.sort = 'Name'
                 ctx.sort_checks = {}
@@ -371,9 +371,10 @@ def setup_sidebar(ctx):
                     async def add_agent():
                         add_button.disable()
                         try:
-                            child = await service.add_domain_agent(await actor(), identifier, name.value.strip())
+                            child = await service.add_domain_agent(await actor(), identifier, (name.value or '').strip())
                         finally:
-                            add_button.enable()
+                            if not domain_dialog.is_deleted:
+                                add_button.enable()
                         domain_dialog.close()
                         await ctx.refresh()
                         await ctx.show_agent(child['id'])
@@ -383,7 +384,7 @@ def setup_sidebar(ctx):
                 if ctx.tree.props.get('selected') == 'domain:' + identifier:
                     ctx.tree.props['selected'] = 'agent:' + state['agent'] if state.get('agent') and not state.get('current_vm') else None
                     ctx.tree.update()
-            domain_dialog.on('hide', restore_selection)
+            domain_dialog.on('hide', lambda: (restore_selection(), domain_dialog.delete()))
             ctx.close_drawer()
             domain_dialog.open()
         elif kind == 'vm':

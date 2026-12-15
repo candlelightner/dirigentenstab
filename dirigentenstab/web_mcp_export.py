@@ -40,17 +40,24 @@ def keys_panel(ctx, agent_id=None):
             rows.clear()
             with rows:
                 for key in keys:
-                    with ui.row().classes('w-full items-center justify-between no-wrap'):
+                    with ui.row().classes('w-full items-center justify-between no-wrap gap-2'):
                         used = time.strftime('%Y-%m-%d %H:%M', time.localtime(key['last_used'])) if key['last_used'] else 'never'
                         ui.label(f"{key['label']} · created {time.strftime('%Y-%m-%d', time.localtime(key['created']))}"
-                                 f' · last used {used}').classes('text-sm min-w-0')
+                                 f' · last used {used}').classes('text-sm flex-1 min-w-0 break-words')
                         ui.button('Revoke', on_click=lambda key_id=key['id']: protect(lambda: revoke(key_id))).props('flat').props(
-                            'color=negative').mark('mcp-revoke')
+                            'color=negative').classes('shrink-0').mark('mcp-revoke')
 
         async def create():
-            token = await mcp_export.create_key(service, await actor(), agent_id, label.value or '')
-            label.set_value('')
-            await load()
+            if not create_button.enabled:
+                return
+            create_button.disable()
+            try:
+                token = await mcp_export.create_key(service, await actor(), agent_id, label.value or '')
+                label.set_value('')
+                await load()
+            finally:
+                if not create_button.is_deleted:
+                    create_button.enable()
             shown = snippets(mcp_export.export_url(service), token)
             with ui.dialog() as dialog, ui.card().classes('w-full max-w-xl min-w-0 gap-2'):
                 ui.label('MCP export key created').classes('text-xl font-semibold')
@@ -63,5 +70,6 @@ def keys_panel(ctx, agent_id=None):
             dialog.on('hide', dialog.delete)
             dialog.open()
 
-        ui.button('Create key', icon='add', on_click=lambda: protect(create)).props('outline').mark('mcp-create')
+        label.on('keydown.enter', lambda: protect(create))
+        create_button = ui.button('Create key', icon='add', on_click=lambda: protect(create)).props('outline').mark('mcp-create')
         ui.timer(0.01, lambda: protect(load), once=True)

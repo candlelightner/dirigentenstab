@@ -101,7 +101,7 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
 .body--dark small{color:#b5b0aa}.body--dark [role=alert]{color:#f87171}</style></head><body><main>
 <h1><img src="/signet.svg" alt="" style="height:1.2em;vertical-align:-.25em;margin-right:.4rem">Dirigentenstab</h1><p>Sign in with your CloudStack account.</p>''' + error + '''
 <form action="/auth/login" method="post">
-<label>Username<input name="username" autocomplete="username" required maxlength="255"></label>
+<label>Username<input name="username" autocomplete="username" autofocus required maxlength="255"></label>
 <label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="1024"></label>
 <label>CloudStack domain<input name="domain" value="/" required maxlength="1024"></label>
 <button type="submit">Sign in</button></form>
@@ -276,6 +276,14 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
             (() => { const ago = ts => { const s = Math.max(0, (Date.now() - Date.parse(ts)) / 1000);
                     return s < 60 ? 'just now' : s < 3600 ? Math.floor(s / 60) + ' min ago' : s < 86400 ? Math.floor(s / 3600) + ' h ago'
                         : new Date(ts).toLocaleDateString(); };
+                window.dsCopy = async (btn, text) => {
+                    if (!navigator.clipboard?.writeText) return;
+                    try { await navigator.clipboard.writeText(text); } catch (_) { return; }
+                    const icon = btn?.querySelector('.q-icon');
+                    if (!icon) return;
+                    clearTimeout(btn._copyTimer);
+                    icon.textContent = 'check';
+                    btn._copyTimer = setTimeout(() => { icon.textContent = 'content_copy'; }, 1500); };
                 const sweep = () => { for (const el of document.querySelectorAll('.messages .msg-time[data-ts]')) {
                         if (!el.dataset.ts || isNaN(Date.parse(el.dataset.ts))) continue;
                         el.textContent = ago(el.dataset.ts); el.title = new Date(el.dataset.ts).toLocaleString(); }
@@ -283,7 +291,8 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
                         if (pre.querySelector('.code-copy')) continue;
                         const b = document.createElement('button'); b.type = 'button'; b.className = 'code-copy';
                         b.setAttribute('aria-label', 'Copy code'); b.innerHTML = '<i class="q-icon material-icons">content_copy</i>';
-                        b.onclick = () => navigator.clipboard.writeText(pre.querySelector('code')?.textContent ?? pre.textContent);
+                        b.onclick = () => window.dsCopy(b, pre.querySelector('code')?.textContent
+                            ?? [...pre.childNodes].filter(n => n !== b).map(n => n.textContent).join(''));
                         pre.appendChild(b); } };
                 setInterval(sweep, 2000); window.dsSweep = sweep; })();
         </script>""")

@@ -92,11 +92,13 @@ async def test_browser_vm_file_browser_lists_downloads_uploads_and_restores(brow
         await files.get_by_text('docs', exact=True).wait_for()
         await files.get_by_text(re.compile(r'^long-name-x+\.txt$')).wait_for()
         await playwright.expect(pane.get_by_label('Path', exact=True)).to_have_value('/')
+        await playwright.expect(pane.get_by_role('button', name='Parent directory', exact=True)).to_be_disabled()
         # Directories first, then files.
         names = await files.locator('.q-item__label:not(.q-item__label--caption)').all_inner_texts()
         assert names[0] == 'docs'
         await files.get_by_text('docs', exact=True).click()
         await playwright.expect(pane.get_by_label('Path', exact=True)).to_have_value('/docs')
+        await playwright.expect(pane.get_by_role('button', name='Parent directory', exact=True)).to_be_enabled()
         async with page.expect_download() as download:
             await pane.get_by_role('button', name='Download report.txt', exact=True).click()
         saved = await download.value
@@ -119,6 +121,7 @@ async def test_browser_vm_file_browser_lists_downloads_uploads_and_restores(brow
         assert not (state / 'vm-files' / 'docs' / 'huge.bin').exists()
         await pane.get_by_role('button', name='Parent directory', exact=True).click()
         await playwright.expect(pane.get_by_label('Path', exact=True)).to_have_value('/')
+        await playwright.expect(pane.get_by_role('button', name='Parent directory', exact=True)).to_be_disabled()
         await pane.get_by_label('Path', exact=True).fill('/b.txt')
         await pane.get_by_label('Path', exact=True).press('Enter')
         await pane.locator('[data-marker="terminal_error"], .text-red-600').filter(visible=True).wait_for()
@@ -2669,9 +2672,18 @@ async def test_browser_message_actions_copy_retry_edit_and_code_copy(browser_app
         await humans.first.hover()
         await humans.first.get_by_role('button', name='Copy message').click()
         assert await page.evaluate('navigator.clipboard.readText()') == 'markdown stress'
+        await playwright.expect(humans.first.get_by_role('button', name='Copy message').locator('.q-icon')).to_have_text('check')
         await page.locator('.markdown pre').hover()
         await page.locator('.markdown pre .code-copy').click()
         assert await page.evaluate('navigator.clipboard.readText()') == await page.locator('.markdown pre code').text_content()
+        await playwright.expect(page.locator('.markdown pre .code-copy .q-icon')).to_have_text('check')
+        # A <pre> without <code> excludes the appended .code-copy button text ("content_copy").
+        await page.evaluate("""() => {
+            const p = document.createElement('pre'); p.id = 'raw-pre'; p.textContent = 'plain code';
+            document.querySelector('.markdown').appendChild(p); window.dsSweep();
+        }""")
+        await page.locator('#raw-pre .code-copy').click()
+        assert await page.evaluate('navigator.clipboard.readText()') == 'plain code'
         await agents.last.hover()
         await agents.last.get_by_role('button', name='Copy message').click()
         assert '## Infrastructure report' in await page.evaluate('navigator.clipboard.readText()')
@@ -2709,6 +2721,10 @@ async def test_browser_resources_panel_persists_state_and_shows_domain_usage(bro
             await playwright.expect(panel).to_contain_text('kvm1 Up since 2 h')
             await playwright.expect(panel).to_contain_text('kvm1 CPU 12% · memory 8.0 of 32.0 GB')
             await playwright.expect(panel).to_contain_text('restart-cloudstack-agent · 2 d ago')
+            bar = panel.locator('[role="progressbar"]').first
+            await playwright.expect(bar).to_have_attribute('aria-valuemin', '0')
+            await playwright.expect(bar).to_have_attribute('aria-valuemax', '100')
+            await playwright.expect(bar).to_have_attribute('aria-valuenow', '90')
             await select_agent(page, 'Research Admin')
             await ensure_navigation_open(page)
             await playwright.expect(panel).to_contain_text('VMs 2 of 10')
@@ -3068,5 +3084,73 @@ async def test_browser_quick_switcher_toggles_ignores_modal_leaves_vm_and_sideba
         await page.get_by_role('dialog').wait_for(state='hidden')
         await domain_node.click()
         await page.get_by_role('dialog').get_by_label('Agent name', exact=True).wait_for()
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await browser.close()
+
+
+async def test_browser_part_b_qol_accessibility_mobile_wrap_and_dialog_cleanup(browser_app):
+    url, state = browser_app
+    from dirigentenstab.store import Store
+
+    (state / 'vm-files' / 'empty').mkdir(parents=True, exist_ok=True)
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 390, 'height': 844})
+        await page.goto(url + '/login')
+        await playwright.expect(page.get_by_label('Username', exact=True)).to_be_focused()
+        await page.get_by_label('Username', exact=True).fill('alice')
+        await page.get_by_label('Password', exact=True).fill('browser-fixture-password')
+        await page.get_by_role('button', name='Sign in', exact=True).click()
+        await wait_ready(page)
+        # Sidebar ARIA attributes.
+        await ensure_navigation_open(page)
+        await playwright.expect(page.get_by_label('Sidebar view', exact=True)).to_be_visible()
+        await playwright.expect(page.get_by_role('button', name='Sort hierarchy', exact=True)).to_have_attribute('aria-haspopup', 'menu')
+        await page.get_by_role('button', name='Close agent hierarchy', exact=True).click()
+        # Long unbroken MCP key label wraps without pushing Revoke off-screen, and Configure closes cleanly.
+        await open_configuration(page)
+        await page.get_by_role('dialog').wait_for()
+        await page.get_by_text('MCP export', exact=True).click()
+        key_input = page.get_by_label('Key label', exact=True)
+        await key_input.fill('K' * 64)
+        await key_input.press('Enter')
+        await page.get_by_role('dialog').last.get_by_role('button', name='Close', exact=True).click()
+        revoke = page.get_by_role('button', name='Revoke', exact=True)
+        await revoke.wait_for()
+        box = await revoke.bounding_box()
+        assert box and box['x'] >= 0 and box['x'] + box['width'] <= 390
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await page.get_by_role('button', name='Cancel', exact=True).click()
+        await page.locator('.q-dialog').wait_for(state='detached')
+        # Chat image thumbnail keyboard open + visible Close button.
+        await page.locator('.conversation input[type=file]').set_input_files(
+            files=[{'name': 'thumb.png', 'mimeType': 'image/png', 'buffer': png(8, 8)}])
+        await page.locator('.attachment').first.wait_for()
+        await page.get_by_role('button', name='Send', exact=True).click()
+        await page.get_by_text('Image received: image/png', exact=True).wait_for()
+        thumb = page.locator('.chat-image').first
+        await playwright.expect(thumb).to_have_attribute('role', 'button')
+        await playwright.expect(thumb).to_have_attribute('tabindex', '0')
+        await thumb.focus()
+        await page.keyboard.press('Enter')
+        await page.locator('.chat-image-large').last.wait_for()
+        await page.get_by_role('dialog').get_by_role('button', name='Close', exact=True).click()
+        await page.locator('.chat-image-large').wait_for(state='hidden')
+        # Escalation inbox shows "just now" when created < 60s ago.
+        store = Store(str(state / 'browser.db'), str(state / 'master'))
+        conversation = store.one('SELECT * FROM conversations ORDER BY created DESC')
+        run = store.one('SELECT * FROM chat_runs WHERE conversation_id=?', (conversation['id'],))
+        now = int(time.time())
+        store.execute('INSERT INTO escalation_requests (id,agent_id,conversation_id,run_id,call_id,human_id,command,description,'
+                      "reason,params,status,created,updated) VALUES('inbox-now',?,?,?,'other',?,'listVolumes','Just now goal',"
+                      "'Reason',?,'pending',?,?)", (conversation['agent_id'], conversation['id'], run['id'], conversation['human_id'], store.seal({}), now - 5, now))
+        await page.get_by_role('button', name='Escalation requests: 1 pending', exact=True).click()
+        await playwright.expect(page.get_by_role('dialog').locator('.escalation-summary').first).to_contain_text('just now')
+        await page.get_by_role('dialog').get_by_role('button', name='Close', exact=True).click()
+        # Empty folder placeholder in VM Files view.
+        await page.goto(url + '/?vm=00000000-0000-0000-0000-000000000004&mode=files')
+        files = page.locator('.files-pane')
+        await files.get_by_text('empty', exact=True).click()
+        await files.get_by_text('Empty folder', exact=True).wait_for()
         assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
         await browser.close()

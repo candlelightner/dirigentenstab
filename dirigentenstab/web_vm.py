@@ -30,6 +30,14 @@ def arrow(final, ctrl, alt):
     return f'\x1b[1;{mod}{final}' if mod > 1 else f'\x1b[{final}'
 
 
+def format_size(size):
+    for unit in ('B', 'KiB', 'MiB'):
+        if size < 1024:
+            return f'{size} {unit}' if unit == 'B' else f'{size:.1f} {unit}'
+        size /= 1024
+    return f'{size:.1f} GiB'
+
+
 class Mods:
     """Ctrl/Alt key-bar state: off, armed (next key only) or locked (until tapped again)."""
     DOUBLE_TAP = 0.4
@@ -161,7 +169,7 @@ def build_vm_view(ctx):
                     window.addEventListener('resize', refit); }})();</script>""")
         with ui.column().classes('files-pane w-full flex-1 min-h-0 min-w-0 gap-1 no-wrap') as ctx.files_pane:
             with ui.row().classes('w-full items-center gap-1 no-wrap'):
-                ui.button(icon='arrow_upward', on_click=lambda: protect(lambda: ctx.list_dir(posixpath.dirname(ctx.files_dir)))).props(
+                ctx.files_up = ui.button(icon='arrow_upward', on_click=lambda: protect(lambda: ctx.list_dir(posixpath.dirname(ctx.files_dir)))).props(
                     'flat round dense aria-label="Parent directory"').mark('files_up')
                 ctx.files_path = ui.input().props('dense outlined aria-label="Path"').classes('flex-1 min-w-0').mark('files_path')
                 ctx.files_path.on('keydown.enter', lambda: protect(lambda: ctx.list_dir(ctx.files_path.value)))
@@ -503,6 +511,8 @@ def setup_vm(ctx):
         request, listing = ssh_request, listing + 1
         mine = listing
         ctx.terminal_error.set_visibility(False)
+        ctx.files_path.props('loading')
+        ctx.files_up.disable()
         try:
             full = await files_sftp.realpath(path or '.')
             entries = await files_sftp.readdir(full)
@@ -520,12 +530,19 @@ def setup_vm(ctx):
                 ctx.terminal_error.set_text(str(exc))
                 ctx.terminal_error.set_visibility(True)
             return
+        finally:
+            if request == ssh_request and mine == listing:
+                ctx.files_path.props(remove='loading')
+                ctx.files_up.set_enabled(ctx.files_dir != '/')
         if request != ssh_request or mine != listing:  # a newer navigation superseded this listing
             return
         ctx.files_dir = full
         ctx.files_path.set_value(full)
+        ctx.files_up.set_enabled(full != '/')
         ctx.files_list.clear()
         with ctx.files_list:
+            if not rows:
+                ui.label('Empty folder').classes('text-sm text-stone-500 p-3')
             for is_file, _, name, size, mtime in rows:
                 with ui.item(on_click=None if is_file else (lambda n=name: protect(lambda: ctx.list_dir(posixpath.join(ctx.files_dir, n))))).props(
                         '' if is_file else 'clickable').classes('w-full'):
@@ -533,8 +550,10 @@ def setup_vm(ctx):
                         ui.icon('description' if is_file else 'folder')
                     with ui.item_section().classes('min-w-0'):
                         ui.item_label(name).classes('truncate')
-                        ui.item_label((f'{size:,} B · ' if is_file else '') + (
-                            time.strftime('%Y-%m-%d %H:%M', time.localtime(mtime)) if mtime else '')).props('caption')
+                        meta = ([format_size(size)] if is_file else []) + (
+                            [time.strftime('%Y-%m-%d %H:%M', time.localtime(mtime))] if mtime else [])
+                        if meta:
+                            ui.item_label(' · '.join(meta)).props('caption')
                     if is_file:
                         with ui.item_section().props('side'):
                             ui.button(icon='download', on_click=lambda n=name: protect(lambda: download_file(n))).props(
@@ -549,6 +568,7 @@ def setup_vm(ctx):
         if not vm_id:
             return
         ctx.files_dir = '.'
+        ctx.files_up.disable()
         ctx.files_list.clear()
         ctx.terminal_error.set_visibility(False)
         ctx.disconnect_btn.disable()

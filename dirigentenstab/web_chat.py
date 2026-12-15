@@ -9,6 +9,7 @@ from . import thinking
 from .images import ACCEPT, MAX_IMAGE_BYTES, MEDIA_TYPES, data_url, validate_images
 from .diagnostics import diagnose
 from .runtime import deletion_block
+from .web_resources import ago
 from .web_sidebar import agent_label
 
 
@@ -195,10 +196,7 @@ MARKERS = {'queued': ('◷', 'Queued'), 'running': ('▶', 'Running'),
 
 def relative_date(timestamp):
     age = max(0, time.time() - timestamp)
-    for limit, unit, size in ((3600, 'min', 60), (86400, 'h', 3600), (30 * 86400, 'd', 86400)):
-        if age < limit:
-            return 'now' if age < 60 else f'{int(age // size)} {unit} ago'
-    return time.strftime('%d %b %Y', time.localtime(timestamp))
+    return ago(age, zero='now') if age < 30 * 86400 else time.strftime('%d %b %Y', time.localtime(timestamp))
 
 
 def activity_marker(row, queued=()):
@@ -347,6 +345,7 @@ def setup_chat(ctx):
                             'w-8 h-8 object-cover rounded')
         ctx.attachment_row.set_visibility(bool(images))
         ctx.prompt.props(f'placeholder="{"Read-only log of MCP calls" if readonly else "Give this agent a task"}"')
+    ctx.sync_composer = sync_composer
 
     def render_queue():
         items = runtime.queue(state['conversation']) if state['conversation'] else []
@@ -435,6 +434,8 @@ def setup_chat(ctx):
     def show_image(url):
         with ui.dialog() as dialog, ui.card().style('width:900px;max-width:90vw'):
             ui.element('img').props(f'src="{url}" alt="Image"').classes('chat-image-large w-full')
+            with ui.row().classes('w-full justify-end'):
+                ui.button('Close', on_click=dialog.close).props('flat')
         dialog.on('hide', dialog.delete)
         dialog.open()
 
@@ -451,35 +452,34 @@ def setup_chat(ctx):
                 with ui.chat_message(name='You', sent=True).classes('w-full max-w-full'):
                     with ui.row().classes('gap-2') as row:
                         for media_type, encoded in content:
-                            ui.element('img').props(f'src="data:{media_type};base64,{encoded}" alt="Open image"').classes(
-                                'chat-image w-28 h-28 object-cover rounded cursor-pointer').on(
-                                'click', lambda _, url=f'data:{media_type};base64,{encoded}': show_image(url))
+                            url = f'data:{media_type};base64,{encoded}'
+                            thumb = ui.element('img').props(f'src="{url}" alt="Open image" role="button" tabindex="0"').classes(
+                                'chat-image w-28 h-28 object-cover rounded cursor-pointer')
+                            thumb.on('click', lambda _, url=url: show_image(url))
+                            thumb.on('keydown.enter', lambda _, url=url: show_image(url))
+                            thumb.on('keydown.space.prevent', lambda _, url=url: show_image(url))
                 return row
-            if kind == 'tool':
-                with ui.expansion('Tool activity', icon='terminal').classes('w-full bg-stone-50 rounded'):
-                    ui.label(content[:65536]).classes('whitespace-pre-wrap font-mono text-xs break-all')
-            else:
-                with ui.chat_message(name='You' if kind == 'human' else 'Agent', sent=kind == 'human').classes(
-                        'w-full max-w-full') as chat:
-                    if kind == 'agent':
-                        element = ui.markdown(content, extras=['tables', 'fenced-code-blocks'], sanitize=True).classes(
-                            'markdown w-full')
+            with ui.chat_message(name='You' if kind == 'human' else 'Agent', sent=kind == 'human').classes(
+                    'w-full max-w-full') as chat:
+                if kind == 'agent':
+                    element = ui.markdown(content, extras=['tables', 'fenced-code-blocks'], sanitize=True).classes(
+                        'markdown w-full')
+                else:
+                    element = ui.label(content).classes('whitespace-pre-wrap break-words')
+                # The stamp slot renders inside the same bubble as one trailing line.
+                with chat.add_slot('stamp'), ui.row().classes('msg-actions items-center gap-0 no-wrap'):
+                    element.time = ui.label().classes('msg-time text-xs').props(f'data-ts="{stamp or ""}"')
+                    element.copy = ui.button(icon='content_copy', color=None).props(
+                        'flat dense round size=xs aria-label="Copy message"').on(
+                        'click', js_handler='(e) => window.dsCopy?.(e.currentTarget, e.currentTarget.dataset.raw)')
+                    element.copy._props['data-raw'] = content
+                    if kind == 'human':
+                        element.edit = ui.button(icon='edit', color=None, on_click=lambda: edit(element.copy._props['data-raw'])).props(
+                            'flat dense round size=xs aria-label="Edit message"')
                     else:
-                        element = ui.label(content).classes('whitespace-pre-wrap break-words')
-                    # The stamp slot renders inside the same bubble as one trailing line.
-                    with chat.add_slot('stamp'), ui.row().classes('msg-actions items-center gap-0 no-wrap'):
-                        element.time = ui.label().classes('msg-time text-xs').props(f'data-ts="{stamp or ""}"')
-                        element.copy = ui.button(icon='content_copy', color=None).props(
-                            'flat dense round size=xs aria-label="Copy message"').on(
-                            'click', js_handler='(e) => navigator.clipboard.writeText(e.currentTarget.dataset.raw)')
-                        element.copy._props['data-raw'] = content
-                        if kind == 'human':
-                            element.edit = ui.button(icon='edit', color=None, on_click=lambda: edit(element.copy._props['data-raw'])).props(
-                                'flat dense round size=xs aria-label="Edit message"')
-                        else:
-                            element.retry = ui.button(icon='refresh', color=None, on_click=lambda: protect(
-                                lambda: send(element.retry_text))).props('flat dense round size=xs aria-label="Retry reply"')
-                    return element
+                        element.retry = ui.button(icon='refresh', color=None, on_click=lambda: protect(
+                            lambda: send(element.retry_text))).props('flat dense round size=xs aria-label="Retry reply"')
+                return element
 
     def reset_run_details():
         ctx.conversation_card.props(remove='data-operation-id')
@@ -934,20 +934,29 @@ def setup_chat(ctx):
             results = ui.list().props('dense').classes('w-full max-h-96 overflow-auto').mark('search_results')
 
             async def run():
-                results.clear()
-                found = await runtime.search_messages(await actor(), agent_id, field.value or '')
-                with results:
-                    for row in found:
-                        with ui.item(on_click=lambda row=row: dialog.submit(row['id'])).mark('search_result'):
-                            with ui.item_section():
-                                ui.item_label(row['title']).classes('ellipsis')
-                                ui.item_label(row['snippet']).props('caption').classes('ellipsis')
-                    if not found and field.value:
-                        ui.label('No matches.').classes('text-sm text-stone-600')
+                if not search_btn.enabled:
+                    return
+                search_btn.disable()
+                try:
+                    results.clear()
+                    found = await runtime.search_messages(await actor(), agent_id, field.value or '')
+                    if dialog.is_deleted:
+                        return
+                    with results:
+                        for row in found:
+                            with ui.item(on_click=lambda row=row: dialog.submit(row['id'])).mark('search_result'):
+                                with ui.item_section():
+                                    ui.item_label(row['title']).classes('ellipsis')
+                                    ui.item_label(row['snippet']).props('caption').classes('ellipsis')
+                        if not found and field.value:
+                            ui.label('No matches.').classes('text-sm text-stone-600')
+                finally:
+                    if not dialog.is_deleted:
+                        search_btn.enable()
             field.on('keydown.enter', lambda: protect(run))
             with ui.row().classes('w-full justify-end'):
                 ui.button('Close', on_click=lambda: dialog.submit(None)).props('flat')
-                ui.button('Search', on_click=lambda: protect(run)).mark('run_search')
+                search_btn = ui.button('Search', on_click=lambda: protect(run)).mark('run_search')
         picked = await dialog
         dialog.delete()
         if picked:
@@ -1034,6 +1043,7 @@ def setup_chat(ctx):
             if state['active_operation'] != operation_id:
                 return
             if result['status'] == 'running':
+                state['indicator'] = 'Stopping…'
                 ctx.status_label.set_text('Stop requested · waiting for active work to finish')
                 ctx.sync_run_details()
                 return
