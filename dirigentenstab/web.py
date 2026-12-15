@@ -46,20 +46,24 @@ DARK_CSS = r"""@layer quasar_importants {
     body.body--dark .bg-primary{background:#8DB5A0!important}
     body.body--dark .bg-white,body.body--dark .q-header,body.body--dark .q-menu{background:#25261f!important;color:#e7e5e4!important}
     body.body--dark .bg-stone-50,body.body--dark .q-drawer{background:#20211c!important}
+    body.body--dark .bg-stone-100{background:#2e2f28!important}
     body.body--dark .bg-stone-200{background:#44403c!important}
+    body.body--dark .bg-stone-500{background:#a8a29e!important}
     body.body--dark .bg-stone-900{background:#e7e5e4!important}
     body.body--dark .hover\:bg-stone-100:hover{background:#34352e!important}
     body.body--dark .bg-orange-100{background:#4a2e1f!important}
     body.body--dark .text-orange-900{color:#fdba74!important}
+    body.body--dark .text-amber-900{color:#fbbf24!important}
     body.body--dark .text-stone-500,body.body--dark .text-stone-600,body.body--dark .msg-actions,
-    body.body--dark .msg-actions .q-btn,body.body--dark .escalation-requests{color:#b5b0aa!important}
+    body.body--dark .msg-actions .q-btn,body.body--dark .escalation-requests:not(.pending){color:#b5b0aa!important}
     body.body--dark .text-stone-800{color:#e7e5e4!important}
     body.body--dark .q-menu form button{color:inherit!important}
     body.body--dark .text-red-600{color:#f87171!important}
-    body.body--dark .border-b{border-color:#44403c!important}
+    body.body--dark .border,body.body--dark .border-b{border-color:#44403c!important}
     body.body--dark .q-message-text-content{color:#e7e5e4!important}
     body.body--dark .text-negative{color:#f87171!important}
     body.body--dark .q-message-text{background:#2e2f28!important;color:#e7e5e4!important}
+    body.body--dark .markdown a{color:#93c5fd!important}
     body.body--dark .markdown td,body.body--dark .markdown th{color:#e7e5e4!important}
     body.body--dark .markdown pre{background:#1c1d19!important}
     body.body--dark .code-copy{background:#44403c!important;color:#e7e5e4!important}
@@ -114,7 +118,8 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
             data = await service.hierarchy(identity)
         except Exception as exc:
             if transient(exc):  # The session is still valid; only CloudStack is unreachable.
-                ui.add_head_html('<meta http-equiv="refresh" content="5">')
+                ui.add_head_html(THEME_HEAD + '<meta http-equiv="refresh" content="5">')
+                ui.add_css('body.body--dark{background:#1c1d19;color:#e7e5e4}')
                 ui.label('CloudStack unreachable, retrying').props('role=status').classes('text-lg p-6')
                 return
             if not isinstance(exc, (PermissionError, CloudError)):
@@ -297,17 +302,19 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
         with ui.column().classes('workspace'):
             build_chat_view(ctx)
             build_vm_view(ctx)
-            platform_banner = ui.label().classes('fixed top-16 right-3 z-50 max-w-sm rounded shadow px-3 py-1 text-sm whitespace-pre-line').mark('platform_banner')
+            if identity.get('type') == 1:
+                banner_cls = 'w-full rounded shadow px-3 py-1 text-sm whitespace-pre-line shrink-0 '
+                platform_banner = ui.label().classes(banner_cls).style('order:-1').mark('platform_banner')
 
-            def refresh_platform_banner():
-                shown = banner(service.platform_status())
-                platform_banner.set_visibility(bool(shown))
-                if shown:
-                    platform_banner.set_text(shown[0])
-                    platform_banner.classes(replace='fixed top-16 right-3 z-50 max-w-sm rounded shadow px-3 py-1 text-sm whitespace-pre-line ' + (
-                        'bg-orange-100 text-orange-900' if shown[1] else 'text-stone-500'))
-            refresh_platform_banner()
-            ui.timer(5.0, refresh_platform_banner)
+                def refresh_platform_banner():
+                    shown = banner(service.platform_status())
+                    platform_banner.set_visibility(bool(shown))
+                    if shown:
+                        platform_banner.set_text(shown[0])
+                        platform_banner.classes(replace=banner_cls + (
+                            'bg-orange-100 text-orange-900' if shown[1] else 'bg-stone-100 text-stone-600'))
+                refresh_platform_banner()
+                ui.timer(5.0, refresh_platform_banner)
         setup_admin_dialogs(ctx)
         setup_agent_dialogs(ctx)
         setup_vm(ctx)
@@ -315,7 +322,7 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
         setup_sidebar(ctx)
         setup_switcher(ctx)
 
-        main = next((a for a in agents.values() if a.get('is_main')), None)
+        default_agent = next((a for a in agents.values() if a.get('is_main')), None) or next(iter(agents.values()), None)
         query = request.query_params
         requested = query.get('agent')
 
@@ -325,8 +332,8 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
             except Exception:
                 pass  # Unavailable ids fall back to the default below.
 
-        if main and not state['agent']:
-            await ctx.show_agent(main['id'], close_navigation=False)
+        if default_agent and not state['agent']:
+            await ctx.show_agent(default_agent['id'], close_navigation=False)
 
         if state['agent'] == requested and query.get('view') == 'terminal' and ctx.view_toggle.visible:
             ctx.view_toggle.set_value('terminal')  # restores the toggle; the open itself runs below
@@ -335,9 +342,7 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
         vm_id, skill_id = query.get('vm'), query.get('skill')
 
         if vm_id and any(v['id'] == vm_id for v in state['data'].get('vms', [])):
-            await ctx.show_vm(vm_id)
-            if query.get('mode') in {'console', 'files'}:
-                ctx.terminal_mode.set_value(query['mode'])
+            await ctx.show_vm(vm_id, mode=query.get('mode'))
         elif skill_id and any(s['id'] == skill_id for s in state['data'].get('skills', [])):
             try:
                 await ctx.open_skill(skill_id)

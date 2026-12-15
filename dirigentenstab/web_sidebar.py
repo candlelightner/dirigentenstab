@@ -214,7 +214,7 @@ def build_sidebar(ctx):
                             ui.icon('contrast').classes('text-xl')
                             ui.label('Theme')
                             ctx.theme = ui.toggle(['System', 'Light', 'Dark'], value='System').props('dense no-caps').mark('theme_choice')
-                        ctx.notifications = ui.switch('Desktop notifications', on_change=lambda e: protect(lambda: ctx.set_notifications(e.value))).mark('desktop_notifications')
+                        ctx.notifications = ui.switch('Desktop notifications').mark('desktop_notifications')
                         if identity.get('type') == 1:
                             ctx.providers_button = ui.button('Model providers', icon='settings').props('flat no-caps align=left').classes('w-full')
                             ctx.platform_button = ui.button('Platform settings', icon='admin_panel_settings').props('flat no-caps align=left').classes('w-full')
@@ -270,6 +270,18 @@ def setup_sidebar(ctx):
         ctx.tree.props['nodes'] = build_nodes(state.get('data', {}))
         apply_expansion()
         ctx.tree.update()
+
+    def sync_tree_activity(attention, changed_activity=True):
+        if ctx.sort in ('Recent activity', 'Attention first'):
+            if changed_activity:
+                nodes = build_nodes(state.get('data', {}))
+                if nodes != ctx.tree.props['nodes']:
+                    ctx.tree.props['nodes'] = nodes
+                    apply_expansion()
+                    ctx.tree.update()
+        elif mark_attention(ctx.tree.props['nodes'], attention):
+            ctx.tree.update()
+    ctx.sync_tree_activity = sync_tree_activity
 
     def save_expanded(event):
         if not ctx.search.value:  # a filter expands everything: not the owner's choice
@@ -366,7 +378,13 @@ def setup_sidebar(ctx):
                         await ctx.refresh()
                         await ctx.show_agent(child['id'])
                 ui.button('Close', on_click=domain_dialog.close).props('flat')
-            ctx.drawer.run_method('hide')
+
+            def restore_selection():
+                if ctx.tree.props.get('selected') == 'domain:' + identifier:
+                    ctx.tree.props['selected'] = 'agent:' + state['agent'] if state.get('agent') and not state.get('current_vm') else None
+                    ctx.tree.update()
+            domain_dialog.on('hide', restore_selection)
+            ctx.close_drawer()
             domain_dialog.open()
         elif kind == 'vm':
             await ctx.show_vm(identifier)
@@ -397,10 +415,6 @@ def setup_sidebar(ctx):
         last_view = list(val)
         update_sidebar_view()
 
-    ctx.sidebar_select.on_value_change(select_sidebar_view)
-    ctx.alias_switch.on_value_change(lambda _: update_sidebar_view())
-    ctx.domains_switch.on_value_change(lambda _: update_sidebar_view())
-
     def show_sort(name):
         ctx.sort = name
         for key, check in ctx.sort_checks.items():
@@ -415,7 +429,7 @@ def setup_sidebar(ctx):
     async def set_notifications(enabled):
         # Per browser: kept in localStorage, and only on once the browser grants permission.
         granted = await ui.run_javascript(
-            'try { if (%s && window.Notification) { if (await Notification.requestPermission() !== "granted") return false }'
+            'try { if (%s) { if (!window.Notification || await Notification.requestPermission() !== "granted") return false }'
             ' localStorage.setItem("dirigentenstab.notifications", %s); return true } catch (_) { return false }'
             % (json.dumps(enabled), json.dumps('1' if enabled else '0')))
         if enabled and not granted:
@@ -424,8 +438,11 @@ def setup_sidebar(ctx):
     ctx.set_notifications = set_notifications
 
     async def restore_notifications():
-        if await ui.run_javascript('try { return localStorage.getItem("dirigentenstab.notifications") === "1" } catch (_) { return false }'):
-            ctx.notifications.set_value(True)
+        try:
+            if await ui.run_javascript('try { return localStorage.getItem("dirigentenstab.notifications") === "1" } catch (_) { return false }'):
+                ctx.notifications.set_value(True)
+        finally:
+            ctx.notifications.on_value_change(lambda e: protect(lambda: ctx.set_notifications(e.value)))
 
     async def restore_sidebar():
         try:
@@ -442,11 +459,17 @@ def setup_sidebar(ctx):
             if settings.get('sort') in SORTS:
                 show_sort(settings['sort'])
             if view:
+                last_view[:] = list(view)
                 ctx.sidebar_select.set_value(view)
+            ctx.alias_switch.set_visibility(bool({'VMs', 'Workspaces'} & set(ctx.sidebar_select.value or [])))
+            ctx.new_skill_button.set_visibility('Skills' in (ctx.sidebar_select.value or []))
             show_tree()  # restoring must not rewrite the saved entry
         except (ValueError, TypeError, AttributeError):
             pass  # Corrupt or foreign value: keep defaults.
         finally:
+            ctx.sidebar_select.on_value_change(select_sidebar_view)
+            ctx.alias_switch.on_value_change(lambda _: update_sidebar_view())
+            ctx.domains_switch.on_value_change(lambda _: update_sidebar_view())
             ctx.sidebar_select.enable()
             ctx.alias_switch.enable()
             ctx.domains_switch.enable()

@@ -107,7 +107,7 @@ def setup_agent_dialogs(ctx):
                 if skill_id and current.get('type') == 1:
                     ui.button('Delete', on_click=lambda: protect(delete)).props('outline color=negative')
                 ui.button('Close', on_click=skill_dialog.close).props('flat')
-        ctx.drawer.run_method('hide')
+        ctx.close_drawer()
         ctx.sync_url(skill_id)
         skill_dialog.on('hide', lambda: ctx.sync_url())
         skill_dialog.open()

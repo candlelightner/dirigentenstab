@@ -9,7 +9,7 @@ from . import thinking
 from .images import ACCEPT, MAX_IMAGE_BYTES, MEDIA_TYPES, data_url, validate_images
 from .diagnostics import diagnose
 from .runtime import deletion_block
-from .web_sidebar import agent_label, mark_attention
+from .web_sidebar import agent_label
 
 
 def tool_label(event):
@@ -167,10 +167,11 @@ DRAFT_JS = """<script>(() => { const P = 'dirigentenstab.draft.', MAX = 65536, T
       let d; try { d = JSON.parse(localStorage.getItem(n)); } catch (_) {}
       if (!d || !(Date.now() - d.ts < TTL)) localStorage.removeItem(n); } });
       return safe(() => JSON.parse(localStorage.getItem(k)).t) || ''; },
-    clear(k) { if (timer) { clearTimeout(timer.id); timer = null; } safe(() => localStorage.removeItem(k)); },
+    clear(k) { if (timer && key === k) { clearTimeout(timer.id); timer = null; } safe(() => localStorage.removeItem(k)); },
   };
   document.addEventListener('input', e => { if (!key || !e.target.matches('.composer textarea')) return;
-    flush(); const k = key, text = e.target.value;
+    if (timer) { clearTimeout(timer.id); timer = null; }
+    const k = key, text = e.target.value;
     const run = () => { timer = null; save(k, text); };
     timer = {id: setTimeout(run, 500), run}; });
   addEventListener('pagehide', flush); })();</script>"""
@@ -384,6 +385,9 @@ def setup_chat(ctx):
         sync_composer()
 
     async def attach_images(files):
+        if state.get('readonly'):
+            ctx.image_upload.reset()
+            return
         images = state['attachments'].setdefault((state['agent'], state['conversation']), [])
         for file in files:
             data = await file.read()
@@ -530,8 +534,8 @@ def setup_chat(ctx):
                 ctx.tree.classes(remove='pointer-events-none opacity-50').props(remove='aria-disabled')
     ctx.show_agent = show_agent
 
-    def draft_key(conversation_id=None):
-        return f'dirigentenstab.draft.{identity["userid"]}.{conversation_id or "agent:" + str(state["agent"]) + ":new"}'
+    def draft_key(conversation_id=None, agent_id=None):
+        return f'dirigentenstab.draft.{identity["userid"]}.{conversation_id or "agent:" + str(agent_id or state["agent"]) + ":new"}'
 
     async def restore_draft():
         # Apply the browser-stored draft for this conversation unless the composer already has text or the target moved on.
@@ -574,12 +578,12 @@ def setup_chat(ctx):
         finally:
             ctx.prompt.enable()
         ctx.prompt.set_value(state['drafts'].get((agent_id, None), ''))
-        state.update(agent=agent_id, conversation=None, imported=False, active_operation=None, busy=False, indicator='Thinking…', activity_token=None)
+        state.update(agent=agent_id, conversation=None, imported=False, readonly=False, active_operation=None, busy=False, indicator='Thinking…', activity_token=None)
         ctx.sync_url()
         ctx.refresh_resources()
         await ctx.refresh_shell_toggle()
         sync_composer()
-        ctx.prompt.enable()
+        render_queue()
         reset_run_details()
         ctx.sync_run_details()
         ctx.transcript.clear()
@@ -641,20 +645,34 @@ def setup_chat(ctx):
         if not state['conversation']:
             await show_recent()
         with ctx.details:
-            with ui.expansion('Virtual machines', icon='dns').classes('w-full'):
-                try:
-                    vms = await service.vm_overview(current, agent_id)
-                    if not vms:
-                        ui.label('No virtual machines in this scope.').classes('text-sm')
-                    for vm in vms:
-                        ui.label(f"{vm.get('name', vm.get('id', 'VM'))} · {vm.get('state', 'Unknown')}").classes('font-medium')
-                        if vm.get('address'):
-                            target = (vm['username'] + '@' if vm.get('username') else '') + vm['address']
-                            ui.label(f"SSH: {target} · Port {vm.get('port', 22)}").classes('text-sm break-all')
-                        if vm.get('cloudstack_url'):
-                            ui.link('Open VM in CloudStack', vm['cloudstack_url'], new_tab=True).props('rel="noopener noreferrer"')
-                except Exception as exc:
+            vm_box = ui.expansion('Virtual machines', icon='dns').classes('w-full')
+            with vm_box:
+                ui.label('Loading…').classes('text-sm text-stone-500')
+
+        async def load_vms():
+            try:
+                vms = await service.vm_overview(current, agent_id)
+            except Exception as exc:
+                if client.is_deleted or vm_box.is_deleted or state['agent'] != agent_id or state.get('current_vm'):
+                    return
+                vm_box.clear()
+                with vm_box:
                     ui.label(str(diagnose(exc, agent_id=agent_id))).classes('text-sm text-amber-900')
+                return
+            if client.is_deleted or vm_box.is_deleted or state['agent'] != agent_id or state.get('current_vm'):
+                return
+            vm_box.clear()
+            with vm_box:
+                if not vms:
+                    ui.label('No virtual machines in this scope.').classes('text-sm')
+                for vm in vms:
+                    ui.label(f"{vm.get('name', vm.get('id', 'VM'))} · {vm.get('state', 'Unknown')}").classes('font-medium')
+                    if vm.get('address'):
+                        target = (vm['username'] + '@' if vm.get('username') else '') + vm['address']
+                        ui.label(f"SSH: {target} · Port {vm.get('port', 22)}").classes('text-sm break-all')
+                    if vm.get('cloudstack_url'):
+                        ui.link('Open VM in CloudStack', vm['cloudstack_url'], new_tab=True).props('rel="noopener noreferrer"')
+        asyncio.create_task(load_vms())
 
     async def choose_history(event):
         nonlocal history_generation
@@ -666,7 +684,7 @@ def setup_chat(ctx):
         try:
             restored = await runtime.restore(await actor(), event.value)
         finally:
-            ctx.prompt.enable()
+            sync_composer()
         if generation != history_generation or agent_id != state['agent'] or client.is_deleted:
             return
         if restored['agent_id'] != state['agent']:
@@ -740,8 +758,13 @@ def setup_chat(ctx):
         offset = None
         if rebuild:
             if rendered_conversation == restored['id'] and not ctx.autoscroll.value:
-                offset = await ui.run_javascript(
-                    f'getHtmlElement({ctx.transcript_scroll.id})?.querySelector(".q-scrollarea__container")?.scrollTop')
+                try:
+                    offset = await ui.run_javascript(
+                        f'getHtmlElement({ctx.transcript_scroll.id})?.querySelector(".q-scrollarea__container")?.scrollTop')
+                except TimeoutError:
+                    offset = None
+                if client.is_deleted or generation != render_generation or state['conversation'] != restored['id']:
+                    return
             ctx.transcript.clear()
             tool_cards.clear()
             rendered_parts.clear()
@@ -769,14 +792,15 @@ def setup_chat(ctx):
                 if client.is_deleted or generation != render_generation or state['conversation'] != restored['id']:
                     return
         # Edit only on the last human message, Retry only on the last message when it is an agent reply.
+        readonly = bool(state.get('readonly'))
         spoken = [(part[0], part[2]) for part in rendered_parts if part[0][0] in ('human', 'agent')]
         for position, (key, element) in enumerate(spoken):
             if key[0] == 'human':
-                element.edit.set_visibility(all(k[0] != 'human' for k, _ in spoken[position + 1:]))
+                element.edit.set_visibility(not readonly and all(k[0] != 'human' for k, _ in spoken[position + 1:]))
             else:
                 last = position == len(spoken) - 1
                 element.retry_text = next((e.copy._props['data-raw'] for k, e in reversed(spoken[:position]) if k[0] == 'human'), '')
-                element.retry.set_visibility(last and bool(element.retry_text))
+                element.retry.set_visibility(not readonly and last and bool(element.retry_text))
         if ctx.autoscroll.value:
             ui.run_javascript(
                 f'requestAnimationFrame(() => {{ const c = getHtmlElement({ctx.transcript_scroll.id})'
@@ -820,10 +844,11 @@ def setup_chat(ctx):
             markers = [(row['agent_id'], activity_marker(row)) for row in rows if row['id'] != conversation_id]
             attention = {agent: 'blocked' if (agent, 'blocked') in markers else 'unread'
                          for agent, marker in markers if marker in ('blocked', 'unread')}
-            state['activity'] = {agent: {'updated': max(row['updated'] or 0 for row in rows if row['agent_id'] == agent),
-                                         'attention': attention.get(agent)} for agent in {row['agent_id'] for row in rows}}
-            if mark_attention(ctx.tree.props['nodes'], attention):
-                ctx.tree.update()
+            activity = {agent: {'updated': max(row['updated'] or 0 for row in rows if row['agent_id'] == agent),
+                                'attention': attention.get(agent)} for agent in {row['agent_id'] for row in rows}}
+            changed_activity = activity != state.get('activity')
+            state['activity'] = activity
+            ctx.sync_tree_activity(attention, changed_activity)
             runs = {row['id']: (row['operation_id'], row['status']) for row in rows}
             pending = sorted(row['id'] for row in ctx.escalation_rows if row['status'] == 'pending')
             events = []
@@ -919,10 +944,10 @@ def setup_chat(ctx):
                                 ui.item_label(row['snippet']).props('caption').classes('ellipsis')
                     if not found and field.value:
                         ui.label('No matches.').classes('text-sm text-stone-600')
-            field.on('keydown.enter', run)
+            field.on('keydown.enter', lambda: protect(run))
             with ui.row().classes('w-full justify-end'):
                 ui.button('Close', on_click=lambda: dialog.submit(None)).props('flat')
-                ui.button('Search', on_click=run).mark('run_search')
+                ui.button('Search', on_click=lambda: protect(run)).mark('run_search')
         picked = await dialog
         dialog.delete()
         if picked:
@@ -931,8 +956,11 @@ def setup_chat(ctx):
     async def show_recent(renew=True):
         """Empty new conversation: the agent's five latest conversations as quick links."""
         nonlocal rendered_conversation
+        agent_id, generation = state['agent'], history_generation
         rendered_conversation = None
-        rows = (await runtime.conversations(await actor(renew=renew), state['agent']))[:5]
+        rows = (await runtime.conversations(await actor(renew=renew), agent_id))[:5]
+        if client.is_deleted or generation != history_generation or state['agent'] != agent_id or state['conversation'] or state['submitting']:
+            return
         with ctx.transcript:
             for row in rows:
                 ui.button(f"{row['title']} · {relative_date(row['activity'])}",
@@ -952,19 +980,22 @@ def setup_chat(ctx):
     async def new_conversation(renew=True):
         nonlocal history_generation
         history_generation += 1
+        generation, agent_id = history_generation, state['agent']
         remember_conversation(None)
         state['drafts'][(state['agent'], state['conversation'])] = ctx.prompt.value or ''
         ctx.prompt.set_value(state['drafts'].get((state['agent'], None), '') if state['conversation'] else '')
         state.update(conversation=None, active_operation=None, busy=False, imported=False,
                      readonly=False, activity_token=None)
         sync_composer()
+        render_queue()
         reset_run_details()
         ctx.sync_run_details()
         ctx.history_select.set_value(None)
-        await restore_draft()
         ctx.transcript.clear()
         tool_cards.clear()
-        await show_recent(renew)
+        await restore_draft()
+        if generation == history_generation and agent_id == state['agent'] and not state['conversation'] and not state['submitting']:
+            await show_recent(renew)
 
     def show_context(context):
         estimate = context.get('estimated_tokens')
@@ -1016,7 +1047,7 @@ def setup_chat(ctx):
     async def send(retry_text=None):
         text = (retry_text if retry_text is not None else ctx.prompt.value or '').strip()
         images = [] if retry_text is not None else list(state['attachments'].get((state['agent'], state['conversation']), []))
-        if state['submitting'] or not state['agent'] or not (text or images):
+        if state['submitting'] or not state['agent'] or state.get('readonly') or not (text or images):
             return
         state['submitting'] = True
         sync_composer()
@@ -1029,11 +1060,11 @@ def setup_chat(ctx):
                 current, agent_id, conversation_id, text, images=[(i['media_type'], i['data']) for i in images])
             if retry_text is None:
                 state['attachments'].pop((agent_id, conversation_id), None)
+                state['drafts'].pop((agent_id, conversation_id), None)
+                ui.run_javascript(f'dsDraft.clear({json.dumps(draft_key(conversation_id, agent_id))})')
             if state['agent'] == agent_id and state['conversation'] == conversation_id:
                 if retry_text is None:
                     ctx.prompt.set_value('')
-                    state['drafts'].pop((agent_id, conversation_id), None)
-                    ui.run_javascript(f'dsDraft.clear({json.dumps(draft_key(conversation_id))})')
                 remember_conversation(result['conversation_id'])
                 state['conversation'] = result['conversation_id']
                 state['activity_token'] = None

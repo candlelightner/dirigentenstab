@@ -54,6 +54,12 @@ class Mods:
             self.state[label] = 'off'
         return released
 
+    def reset(self):
+        changed = [label for label, st in self.state.items() if st != 'off']
+        for label in changed:
+            self.state[label] = 'off'
+        return changed
+
     def active(self, label):
         return self.state[label] != 'off'
 
@@ -119,7 +125,7 @@ def build_vm_view(ctx):
                 ctx.reconnect_btn = ui.button(icon='refresh', on_click=lambda: protect(ctx.reconnect_terminal)).props('flat round dense aria-label="Reconnect"').mark('terminal_reconnect')
                 ctx.disconnect_btn = ui.button(icon='power_settings_new', on_click=lambda: protect(ctx.disconnect_terminal)).props('flat round dense aria-label="Disconnect"').mark('terminal_disconnect')
                 ui.button(icon='close', on_click=lambda: protect(ctx.close_terminal_view)).props('flat round dense aria-label="Close terminal"').mark('terminal_close')
-        ctx.terminal_error = ui.label('').classes('text-xs text-red-600 truncate').mark('terminal_error')
+        ctx.terminal_error = ui.label('').classes('text-xs text-red-600 whitespace-normal break-words').props('role=alert').mark('terminal_error')
         ctx.terminal_error.set_visibility(False)
         with ui.row().classes('key-bar w-full items-center gap-1 no-wrap') as ctx.key_bar:
             ctx.key_buttons = {}
@@ -175,10 +181,25 @@ def setup_vm(ctx):
     ssh_request = 0
     files_conn = files_sftp = None
     ctx.files_dir = '.'
+    mods = Mods()
+
+    def show_mod(label):
+        st = mods.state[label]
+        button = ctx.key_buttons[label]
+        button.props(f'aria-pressed={str(st != "off").lower()} data-locked={str(st == "locked").lower()}')
+        button.classes(add='bg-primary text-white') if st != 'off' else button.classes(remove='bg-primary text-white')
+        button.classes(add='underline') if st == 'locked' else button.classes(remove='underline')
+
+    def reset_mods():
+        changed = mods.reset()
+        if not client.is_deleted:
+            for label in changed:
+                show_mod(label)
 
     def close_active_terminal():
         nonlocal active_session, ssh_request, files_conn, files_sftp
         ssh_request += 1
+        reset_mods()
         if files_conn:
             files_conn.close()
             files_conn = files_sftp = None
@@ -265,8 +286,6 @@ def setup_vm(ctx):
             ctx.reconnect_btn.enable()
             ctx.disconnect_btn.disable()
 
-    mods = Mods()
-
     def send_input(data):
         if active_session and active_session.chan and not active_session.chan.is_closing():
             try:
@@ -282,13 +301,6 @@ def setup_vm(ctx):
             data = modified(data, mods.active('Ctrl'), mods.active('Alt'))
             release_mods()
         send_input(data)
-
-    def show_mod(label):
-        st = mods.state[label]
-        button = ctx.key_buttons[label]
-        button.props(f'aria-pressed={str(st != "off").lower()} data-locked={str(st == "locked").lower()}')
-        button.classes(add='bg-primary text-white') if st != 'off' else button.classes(remove='bg-primary text-white')
-        button.classes(add='underline') if st == 'locked' else button.classes(remove='underline')
 
     def release_mods():
         for label in mods.release():
@@ -390,7 +402,7 @@ def setup_vm(ctx):
         async def fetch():
             return await ctx.service.human_call(await ctx.actor(False), 'listVirtualMachinesUsageHistory', {'id': vm_id, **history_window()})
         series = history_series(await usage_cache.get(vm_id, fetch))
-        if state.get('current_vm') != vm_id:
+        if client.is_deleted or holder.is_deleted or state.get('current_vm') != vm_id:
             return
         holder.clear()
         with holder:
@@ -400,12 +412,13 @@ def setup_vm(ctx):
                     with ui.row().classes('w-full items-center gap-2 no-wrap').mark('vm_sparkline_' + key):
                         ui.label(label).classes('text-xs text-stone-600').style('width:4.5rem')
                         ui.html(f'<svg viewBox="0 0 120 24" width="120" height="24" role="img" aria-label="{label} last {HISTORY_HOURS} hours">'
-                                f'<polyline fill="none" stroke="#324B3F" stroke-width="1.5" points="{sparkline_points(series[key], top=top)}"/></svg>')
+                                f'<polyline fill="none" stroke="var(--q-primary)" stroke-width="1.5" points="{sparkline_points(series[key], top=top)}"/></svg>')
                         ui.label(f'{last:.0f} %' if top else f'{last:.0f} KB').classes('text-xs')
             if series:
                 ui.label(f'Last {HISTORY_HOURS} h, from CloudStack').classes('text-xs text-stone-500')
 
-    async def show_vm(vm_id):
+    async def show_vm(vm_id, mode='ssh'):
+        mode = mode if mode in {'ssh', 'console', 'files'} else 'ssh'
         leave_agent_terminal()
         ctx.terminal_mode.set_visibility(True)
         name = vm_name(vm_id)
@@ -432,11 +445,11 @@ def setup_vm(ctx):
         ctx.conversation_controls.set_visibility(False)
         ctx.conversation_card.set_visibility(False)
         ctx.terminal_pane.set_visibility(True)
-        ctx.drawer.run_method('hide')
-        if ctx.terminal_mode.value == 'ssh':
-            await switch_terminal_mode('ssh')
+        ctx.close_drawer()
+        if ctx.terminal_mode.value == mode:
+            await switch_terminal_mode(mode)
         else:
-            ctx.terminal_mode.set_value('ssh')
+            ctx.terminal_mode.set_value(mode)
     ctx.show_vm = show_vm
 
     async def connect_console(*, popout=False):
@@ -447,6 +460,7 @@ def setup_vm(ctx):
             return
         ctx.console_status.set_text(f'Opening console: {vm_name(vm_id)}…')
         ctx.terminal_error.set_visibility(False)
+        ctx.disconnect_btn.disable()
         try:
             url = await console_proxy.open(await actor(), vm_id)
         except Exception as exc:
@@ -454,6 +468,7 @@ def setup_vm(ctx):
                 ctx.console_status.set_text('Console unavailable')
                 ctx.terminal_error.set_text(str(exc))
                 ctx.terminal_error.set_visibility(True)
+                ctx.disconnect_btn.disable()
             return
         if request != console_request or vm_id != state.get('current_vm') or ctx.terminal_mode.value != 'console':
             return
@@ -463,11 +478,13 @@ def setup_vm(ctx):
         else:
             ctx.set_console_src(url)
             ctx.console_status.set_text(f'Console: {vm_name(vm_id)}')
+            ctx.disconnect_btn.enable()
 
     async def console_disconnected():
         if ctx.console_frame.props.get('src') != 'about:blank':
             ctx.set_console_src()  # drop the dead canvas; Reconnect fetches a fresh single-use ticket
             ctx.console_status.set_text('Console disconnected')
+            ctx.disconnect_btn.disable()
 
     ctx.console_frame.on('consoledisconnect', lambda: protect(console_disconnected))
 
@@ -479,6 +496,10 @@ def setup_vm(ctx):
 
     async def list_dir(path):
         nonlocal listing
+        if not files_sftp:
+            ctx.terminal_error.set_text('Files are not connected')
+            ctx.terminal_error.set_visibility(True)
+            return
         request, listing = ssh_request, listing + 1
         mine = listing
         ctx.terminal_error.set_visibility(False)
@@ -517,7 +538,7 @@ def setup_vm(ctx):
                     if is_file:
                         with ui.item_section().props('side'):
                             ui.button(icon='download', on_click=lambda n=name: protect(lambda: download_file(n))).props(
-                                f'flat round dense aria-label="Download {name}"')
+                                f'flat round dense aria-label={json.dumps("Download " + name)}')
     ctx.list_dir = list_dir
 
     async def connect_files():
@@ -530,6 +551,7 @@ def setup_vm(ctx):
         ctx.files_dir = '.'
         ctx.files_list.clear()
         ctx.terminal_error.set_visibility(False)
+        ctx.disconnect_btn.disable()
         ctx.terminal_status.set_text(f'Connecting to {vm_name(vm_id)}…')
         try:
             conn, _ = await service.open_vm_connection(await actor(), vm_id)
@@ -539,6 +561,7 @@ def setup_vm(ctx):
             files_conn = conn
             files_sftp = await conn.start_sftp_client()
             ctx.terminal_status.set_text(f'Connected: {vm_name(vm_id)}')
+            ctx.disconnect_btn.enable()
             await ctx.list_dir('.')
         except Exception as exc:
             if request == ssh_request:
@@ -546,6 +569,7 @@ def setup_vm(ctx):
                 ctx.terminal_status.set_text('Disconnected')
                 ctx.terminal_error.set_text(str(exc))
                 ctx.terminal_error.set_visibility(True)
+                ctx.disconnect_btn.disable()
 
     async def download_file(name):
         # ui.download opens a new tab (target=_blank), which browsers sometimes cancel; a same-page anchor is reliable.
@@ -616,7 +640,8 @@ def setup_vm(ctx):
         ctx.upload_image_btn.set_visibility(mode == 'ssh')
         ctx.files_pane.set_visibility(files)
         ctx.reconnect_btn.enable()
-        ctx.disconnect_btn.set_enabled(console or files or bool(active_session))
+        ctx.disconnect_btn.set_enabled(
+            (console and ctx.console_frame.props.get('src') != 'about:blank') or bool(files_sftp) or bool(active_session))
         if files:
             ctx.set_console_src()
             await connect_files()
@@ -632,6 +657,7 @@ def setup_vm(ctx):
         if ctx.terminal_mode.value == 'console':
             ctx.set_console_src()
             ctx.console_status.set_text('Console closed')
+            ctx.disconnect_btn.disable()
             return
         ctx.close_active_terminal()
         ctx.files_list.clear()

@@ -19,6 +19,7 @@ async def user_simulation():
 
 class AgentCapabilities:
     platform_status = staticmethod(lambda: None)
+    dashboard_url = staticmethod(lambda identity: '')
 
     class store:
         @staticmethod
@@ -250,7 +251,7 @@ async def test_real_ui_direct_chat_and_callback_reauthentication(monkeypatch, ca
         assert signet.status_code == 200 and signet.headers['content-type'].startswith('image/svg+xml')
         user.http_client.cookies.set('ds_session', 'session')
         await user.open('/')
-        await user.should_see('Select an agent')
+        await user.should_see('Virtual machines')  # initial agent render finished
         await user.should_not_see('Select an agent to begin')
         await user.should_not_see('Chat directly with an agent')
         toggle = next(iter(user.find('hierarchy_toggle').elements))
@@ -258,7 +259,6 @@ async def test_real_ui_direct_chat_and_callback_reauthentication(monkeypatch, ca
         assert isinstance(toggle.parent_slot.parent, ui.header)
         assert isinstance(heading.parent_slot.parent, ui.header)
         assert heading.props['aria-label'] == 'Agent details'
-        assert not heading.enabled
         assert not any('Sign out' in getattr(child, 'content', '') or getattr(child, 'text', '') == 'Sign out'
                        for child in toggle.parent_slot.parent.descendants())
         await user.should_not_see('hub_activity')
@@ -266,8 +266,6 @@ async def test_real_ui_direct_chat_and_callback_reauthentication(monkeypatch, ca
         assert settings_button.text == 'Settings'
         await user.should_not_see('agent_selector')
         assert toggle.props['aria-label'] == 'Open agent hierarchy'
-        user.find('hierarchy').trigger('update:selected', 'agent:agent')
-        await asyncio.sleep(0.1)
         assert auth.calls >= 2, user.notify.messages
         assert not user.notify.messages, user.notify.messages
         await user.should_see('Administrator account: cloud-account')
@@ -1333,3 +1331,259 @@ def test_hierarchy_nodes_sort_modes_keep_global_admin_on_top():
     assert labels(sort='Recent activity') == ['Global Admin', 'Alpha', 'Bravo', 'Charlie']  # no activity: name order
     vms = hierarchy_nodes(data, mode=['Agents', 'VMs'], sort='VM state')[1]['children']
     assert [node['label'] for node in vms] == ['vm-b', 'vm-a', 'vm-c']
+
+
+async def test_domain_admin_landing_picks_first_agent_and_hides_platform_banner():
+    a1 = {'id': 'a1', 'name': 'Alpha', 'domain_id': 'd1', 'account_id': 'acc1'}
+    a2 = {'id': 'a2', 'name': 'Beta', 'domain_id': 'd2', 'account_id': 'acc2'}
+
+    class Auth:
+        async def identity(self, token, renew=True):
+            return {'userid': 'domain-admin', 'username': 'dana', 'domainid': 'd1', 'type': 2, 'csrf': 'csrf'}
+
+    class Service(AgentCapabilities):
+        platform_status = staticmethod(lambda: {'version': 1, 'updated': 1e12, 'healthy': False, 'issues': ['host down']})
+        visible = [a1, a2]
+
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'd1', 'name': 'D1'}, {'id': 'd2', 'name': 'D2'}], 'agents': self.visible}
+
+        async def authorize(self, current, agent_id):
+            return next(a for a in self.visible if a['id'] == agent_id)
+
+        async def providers(self, current):
+            return []
+
+    class Runtime:
+        queue = staticmethod(lambda conversation_id: [])
+        queued = set()
+        async def conversations(self, current, agent_id):
+            return []
+
+    service = Service()
+    async with user_simulation() as user:
+        build_ui(service, Auth(), Runtime())
+        user.http_client.cookies.set('ds_session', 'session')
+        await user.open('/')
+        await user.should_see('Virtual machines')
+        heading = next(iter(user.find('agent_details_toggle').elements))
+        assert heading.text == 'Alpha' and heading.enabled
+        await user.should_not_see('platform_banner')
+        service.visible = []
+        await user.open('/')
+        heading = next(iter(user.find('agent_details_toggle').elements))
+        assert heading.text == 'Select an agent' and not heading.enabled
+
+
+async def test_readonly_mcp_log_guards_actions_and_resets_state_and_queue_on_switch():
+    a1 = {'id': 'a1', 'name': 'Alpha', 'domain_id': 'd1', 'account_id': 'acc1', 'is_main': True}
+    a2 = {'id': 'a2', 'name': 'Beta', 'domain_id': 'd2', 'account_id': 'acc2'}
+
+    class Auth:
+        async def identity(self, token, renew=True):
+            return {'userid': 'owner', 'username': 'owner', 'domainid': 'd1', 'type': 1, 'csrf': 'csrf'}
+
+    class Service(AgentCapabilities):
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'd1', 'name': 'D1'}, {'id': 'd2', 'name': 'D2'}], 'agents': [a1, a2]}
+
+        async def authorize(self, current, agent_id):
+            return a1 if agent_id == 'a1' else a2
+
+        async def providers(self, current):
+            return []
+
+    class Runtime:
+        queued = set()
+        sent = []
+        fail_restore = False
+        queue = staticmethod(lambda cid: [{'id': 'q1', 'text': 'Stale queued', 'images': 0}] if cid == 'c-normal' else [])
+
+        async def conversations(self, current, agent_id):
+            if agent_id == 'a1':
+                return [{'id': 'c-normal', 'title': 'Normal', 'pinned': 0, 'activity': 2},
+                        {'id': 'c-mcp', 'title': 'MCP Log', 'pinned': 0, 'activity': 1}]
+            return []
+
+        async def restore(self, current, cid):
+            if self.fail_restore and cid == 'c-normal':
+                raise RuntimeError('restore failed')
+            if cid == 'c-mcp':
+                return {'id': 'c-mcp', 'agent_id': 'a1', 'mcp': 'key-1', 'messages': [
+                    {'parts': [{'part_kind': 'user-prompt', 'content': 'Call tool'}]},
+                    {'parts': [{'part_kind': 'text', 'content': 'Done'}]},
+                ], 'runs': []}
+            return {'id': 'c-normal', 'agent_id': 'a1', 'messages': [], 'runs': []}
+
+        async def submit(self, current, agent_id, cid, text, images=()):
+            self.sent.append((agent_id, cid, text))
+            return {'conversation_id': cid or 'new', 'operation_id': 'op', 'status': 'completed'}
+
+    runtime = Runtime()
+    async with user_simulation() as user:
+        build_ui(Service(), Auth(), runtime)
+        user.http_client.cookies.set('ds_session', 'session')
+        await user.open('/')
+        await user.should_see('Stale queued')
+        selector = next(iter(user.find(kind=ui.select, content='Conversation').elements))
+        selector.set_value('c-mcp')
+        await user.should_see('Done')
+        await user.should_not_see('Stale queued')
+        prompt = next(iter(user.find(kind=ui.textarea, content='Message').elements))
+        assert not prompt.enabled
+        action_btns = [el for el in user.client.elements.values()
+                       if isinstance(el, ui.button) and el.props.get('aria-label') in ('Edit message', 'Retry reply')]
+        assert len(action_btns) == 2 and all(not el.visible for el in action_btns)
+        # Failed conversation switch while on read-only log must leave composer disabled.
+        runtime.fail_restore = True
+        selector.set_value('c-normal')
+        await asyncio.sleep(0.05)
+        assert not prompt.enabled
+        runtime.fail_restore = False
+        # Calling send() directly while readonly must be ignored; New conversation clears readonly.
+        prompt.set_value('Blocked send')
+        user.find('Send').trigger('click')
+        await asyncio.sleep(0.05)
+        assert not runtime.sent
+        # New conversation clears readonly, then switching to c-normal and back to New conversation clears queue.
+        user.find('New conversation').click()
+        await asyncio.sleep(0.05)
+        assert prompt.enabled
+        selector.set_value('c-normal')
+        await user.should_see('Stale queued')
+        user.find('New conversation').click()
+        await asyncio.sleep(0.05)
+        assert prompt.enabled
+        await user.should_not_see('Stale queued')
+        # Also switching back to MCP then another agent resets readonly.
+        selector.set_value('c-mcp')
+        await user.should_see('Done')
+        user.find('hierarchy').trigger('update:selected', 'agent:a2')
+        await user.should_see('Beta')
+        await asyncio.sleep(0.05)
+        assert prompt.enabled
+
+
+async def test_vm_mode_reload_skips_ssh_and_files_guards_disconnect_and_quotes(tmp_path):
+    from types import SimpleNamespace
+    from dirigentenstab.web_vm import Mods
+
+    mods = Mods()
+    mods.tap('Ctrl')
+    mods.tap('Alt', now=0.0)
+    mods.tap('Alt', now=0.1)
+    assert mods.state == {'Ctrl': 'armed', 'Alt': 'locked'}
+    assert set(mods.reset()) == {'Ctrl', 'Alt'}
+    assert mods.state == {'Ctrl': 'off', 'Alt': 'off'}
+
+    agent = {'id': 'a1', 'name': 'Main', 'domain_id': 'd1', 'account_id': 'acc1', 'is_main': True}
+    vm = {'id': 'vm-1', 'name': 'box-1', 'displayname': 'Box One', 'owner_agent': 'a1'}
+    ssh_calls = []
+
+    class Auth:
+        async def identity(self, token, renew=True):
+            return {'userid': 'owner', 'username': 'owner', 'domainid': 'd1', 'type': 1, 'csrf': 'csrf'}
+
+    class FakeSftp:
+        async def realpath(self, path):
+            return '/'
+
+        async def readdir(self, path):
+            attrs = SimpleNamespace(permissions=0o100644, size=12, mtime=0)
+            return [SimpleNamespace(filename='bad"quote.txt', attrs=attrs)]
+
+    class FakeConn:
+        def close(self):
+            pass
+
+        async def start_sftp_client(self):
+            return FakeSftp()
+
+    class Service(AgentCapabilities):
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'd1', 'name': 'D1'}], 'agents': [agent], 'vms': [vm]}
+
+        async def authorize(self, current, agent_id):
+            return agent
+
+        async def providers(self, current):
+            return []
+
+        async def open_vm_terminal_connection(self, current, vm_id):
+            ssh_calls.append(vm_id)
+            raise AssertionError('SSH must not be dialed when reloading into console/files mode')
+
+        async def open_vm_connection(self, current, vm_id):
+            return FakeConn(), vm
+
+    class Runtime:
+        queue = staticmethod(lambda cid: [])
+        queued = set()
+        async def conversations(self, current, agent_id):
+            return []
+
+    async with user_simulation() as user:
+        build_ui(Service(), Auth(), Runtime())
+        user.http_client.cookies.set('ds_session', 'session')
+        await user.open('/?vm=vm-1&mode=files')
+        await user.should_see('bad"quote.txt')
+        assert not ssh_calls
+        dl = next(el for el in user.find(kind=ui.button).elements if el.props.get('icon') == 'download')
+        assert dl.props['aria-label'] == 'Download bad"quote.txt'
+        user.find('terminal_disconnect').click()
+        await user.should_see('Disconnected')
+        user.find('files_up').click()
+        await user.should_see('Files are not connected')
+        err = next(iter(user.find('terminal_error').elements))
+        assert err.props.get('role') == 'alert' and 'whitespace-normal' in err.classes
+
+
+async def test_live_sidebar_sort_reorders_tree_on_activity_poll(monkeypatch):
+    from types import SimpleNamespace
+
+    a1 = {'id': 'a1', 'name': 'Alpha', 'domain_id': 'd1', 'account_id': 'acc1', 'is_main': True}
+    a2 = {'id': 'a2', 'name': 'Bravo', 'domain_id': 'd2', 'account_id': 'acc2'}
+    rows = [{'id': 'c1', 'agent_id': 'a1', 'title': 'T1', 'operation_id': 'r1', 'status': 'completed', 'updated': 10, 'seen': 10},
+            {'id': 'c2', 'agent_id': 'a2', 'title': 'T2', 'operation_id': 'r2', 'status': 'completed', 'updated': 5, 'seen': 5}]
+
+    class Service(AgentCapabilities):
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'd1', 'name': 'D1'}, {'id': 'd2', 'name': 'D2'}], 'agents': [a1, a2]}
+
+        async def authorize(self, current, agent_id):
+            return a1 if agent_id == 'a1' else a2
+
+        async def providers(self, current):
+            return []
+
+    class Runtime:
+        queue = staticmethod(lambda cid: [])
+        queued = set()
+        async def conversations(self, current, agent_id):
+            return []
+
+    monkeypatch.setattr(web_chat, 'conversation_activity', lambda *args: list(rows))
+    async def current(token, renew=True):
+        return {'userid': 'owner', 'username': 'owner', 'domainid': 'd1', 'type': 1, 'csrf': 'csrf'}
+
+    async with user_simulation() as user:
+        build_ui(Service(), SimpleNamespace(identity=current), Runtime())
+        await user.open('/')
+        await user.should_see('Virtual machines')
+        await asyncio.sleep(0.05)  # wait for restore_sidebar timer to enable sort_button
+        tree = next(iter(user.find('hierarchy').elements))
+        user.find('sidebar_sort').click()
+        recent_label = next(iter(user.find(kind=ui.label, content='Recent activity').elements))
+        recent_item = next(a for a in recent_label.ancestors() if isinstance(a, ui.menu_item))
+        from nicegui.testing.user_interaction import UserInteraction
+        UserInteraction(user, {recent_item}, ui.menu_item).click()
+        await asyncio.sleep(0.05)
+        poll = next(el for el in user.client.elements.values()
+                    if isinstance(el, ui.timer) and el.callback.__name__ == 'poll_activity')
+        poll.deactivate()
+        await poll.callback()
+        assert [n['label'] for n in tree.props['nodes']] == ['Main Agent', 'Bravo']
+        rows[1]['updated'] = 20
+        await poll.callback()
+        assert [n['label'] for n in tree.props['nodes']] == ['Bravo', 'Main Agent']
+        assert tree.props['selected'] == 'agent:a1'

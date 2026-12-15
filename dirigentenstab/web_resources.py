@@ -71,7 +71,8 @@ def build_resources(ctx):
                 ui.element('div').classes('rounded' if over else 'rounded bg-stone-500').style(
                     f'height:6px;width:{min(pct, 100):.0f}%' + (f';background:{ATTENTION}' if over else ''))
                 if threshold is not None:
-                    ui.element('div').classes('absolute bg-stone-900').style(f'top:-2px;height:10px;width:2px;left:{threshold:.0f}%')
+                    ui.element('div').classes('absolute bg-stone-900').style(
+                        f'top:-2px;height:10px;width:2px;left:clamp(0px, calc({threshold:.0f}% - 1px), calc(100% - 2px))')
 
     shown = {}
     cache = Ttl()
