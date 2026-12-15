@@ -357,16 +357,62 @@ async def test_queued_secret_write_revalidates_target_inside_slot_and_rejects_di
     assert ssh_calls == []
 
 
-def test_secret_write_script_rejects_existing_directory(tmp_path):
-    import subprocess
+async def test_secret_write_script_rejects_existing_directory(guest, tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
     target_dir = tmp_path / 'existing-dir'
     target_dir.mkdir()
-    script = ('umask 077; p=$1; case $p in "~/"*) p=$HOME/${p#"~/"};; esac; '
-              'case $p in */) exit 1;; esac; [ -d "$p" ] && exit 1; '
-              'd=$(dirname "$p"); mkdir -p "$d" && t=$(mktemp "$d/.tmp.XXXXXX") && '
-              '{ cat > "$t" && chmod 600 "$t" && [ ! -d "$p" ] && mv -f "$t" "$p" || { rm -f "$t"; exit 1; }; }')
-    proc = subprocess.run(['sh', '-c', script, 'sh', str(target_dir)], input='secret', text=True, capture_output=True)
-    assert proc.returncode != 0 and list(target_dir.iterdir()) == []
+
+    class FakeStream:
+        def __init__(self, data=b''):
+            self.data = data
+
+        async def read(self, n):
+            chunk, self.data = self.data[:n], self.data[n:]
+            return chunk
+
+    class FakeStdin:
+        def __init__(self):
+            self.buf = bytearray()
+
+        def write(self, data):
+            self.buf.extend(data)
+
+        def write_eof(self):
+            pass
+
+    @asynccontextmanager
+    async def fake_conn(address, access):
+        class Conn:
+            @asynccontextmanager
+            async def create_process(self, command, encoding=None):
+                proc = await asyncio.create_subprocess_exec(
+                    'sh', '-c', command, stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                fake_in = FakeStdin()
+                fake_out, fake_err = FakeStream(), FakeStream()
+
+                class Proc:
+                    stdin, stdout, stderr, exit_status = fake_in, fake_out, fake_err, None
+
+                    async def wait_closed(self):
+                        out, err = await proc.communicate(bytes(fake_in.buf))
+                        fake_out.data, fake_err.data = out, err
+                        self.exit_status = proc.returncode
+
+                    def terminate(self):
+                        proc.terminate()
+
+                    def close(self):
+                        pass
+
+                yield Proc()
+
+        yield Conn()
+
+    monkeypatch.setattr(guest, '_target', lambda agent_id, vm_id: asyncio.sleep(0, result=('127.0.0.1', {})))
+    monkeypatch.setattr(guest, '_connection', fake_conn)
+    result = await guest.write_vm_secret_file('agent', 'vm', str(target_dir), '{{secret:GH_TOKEN}}')
+    assert result['exit_code'] != 0 and list(target_dir.iterdir()) == []
 
 
 async def test_asset_size_limit_error_reports_asset_limit_not_8_mib(guest, tmp_path, monkeypatch):

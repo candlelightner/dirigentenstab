@@ -303,7 +303,15 @@ async def test_cancelled_gpu_and_shell_escalations_do_not_stick_in_applying_and_
                                                   conversation_id='conversation', run_id='run', call_id='gpu-cancel')
     with pytest.raises(asyncio.CancelledError):
         await e.service.decide_escalation(e.owner, gpu_req['id'], True)
-    assert e.store.one('SELECT status FROM escalation_requests WHERE id=?', (gpu_req['id'],))['status'] == 'failed'
+    assert e.store.one('SELECT status FROM escalation_requests WHERE id=?', (gpu_req['id'],))['status'] == 'uncertain'
+
+    async def partial_gpu(*args, **kwargs):
+        raise RuntimeError('GPU device assignment stopped partway: boom')
+
+    monkeypatch.setattr(e.service, 'gpu_assign_devices', partial_gpu)
+    gpu_partial = await e.service.request_gpu_devices('child', ['00000000-0000-0000-0000-000000000002'], 'Need GPU 2',
+                                                      conversation_id='conversation', run_id='run', call_id='gpu-partial')
+    assert (await e.service.decide_escalation(e.owner, gpu_partial['id'], True))['status'] == 'uncertain'
 
     async def cancel_shell(*args, **kwargs):
         raise asyncio.CancelledError

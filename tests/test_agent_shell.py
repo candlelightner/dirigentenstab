@@ -129,6 +129,15 @@ class FakeConn:
             out.returncode = 0 if command.split()[-1] in self.files else 1
         if ' stat -c ' in command:
             out.stdout = str(self.files.get(command.split()[-1], 0)) + '\n'
+        if ' truncate -s ' in command:
+            parts = command.split()
+            sz = parts[-2]
+            self.files[parts[-1]] = int(sz[:-1]) << 30 if sz.endswith('G') else int(sz)
+        if ' touch ' in command:
+            self.files[command.split()[-1]] = 0
+        if ' rm -f ' in command:
+            for item in command.split()[3:]:
+                self.files.pop(item, None)
         if 'awk' in command:
             out.stdout = self.subuid
         if 'docker build' in command:
@@ -377,6 +386,13 @@ async def test_home_grows_on_recreation_and_never_shrinks(svc, agent):
     with pytest.raises(RuntimeError, match='Could not resize'):
         await svc.ensure_agent_shell(failing, agent, 'key1', 't')
     assert f'sudo -n truncate -s {1 << 30} {IMG}' not in failing.commands  # never truncate once resize2fs started
+    assert failing.files == {IMG: 2 << 30, f'{IMG}.resize': 0}
+
+    retried = FakeConn()
+    retried.volumes, retried.files = {f'ws-home-{AGENT}': SRC}, dict(failing.files)
+    await svc.ensure_agent_shell(retried, agent, 'key1', 't')
+    assert f'sudo -n resize2fs {IMG}' in retried.commands
+    assert f'{IMG}.resize' not in retried.files
 
 
 def test_login_script_links_heals_and_never_touches_configs(tmp_path):

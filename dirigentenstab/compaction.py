@@ -75,11 +75,11 @@ def _view(messages, covered, summary):
 
 class CompactionModel(WrapperModel):
     def __init__(self, wrapped, *, store, conversation_id, summary_model, context_window,
-                 threshold_percent, response_reserve, on_event=None, pending=lambda: False):
+                 threshold_percent, response_reserve, on_event=None, pending=lambda: False, unresolved=lambda: ()):
         super().__init__(wrapped)
         self.store, self.conversation_id, self.summary_model = store, conversation_id, summary_model
         self.context_window, self.threshold_percent = context_window, threshold_percent
-        self.response_reserve, self.on_event, self.pending = response_reserve, on_event, pending
+        self.response_reserve, self.on_event, self.pending, self.unresolved = response_reserve, on_event, pending, unresolved
 
     async def _event(self, event):
         if self.on_event:
@@ -116,7 +116,16 @@ class CompactionModel(WrapperModel):
         if not enabled or usage['estimated_tokens'] < self.threshold_percent * usage['usable_tokens'] / 100:
             return view
         cuts = [boundary for boundary in _boundaries(messages) if covered < boundary <= len(messages) - 2]
+        unresolved_items = list(self.unresolved() or ())
+        unresolved_ids = {item.get('call_id') for item in unresolved_items if item.get('call_id')}
         cut = cuts[-1] if cuts else None
+        if cut is not None and unresolved_ids:
+            first_unresolved = next((i for i, m in enumerate(messages)
+                                     if any(getattr(p, 'tool_call_id', None) in unresolved_ids for p in m.parts)), None)
+            if first_unresolved is not None:
+                safe = [b for b in cuts if b <= first_unresolved]
+                if safe and self._usage(messages[safe[-1]:], parameters)['estimated_tokens'] < self.threshold_percent * usage['usable_tokens'] / 100:
+                    cut = safe[-1]
         reason = ('Context compaction cannot proceed while an operation needs reconciliation' if self.pending() else
                   'Context cannot be compacted safely; the current request and recent tool exchange must remain intact'
                   if cut is None else None)
@@ -137,6 +146,8 @@ class CompactionModel(WrapperModel):
                            'covered_messages': cut, 'context': usage})
         source = {'previous_summary': summary,
                   'additional_messages': json.loads(text_json(messages[covered:cut]))}
+        if unresolved_items:
+            source['unresolved_actions'] = unresolved_items
         try:
             output_limit = min(4096, self.response_reserve) if self.summary_model is self.wrapped else 4096
             compactor = Agent(self.summary_model, retries=0, model_settings={'max_tokens': output_limit, 'timeout': 60},

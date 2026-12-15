@@ -83,16 +83,25 @@ async def store_upload(sftp, directory, upload, overwrite=False):
     if upload.size() > MAX_UPLOAD:
         raise ValueError(f'{name} exceeds the {UPLOAD_LIMIT_TEXT} upload limit')
     target = posixpath.join(directory, name)
+    mode = None
     if not overwrite:
         try:
             await asyncio.wait_for(sftp.lstat(target), timeout=15)
             raise FileExistsError(name)
         except (asyncssh.SFTPNoSuchFile, FileNotFoundError):
             pass
+    else:
+        try:
+            attrs = await asyncio.wait_for(sftp.lstat(target), timeout=15)
+        except (asyncssh.SFTPNoSuchFile, FileNotFoundError):
+            pass
+        else:
+            if stat.S_ISREG(attrs.permissions or 0) and attrs.permissions is not None:
+                mode = attrs.permissions & 0o777
     temp = posixpath.join(directory, f'.upload-{secrets.token_hex(8)}')
     try:
         async with asyncio.timeout(30):
-            handle = await sftp.open(temp, 'wb')
+            handle = await sftp.open(temp, 'wb', attrs=asyncssh.SFTPAttrs(permissions=0o600))
         async with handle:
             chunks = upload.iterate(chunk_size=CHUNK)
             while True:
@@ -103,6 +112,8 @@ async def store_upload(sftp, directory, upload, overwrite=False):
                 async with asyncio.timeout(30):
                     await handle.write(chunk)
         async with asyncio.timeout(15):
+            if mode is not None and mode != 0o600:
+                await sftp.chmod(temp, mode)
             if overwrite:
                 await sftp.posix_rename(temp, target)
             else:

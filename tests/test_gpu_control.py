@@ -937,3 +937,58 @@ async def test_helper_call_maps_malformed_json_and_disconnect_to_runtime_error(m
     monkeypatch.setattr(asyncio, 'open_unix_connection', lambda *a, **kw: asyncio.sleep(0, result=(BadReader(), DummyWriter())))
     with pytest.raises(RuntimeError, match='GPU controller unavailable'):
         await gpu.helper_call(SimpleNamespace(gpu_helper_socket='/tmp/s'), 'status', session='s')
+
+
+@pytest.mark.parametrize('command,extra', [
+    ('rebootVirtualMachine', {}),
+    ('restoreVirtualMachine', {}),
+    ('scaleVirtualMachine', {'details[0].cpunumber': '8', 'details[0].memory': '16384'}),
+    ('scaleVirtualMachine', {}),
+])
+async def test_reconcile_refuses_unproven_unchanged_vm_without_job_success(controller, command, extra):
+    vm_id = 'vm-unproven'
+    controller.cloud.vms[vm_id] = {'id': vm_id, 'state': 'Running', 'domainid': MAIN,
+                                   'account': MAIN + '-owner', 'serviceofferingid': 'o8', 'cpunumber': 4, 'memory': 8192}
+    req = request('unproven-' + command, command, id=vm_id, **extra)
+    identifier = operation_id(req['context'])
+    controller.journal.write('INSERT INTO operations(id,fingerprint,request,phase,result,updated) VALUES(?,?,?,?,?,?)',
+                             (identifier, 'fp', json.dumps(req), 'reconciliation', None, 1))
+    with pytest.raises(RuntimeError, match='not proven'):
+        await controller.dispatch({'action': 'reconcile', 'session': 'human-session', 'operation_id': identifier}, 10001)
+    assert controller.journal.rows('SELECT phase FROM operations WHERE id=?', (identifier,))[0]['phase'] == 'reconciliation'
+
+
+async def test_reconcile_custom_scaling_verifies_requested_resources_and_execute_persists_jobid_before_poll(controller, monkeypatch):
+    from dirigentenstab.cloud import wait_for_job
+
+    vm_id = 'vm-custom'
+    controller.cloud.vms[vm_id] = {'id': vm_id, 'state': 'Stopped', 'domainid': MAIN,
+                                   'account': MAIN + '-owner', 'serviceofferingid': 'o8', 'cpunumber': 8, 'memory': 16384}
+    controller.service.store.execute('INSERT INTO vm_access(vm_id,owner_agent,username,private_key) VALUES(?,?,?,?)',
+                                     (vm_id, APP_ROOT_AGENT, 'dirigent', controller.service.store.seal('k')))
+    req = request('custom-scale-ok', 'scaleVirtualMachine', id=vm_id,
+                  **{'details[0].cpunumber': '8', 'details[0].memory': '16384'})
+    identifier = operation_id(req['context'])
+    controller.journal.write('INSERT INTO operations(id,fingerprint,request,phase,result,updated) VALUES(?,?,?,?,?,?)',
+                             (identifier, 'fp', json.dumps(req), 'reconciliation', None, 1))
+    res = await controller.dispatch({'action': 'reconcile', 'session': 'human-session', 'operation_id': identifier}, 10001)
+    assert res['recovered'] is True
+
+    # Simulate cancellation mid-poll in wait_for_job: jobid must persist before polling finishes.
+    poll_started = asyncio.Event()
+    async def cancelled_execute(aid, command, params, *, managed=False):
+        async def call(cmd, p=None):
+            poll_started.set()
+            await asyncio.sleep(10)
+        return await wait_for_job(call, {'jobid': 'persisted-job-1'}, lambda d: d)
+
+    monkeypatch.setattr(controller.service, 'execute', cancelled_execute)
+    stop_req = request('cancel-mid-poll', 'stopVirtualMachine', id=vm_id)
+    task = asyncio.create_task(controller.dispatch(stop_req, 10001))
+    await asyncio.wait_for(poll_started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    op = controller.journal.rows('SELECT phase,result FROM operations WHERE id=?',
+                               (operation_id(stop_req['context']),))[0]
+    assert op['phase'] == 'reconciliation' and json.loads(op['result']) == {'jobid': 'persisted-job-1'}

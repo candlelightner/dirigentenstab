@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 import httpx
 from cryptography.fernet import Fernet
-from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 from dirigentenstab import runtime
@@ -1911,10 +1911,18 @@ async def test_injected_queue_items_are_hidden_and_send_now_failure_keeps_queue_
     service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
                           ('other-c', 'parent', 'human', 'Other', 1, service.store.seal([])))
 
+    active_started, release_active = asyncio.Event(), asyncio.Event()
+
+    async def active_model(messages, info):
+        active_started.set()
+        await release_active.wait()
+        yield 'Active done'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *a: FunctionModel(stream_function=active_model))
     # send_now with wrong conversation or unauthorized caller must not drop or reorder queued items.
     await manager.enqueue(human, 'parent', 'cq', 'First')
     started = await manager.submit(human, 'parent', 'cq', 'Active')
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(active_started.wait(), 2)
     await manager.enqueue(human, 'parent', 'cq', 'Keep-1')
     await manager.enqueue(human, 'parent', 'cq', 'Keep-2')
     q1 = manager.queue('cq')[0]['id']
@@ -2102,12 +2110,169 @@ async def test_catalogue_caches_multiple_providers_and_manual_rename_is_preserve
     assert service.store.one('SELECT title FROM conversations WHERE id=?', ('cid-rename',))['title'] == 'Manual User Title'
 
 
-async def test_compaction_pending_blocks_when_runtime_has_uncertain_mutation(service, monkeypatch):
+async def test_compaction_blocks_only_running_mutations_and_allows_compaction_with_uncertain_ssh_action(service, monkeypatch):
     manager = runtime.Runtime(service)
     service.store.execute("UPDATE agents SET auto_compact_percent=1,context_window=10000 WHERE id='parent'")
-    budget = {'state': {'mutations': {'m1': {'status': 'uncertain'}}}, 'events': []}
+    budget = {'state': {'mutations': {'m1': {'status': 'running', 'tool': 'run_vm_command', 'call_id': 'c1'}}}, 'events': []}
     monkeypatch.setattr(runtime, 'build_model', lambda *a: FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])))
     model, *_ = await manager._model({'userid': 'human'}, await service.agent('parent'), budget, lambda e: None, 'c1')
     assert model.pending() is True
-    budget['state']['mutations']['m1']['status'] = 'complete'
+    budget['state']['mutations']['m1']['status'] = 'uncertain'
     assert model.pending() is False
+    assert model.unresolved() == [budget['state']['mutations']['m1']]
+
+    # End-to-end across runs: an old uncertain SSH action does not disable compaction.
+    service.store.execute("UPDATE agents SET auto_compact_percent=20,context_window=40000 WHERE id='parent'")
+    summary_sources = []
+
+    def multi_model(messages, info):
+        if info.instructions and info.instructions.startswith('Summarize the supplied conversation data'):
+            summary_sources.append(json.loads(messages[-1].parts[0].content))
+            return ModelResponse(parts=[TextPart('Short summary preserving unresolved ssh.')])
+        return ModelResponse(parts=[TextPart('Done ' + 'x' * 200)])
+
+    async def stream_model(messages, info):
+        yield 'Done'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *a: FunctionModel(function=multi_model, stream_function=stream_model))
+    cid = 'conv-uncertain-compact'
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                          (cid, 'parent', 'human', 'T', 1, service.store.seal([])))
+    old_history = [
+        ModelRequest(parts=[UserPromptPart('Old request ' * 1200)]),
+        ModelResponse(parts=[TextPart('Old answer ' * 1200)]),
+        ModelRequest(parts=[UserPromptPart('Run ssh')]),
+        ModelResponse(parts=[ToolCallPart('run_vm_command', {'vm_id': 'vm-1', 'command': 'touch /tmp/x'}, tool_call_id='ssh-1')]),
+        ModelRequest(parts=[ToolReturnPart('run_vm_command', {'error': 'interrupted'}, tool_call_id='ssh-1')]),
+    ]
+    service.store.execute('UPDATE conversations SET messages=? WHERE id=?',
+                          (service.store.seal(json.loads(ModelMessagesTypeAdapter.dump_json(old_history))), cid))
+    prev_state = {'requests': 1, 'tool_calls': 1, 'cache_hits': 0, 'cache': {}, 'reason': 'stopped', 'resumable': True,
+                  'mutations': {'k-ssh': {'status': 'uncertain', 'tool': 'run_vm_command', 'call_id': 'ssh-1', 'args': ['vm-1', 'touch /tmp/x']}}}
+    service.store.execute('INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events,checkpoint) VALUES(?,?,?,?,?,?,?,?)',
+                          ('r-prev', cid, 'interrupted', 'parent', 1, 1, service.store.seal([]), service.store.seal(prev_state)))
+    res = await manager.chat({'userid': 'human'}, 'parent', cid, 'Continue')
+    assert res['status'] == 'completed'
+    assert len(summary_sources) == 1
+    assert any(u['call_id'] == 'ssh-1' for u in summary_sources[0]['unresolved_actions'])
+
+
+async def test_cancelled_checkpoint_does_not_overwrite_newer_history(service, monkeypatch):
+    import asyncio
+    import threading
+    manager = runtime.Runtime(service)
+    in_commit, release_commit = threading.Event(), threading.Event()
+    original_seal = service.store.seal
+
+    def slow_seal(value):
+        if isinstance(value, list) and any(isinstance(m, dict) and m.get('kind') == 'response' for m in value):
+            in_commit.set()
+            assert release_commit.wait(timeout=5)
+        return original_seal(value)
+
+    async def model(messages, info):
+        text = next((p.content for m in reversed(messages) for p in m.parts if isinstance(p, UserPromptPart)), '')
+        if text == 'First':
+            yield 'Partial'
+            await asyncio.Event().wait()
+        else:
+            yield 'Second done'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *a: FunctionModel(stream_function=model))
+    first = await manager.submit({'userid': 'human'}, 'parent', None, 'First')
+    cid = first['conversation_id']
+    monkeypatch.setattr(service.store, 'seal', slow_seal)
+    assert await asyncio.to_thread(in_commit.wait, 2)
+    stop_task = asyncio.create_task(manager.stop({'userid': 'human'}, first['operation_id']))
+    await asyncio.sleep(0.02)
+    monkeypatch.setattr(service.store, 'seal', original_seal)
+    release_commit.set()
+    await asyncio.wait_for(stop_task, 2)
+    second = await manager.submit({'userid': 'human'}, 'parent', cid, 'Second')
+    await asyncio.wait_for(manager.active[second['operation_id']], 2)
+    saved = service.store.open(service.store.one('SELECT messages FROM conversations WHERE id=?', (cid,))['messages'])
+    user_texts = [p['content'] for m in saved for p in m['parts'] if p.get('part_kind') == 'user-prompt']
+    assert 'First' in user_texts and 'Second' in user_texts
+    first_run = service.store.one('SELECT status,checkpoint FROM chat_runs WHERE id=?', (first['operation_id'],))
+    assert first_run['status'] == 'interrupted' and service.store.open(first_run['checkpoint'])['reason'] == 'stopped'
+
+
+async def test_cancelled_configuration_change_restores_pause_accounting(service, monkeypatch):
+    import asyncio
+    from dirigentenstab.service import Service
+    manager = runtime.Runtime(service)
+    entered, in_cleanup, release_cleanup = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def model(messages, info):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            in_cleanup.set()
+            await release_cleanup.wait()
+        yield 'never'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *a: FunctionModel(stream_function=model))
+    run = await manager.submit({'userid': 'human'}, 'parent', None, 'Running')
+    await asyncio.wait_for(entered.wait(), 2)
+
+    async def do_config():
+        async with Service.configuration_change(service, ['parent']):
+            pass
+
+    cfg = asyncio.create_task(do_config())
+    await asyncio.wait_for(in_cleanup.wait(), 2)
+    cfg.cancel()
+    release_cleanup.set()
+    with pytest.raises(asyncio.CancelledError):
+        await cfg
+    assert not manager.gate_counts and manager._gate('parent').is_set()
+
+    async def unblocked_stream(messages, info):
+        yield 'Unblocked'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *a: FunctionModel(stream_function=unblocked_stream))
+    res = await asyncio.wait_for(manager.chat({'userid': 'human'}, 'parent', run['conversation_id'], 'After'), 2)
+    assert res['output'] == 'Unblocked'
+
+
+async def test_send_now_reserves_queued_item_and_accept_failure_keeps_active_run(service, monkeypatch):
+    import asyncio
+    manager = runtime.Runtime(service)
+    human = {'userid': 'human'}
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def model(messages, info):
+        entered.set()
+        await release.wait()
+        yield 'Still running'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *a: FunctionModel(stream_function=model))
+    first = await manager.submit(human, 'parent', None, 'First')
+    cid = first['conversation_id']
+    await asyncio.wait_for(entered.wait(), 2)
+    await manager.enqueue(human, 'parent', cid, 'Queued')
+    qid = manager.queue(cid)[0]['id']
+
+    accept_entered, allow_accept = asyncio.Event(), asyncio.Event()
+    original_accept = manager._accept
+
+    async def gated_accept(identity, agent_id, conversation_id, prompt, images):
+        accept_entered.set()
+        await allow_accept.wait()
+        raise PermissionError('Revoked during accept')
+
+    monkeypatch.setattr(manager, '_accept', gated_accept)
+    sn = asyncio.create_task(manager.send_now(human, 'parent', cid, qid))
+    await asyncio.wait_for(accept_entered.wait(), 2)
+    with pytest.raises(PermissionError):
+        manager.dequeue(human, qid)
+    allow_accept.set()
+    with pytest.raises(PermissionError, match='Revoked'):
+        await sn
+    assert not manager.reserved_queue
+    assert [q['id'] for q in manager.queue(cid)] == [qid]
+    assert first['operation_id'] in manager.active
+    monkeypatch.setattr(manager, '_accept', original_accept)
+    release.set()
+    await asyncio.wait_for(manager.active[first['operation_id']], 2)

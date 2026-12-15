@@ -11,7 +11,7 @@ import shlex
 import time
 import uuid
 from types import SimpleNamespace
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from urllib.parse import quote, quote_plus, urlparse
 
@@ -31,6 +31,11 @@ from .gpu_control import Controller
 from . import platform_status
 
 _UNSET = object()
+
+
+def _deploy_inflight(service, op_id):
+    return op_id in getattr(service, '_inflight_deploys', ()) or bool(
+        service.store.one('SELECT 1 FROM inflight_deploys WHERE id=? AND expires>?', (op_id, time.time())))
 SECRET_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
 MCP_PLACEHOLDER = re.compile(r'\{\{mcp_(key|url|hosts)\}\}')
 SECRET_PLACEHOLDER = re.compile(r'\{\{secret:([A-Za-z_][A-Za-z0-9_]{0,63})\}\}')
@@ -631,11 +636,19 @@ class Service:
 
     async def gpu_assign_devices(self, identity, agent, uuids):
         owners = {p['uuid']: p['domain_id'] for p in (await self.gpu_admin(identity))['pools']}
-        for item in uuids:
-            if item in owners and owners[item] != agent['domain_id']:
-                await self.gpu_admin(identity, 'release', uuid=item)
-            if owners.get(item) != agent['domain_id']:
-                await self.gpu_admin(identity, 'claim', domain_id=agent['domain_id'], uuid=item)
+        changed = False
+        try:
+            for item in uuids:
+                if item in owners and owners[item] != agent['domain_id']:
+                    await self.gpu_admin(identity, 'release', uuid=item)
+                    changed = True
+                if owners.get(item) != agent['domain_id']:
+                    await self.gpu_admin(identity, 'claim', domain_id=agent['domain_id'], uuid=item)
+                    changed = True
+        except Exception as exc:
+            if changed:
+                raise RuntimeError(f'GPU device assignment stopped partway: {exc}') from exc
+            raise
         return {'assigned': uuids}
 
     async def gpu_grant_plan(self, identity, request_id):
@@ -759,6 +772,15 @@ class Service:
             raise ValueError(f'A VM named {name} already exists in this account; choose another name')
         request = {**params, 'name': name, 'userdata': base64.b64encode(cloud_init.encode()).decode()}
         self._inflight_deploys.add(op_id)
+        self.store.execute('INSERT INTO inflight_deploys VALUES(?,?) ON CONFLICT(id) DO UPDATE SET expires=excluded.expires',
+                           (op_id, time.time() + 120))
+
+        async def keep_lease():
+            while True:
+                await asyncio.sleep(30)
+                self.store.execute('UPDATE inflight_deploys SET expires=? WHERE id=?', (time.time() + 120, op_id))
+
+        lease = asyncio.create_task(keep_lease())
         try:
             with self.store.connect() as conn:
                 conn.execute('INSERT INTO vm_deployments VALUES(?,?,?,?,NULL,?,?)',
@@ -805,7 +827,11 @@ class Service:
             self._bind_vm(op_id, vm['id'])
             return result
         finally:
+            lease.cancel()
             self._inflight_deploys.discard(op_id)
+            self.store.execute('DELETE FROM inflight_deploys WHERE id=?', (op_id,))
+            with suppress(asyncio.CancelledError):
+                await lease
 
     async def _create_private_template(self, agent, cloud, params):
         metadata = (await cloud.catalogue()).get('createTemplate')
@@ -941,7 +967,7 @@ class Service:
     async def recover_deployments(self, operation_id=None):
         query = "SELECT * FROM vm_deployments WHERE phase IN ('prepared','dispatched','failed')"
         for op in self.store.all(query + (' AND id=?' if operation_id else ''), (operation_id,) if operation_id else ()):
-            if op['id'] in getattr(self, '_inflight_deploys', ()):
+            if _deploy_inflight(self, op['id']):
                 continue
             if not await self._bind_usable_vm(op):
                 self.store.audit(op['agent_id'], 'deployment-recovery-needs-review', op['id'], 'pending')
@@ -953,7 +979,7 @@ class Service:
         Returns None once closed, otherwise the reason it stays open. Only reads CloudStack. With prepared_grace
         (automatic reconciliation) a deployment without a saved job is closed only if it is still `prepared` and
         older than that many seconds."""
-        if op['id'] in getattr(self, '_inflight_deploys', ()):
+        if _deploy_inflight(self, op['id']):
             return 'Deployment is actively in flight; wait before abandoning'
         saved = self.store.open(op['params'])
         jobid = (saved.get('result') or {}).get('jobid') if isinstance(saved, dict) else None
@@ -998,7 +1024,7 @@ class Service:
         logged and skipped."""
         query = "SELECT * FROM vm_deployments WHERE phase IN ('prepared','dispatched','failed')"
         for op in self.store.all(query + (' AND agent_id=?' if agent_id else ''), (agent_id,) if agent_id else ()):
-            if op['id'] in getattr(self, '_inflight_deploys', ()):
+            if _deploy_inflight(self, op['id']):
                 continue
             try:
                 if not await self._bind_usable_vm(op):
@@ -1456,19 +1482,21 @@ class Service:
             return self._escalation_request(row)
         command, params = row['command'], self.store.open(row['params'])
         if command in {'grantGpuPolicy', 'assignGpuDevices'}:
+            if approve and not (await self.escalation_access(agent))['enabled']:
+                raise PermissionError('Escalation requests are disabled by this agent or an ancestor')
             if not self.store.execute("UPDATE escalation_requests SET status=?,updated=? WHERE id=? AND status='pending'",
                                       ('applying' if approve else 'deferred', time.time(), request_id)):
                 return self._escalation_request(self.store.one('SELECT * FROM escalation_requests WHERE id=?', (request_id,)))
             status, result = 'deferred', None
             if approve:
                 try:
-                    if not (await self.escalation_access(agent))['enabled']:
-                        raise PermissionError('Escalation requests are disabled by this agent or an ancestor')
                     result = (await self.gpu_assign_devices(current, agent, params['uuids']) if command == 'assignGpuDevices'
                               else {'applied': await self.gpu_apply_policy(current, await self.gpu_grant_plan(current, request_id))})
                     status = 'approved'
                 except BaseException as exc:
-                    status, result = 'failed', {'error': self.redact(str(exc)) or 'GPU request interrupted'}
+                    status = ('failed' if isinstance(exc, (PermissionError, ValueError)) or isinstance(exc, CloudError) and exc.rejected
+                              else 'uncertain')
+                    result = {'error': self.redact(str(exc)) or 'GPU request interrupted'}
                     self.store.execute('UPDATE escalation_requests SET status=?,result=?,updated=? WHERE id=?',
                                        (status, self.store.seal(self.redact(result)), time.time(), request_id))
                     if not isinstance(exc, Exception):
@@ -1983,7 +2011,7 @@ class Service:
         async def make(path):
             owner = f'{await remapped("/etc/subuid")}:{await remapped("/etc/subgid")}'
             await host('install', '-d', '-m', '700', SHELL_HOMES, what='Could not create the homes directory')
-            await host('rm', '-f', path, what='Could not clear the home image')
+            await host('rm', '-f', path, f'{path}.resize', what='Could not clear the home image')
             try:
                 await host('truncate', '-s', size, path, what='Could not create the home image')
                 await host('chmod', '600', path, what='Could not create the home image')
@@ -2013,19 +2041,24 @@ class Service:
         if device in {source, mnt} or device is None:
             if (await docker('test', '-f', img, run=True)).returncode:
                 await make(img)
+            marker = f'{img}.resize'
             have = int((await host('stat', '-c', '%s', img, what='Could not inspect the home image')).stdout.strip() or 0)
-            if have < gib << 30:  # grow only, offline
+            resize_pending = (await docker('test', '-f', marker, run=True)).returncode == 0
+            if have < gib << 30 or resize_pending:  # grow only, offline
                 progress('Growing home…')
                 await unmount(mnt)
                 resizing = False
                 try:
-                    await host('truncate', '-s', size, img, what='Could not grow the home image')
+                    if have < gib << 30:
+                        await host('truncate', '-s', size, img, what='Could not grow the home image')
                     if (await docker('e2fsck', '-fy', img, run=True)).returncode > 1:
                         raise RuntimeError('Home filesystem check failed')
+                    await host('touch', marker, what='Could not record home resize state')
                     resizing = True
                     await host('resize2fs', img, what='Could not resize the home filesystem')
+                    await host('rm', '-f', marker, what='Could not clear home resize state')
                 except BaseException:
-                    if not resizing:
+                    if not resizing and have < gib << 30:
                         await docker('truncate', '-s', str(have), img, run=True)
                     raise
             await mount(img, mnt, True)  # also after a host reboot that dropped the mount

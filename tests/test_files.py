@@ -51,6 +51,26 @@ async def test_listing_and_upload(sftp_server):
         assert (root / 'b.txt').read_text() == 'hello'
         await store_upload(sftp, '/', Upload('b.txt', b'other'), overwrite=True)
         assert (root / 'b.txt').read_text() == 'other'
+        for mode, name in ((0o600, 'secret.env'), (0o755, 'run.sh')):
+            path = root / name
+            path.write_text('old')
+            path.chmod(mode)
+            observed_modes = []
+            real_open = sftp.open
+
+            async def spy_open(file_path, *args, _open=real_open, _modes=observed_modes, **kwargs):
+                handle = await _open(file_path, *args, **kwargs)
+                _modes.append((root / file_path.lstrip('/')).stat().st_mode & 0o777)
+                return handle
+
+            sftp.open = spy_open
+            try:
+                await store_upload(sftp, '/', Upload(name, b'new'), overwrite=True)
+            finally:
+                sftp.open = real_open
+            assert observed_modes == [0o600]
+            assert path.read_text() == 'new'
+            assert path.stat().st_mode & 0o777 == mode
         for name in ('a/b', 'x\0y', '', '..'):
             with pytest.raises(ValueError, match='Invalid file name'):
                 await store_upload(sftp, '/', Upload(name, b'z'))

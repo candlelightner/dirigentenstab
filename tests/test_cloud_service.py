@@ -1970,3 +1970,32 @@ async def test_service_execute_passes_listall_when_inspecting_descendant_gpu_vm(
     finally:
         gpu.GPU_CONTEXT.reset(token)
     assert seen_list == [{'id': 'vm-child', 'listall': True}]
+
+
+async def test_cross_process_inflight_deploy_is_protected_across_service_instances(store):
+    add_parent(store)
+    helper_service, cloud = _named_deploy_cloud(store)
+    hub_service = Service(Store(str(store.path), str(store.path.parent / 'master')), SimpleNamespace(max_output=65536))
+    hub_service.cloud_client = helper_service.cloud_client
+    entered, release = asyncio.Event(), asyncio.Event()
+    raw = cloud.raw
+
+    async def slow_deploy(command, request):
+        if command == 'deployVirtualMachine':
+            entered.set()
+            await release.wait()
+        return await raw(command, request)
+
+    cloud.raw = slow_deploy
+    task = asyncio.create_task(helper_service.execute('parent', 'deployVirtualMachine',
+                                                      {'serviceofferingid': OFFER, 'name': 'helper-vm'}, managed=True))
+    await asyncio.wait_for(entered.wait(), 2)
+    op = store.one('SELECT id FROM vm_deployments WHERE agent_id=?', ('parent',))
+    with pytest.raises(CloudError, match='actively in flight'):
+        await hub_service.recover_operation('parent', op['id'], abandon=True)
+    await hub_service.reconcile_deployments()
+    assert store.one('SELECT 1 FROM vm_access WHERE vm_id=?', ('pending-' + op['id'],))
+    release.set()
+    await task
+    assert store.one('SELECT phase FROM vm_deployments WHERE id=?', (op['id'],))['phase'] == 'complete'
+    assert store.one('SELECT 1 FROM inflight_deploys WHERE id=?', (op['id'],)) is None

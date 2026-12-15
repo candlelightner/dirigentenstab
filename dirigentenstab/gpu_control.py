@@ -11,7 +11,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 
-from .cloud import CloudError, validate
+from .cloud import CloudError, JOB_HOOK, validate
 from .gpu import GPU_COMMANDS, effective_policy, narrows, operation_id, validate_policy
 from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, gpu_count
 
@@ -140,6 +140,24 @@ class NativeHost:
             await self.command('mdevctl', 'stop', '--uuid', identifier)
         if (Path('/etc/mdevctl.d') / self.parent / identifier).exists():
             await self.command('mdevctl', 'undefine', '--uuid', identifier)
+
+
+def _scaled_matches(vm, params):
+    checked = False
+    for key, val in params.items():
+        if key in {'id', 'isdynamicallyscalable', 'shrinkok', 'forced'}:
+            continue
+        if key == 'serviceofferingid':
+            if vm.get('serviceofferingid') != val:
+                return False
+            checked = True
+        elif key.startswith('details[') and key.endswith(('].cpunumber', '].cpuspeed', '].memory')):
+            if str(vm.get(key.rsplit('.', 1)[1])) != str(val):
+                return False
+            checked = True
+        else:
+            return False
+    return checked
 
 
 class Controller:
@@ -445,13 +463,11 @@ class Controller:
             or command == 'startVirtualMachine' and vm is not None and vm.get('state') == 'Running'
             or command == 'stopVirtualMachine' and vm is not None and vm.get('state') == 'Stopped'
             or command in {'changeServiceForVirtualMachine', 'scaleVirtualMachine'} and vm is not None and (
-                vm.get('serviceofferingid') == params['serviceofferingid'] if 'serviceofferingid' in params
-                else job_complete or vm.get('state') in {'Running', 'Stopped'})
+                job_complete or _scaled_matches(vm, params))
             or command == 'destroyVirtualMachine' and (vm is None or vm.get('state') in destroyed)
-            or command == 'rebootVirtualMachine' and vm is not None and (job_complete or vm.get('state') == 'Running')
+            or command == 'rebootVirtualMachine' and vm is not None and job_complete
             or command == 'recoverVirtualMachine' and vm is not None and vm.get('state') not in destroyed
-            or command == 'restoreVirtualMachine' and vm is not None and (
-                job_complete if job_id else vm.get('state') not in destroyed | {'Error'})
+            or command == 'restoreVirtualMachine' and vm is not None and job_complete
         )
         if not done:
             raise RuntimeError('GPU action outcome is not proven; administrator reconciliation is required')
@@ -621,25 +637,32 @@ class Controller:
             self.journal.phase(identifier, 'dispatching')
             self.service.gpu_deployment_id = identifier if command == 'deployVirtualMachine' else None
             self.service.gpu_local = True
+            hook_token = JOB_HOOK.set(lambda job_id: self.journal.write(
+                'UPDATE operations SET result=?,updated=? WHERE id=? AND phase=?',
+                (json.dumps({'jobid': job_id}), time.time(), identifier, 'dispatching')))
             try:
-                result = await self.service.execute(agent['id'], command, params, managed=command == 'deployVirtualMachine')
-            except CloudError as exc:
-                deployment = (self.service.store.one('SELECT phase FROM vm_deployments WHERE id=? AND agent_id=?',
-                                                     (identifier, agent['id']))
-                              if command == 'deployVirtualMachine' else None)
-                # A polling denial may follow VM submission; only the durable rejection proves no deploy occurred.
-                if exc.rejected and (command != 'deployVirtualMachine' or deployment and deployment['phase'] == 'rejected'):
-                    self.journal.phase(identifier, 'failed', {'rejected': True,
-                                       'description': exc.public_detail or 'CloudStack rejected the operation.'})
-                raise
-            await self.cloud.raw('discoverGpuDevices', {'id': self.host_id})
-            self.journal.phase(identifier, 'completed', result)
-            return result
+                try:
+                    result = await self.service.execute(agent['id'], command, params, managed=command == 'deployVirtualMachine')
+                except CloudError as exc:
+                    deployment = (self.service.store.one('SELECT phase FROM vm_deployments WHERE id=? AND agent_id=?',
+                                                         (identifier, agent['id']))
+                                  if command == 'deployVirtualMachine' else None)
+                    # A polling denial may follow VM submission; only the durable rejection proves no deploy occurred.
+                    if exc.rejected and (command != 'deployVirtualMachine' or deployment and deployment['phase'] == 'rejected'):
+                        self.journal.phase(identifier, 'failed', {'rejected': True,
+                                           'description': exc.public_detail or 'CloudStack rejected the operation.'})
+                    raise
+                await self.cloud.raw('discoverGpuDevices', {'id': self.host_id})
+                self.journal.phase(identifier, 'completed', result)
+                return result
+            finally:
+                JOB_HOOK.reset(hook_token)
         except BaseException as exc:
-            state = self.journal.rows('SELECT phase,changed FROM operations WHERE id=?', (identifier,))[0]
+            state = self.journal.rows('SELECT phase,changed,result FROM operations WHERE id=?', (identifier,))[0]
             phase = state['phase']
             if phase == 'dispatching':
-                saved = {'jobid': exc.job_id} if getattr(exc, 'job_id', None) else None
+                saved = ({'jobid': exc.job_id} if getattr(exc, 'job_id', None)
+                         else json.loads(state['result']) if state['result'] else None)
                 self.journal.phase(identifier, 'reconciliation', saved)
             elif not state['changed'] and isinstance(exc, (PermissionError, ValueError)):
                 self.journal.phase(identifier, 'failed')

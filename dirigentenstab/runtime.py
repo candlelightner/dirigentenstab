@@ -201,6 +201,7 @@ class Runtime:
         self.config_changed = set()
         self.config_runs = {}
         self.injected_queue = set()
+        self.reserved_queue = set()
         self.background_tasks = set()
         self.model_cache = {}
         self.service.store.execute("UPDATE escalation_requests SET status='uncertain',updated=? WHERE status='applying'",
@@ -270,19 +271,23 @@ class Runtime:
             self.gate_counts[agent_id] = self.gate_counts.get(agent_id, 0) + 1
             self._gate(agent_id).clear()
         current, pending = asyncio.current_task(), []
-        for operation_id, task in list(self.active.items()):
-            run = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
-            if run['agent_id'] not in agent_ids:
-                continue
-            if task is current or operation_id == CURRENT_RUN.get():
-                self.config_changed.add(operation_id)
-            else:
-                self.config_runs[operation_id] = run
-                self.stop_reasons[operation_id] = 'configuration'
-                task.cancel()
-                pending.append(task)
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        try:
+            for operation_id, task in list(self.active.items()):
+                run = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
+                if run['agent_id'] not in agent_ids:
+                    continue
+                if task is current or operation_id == CURRENT_RUN.get():
+                    self.config_changed.add(operation_id)
+                else:
+                    self.config_runs[operation_id] = run
+                    self.stop_reasons[operation_id] = 'configuration'
+                    task.cancel()
+                    pending.append(task)
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        except BaseException:
+            await self.resume_agents(agent_ids)
+            raise
 
     async def resume_agents(self, agent_ids):
         reopened = set()
@@ -298,6 +303,8 @@ class Runtime:
             if run['agent_id'] in reopened:
                 self.config_runs.pop(operation_id, None)
                 async with self.locks.setdefault(run['conversation_id'], asyncio.Lock()):
+                    if task := self.active.get(operation_id):
+                        await asyncio.gather(task, return_exceptions=True)
                     fresh = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
                     latest = self.service.store.one('SELECT id FROM chat_runs WHERE conversation_id=? ORDER BY created DESC LIMIT 1',
                                                     (run['conversation_id'],))
@@ -648,14 +655,18 @@ class Runtime:
 
             def has_pending():
                 state = budget.get('state') or {}
-                return any(item.get('status') in {'running', 'uncertain'}
+                return any(item.get('status') == 'running'
                            for item in state.get('mutations', {}).values())
+
+            def unresolved():
+                state = budget.get('state') or {}
+                return [item for item in state.get('mutations', {}).values() if item.get('status') == 'uncertain']
 
             model = CompactionModel(model, store=self.service.store, conversation_id=conversation_id,
                                     summary_model=summary_model, context_window=limits['context_window'],
                                     threshold_percent=record.get('auto_compact_percent'),
                                     response_reserve=limits['response_reserve'], on_event=context_event,
-                                    pending=has_pending)
+                                    pending=has_pending, unresolved=unresolved)
         return model, model_settings, context, instructions
 
     async def _agent(self, identity, agent_id, budget, emit, *, conversation_id=None, export=False):
@@ -699,7 +710,7 @@ class Runtime:
             last = messages[-1] if messages else None
             if (conversation_id and not export and isinstance(last, ModelRequest)
                     and any(isinstance(part, ToolReturnPart) for part in last.parts)
-                    and (waiting := self._queued(conversation_id, self.injected_queue | set(budget['injected'])))):
+                    and (waiting := self._queued(conversation_id, self.injected_queue | self.reserved_queue | set(budget['injected'])))):
                 # The processed history replaces the run's message list, so these persist with the run.
                 ids = [item['id'] for item in waiting]
                 self.injected_queue.update(ids)
@@ -1071,6 +1082,9 @@ class Runtime:
     async def _interrupt_and_start(self, conversation_id, agent_id, human_id, prompt, images, on_event=None,
                                    consume_queue_ids=()):
         """Cancel any active run on the conversation and launch a new run. Caller holds conversation lock."""
+        for qid in consume_queue_ids:
+            if qid in self.injected_queue or not self.service.store.one('SELECT 1 FROM queued_messages WHERE id=?', (qid,)):
+                raise PermissionError('Queued message is not available')
         for operation_id, task in list(self.active.items()):
             run = self.service.store.one('SELECT conversation_id FROM chat_runs WHERE id=?', (operation_id,))
             if run and run['conversation_id'] == conversation_id:
@@ -1154,16 +1168,17 @@ class Runtime:
     def queue(self, conversation_id):
         """Queue entries for display: id, text, image count."""
         return [{'id': item['id'], 'text': item['text'], 'images': len(item['images'])}
-                for item in self._queued(conversation_id, self.injected_queue)]
+                for item in self._queued(conversation_id, self.injected_queue | self.reserved_queue)]
 
     def dequeue(self, identity, queue_id):
         """Remove one of the caller's queued messages and return it (id, text, images)."""
-        if queue_id in self.injected_queue:
+        blocked = self.injected_queue | self.reserved_queue
+        if queue_id in blocked:
             raise PermissionError('Queued message is not available')
         row = self.service.store.one('SELECT q.conversation_id FROM queued_messages q JOIN conversations c ON c.id=q.conversation_id '
                                      'WHERE q.id=? AND c.human_id=?', (queue_id, identity['userid']))
-        item = next((i for i in self._queued(row['conversation_id'], self.injected_queue) if i['id'] == queue_id), None) if row else None
-        if not item or queue_id in self.injected_queue or not self.service.store.execute('DELETE FROM queued_messages WHERE id=?', (queue_id,)):
+        item = next((i for i in self._queued(row['conversation_id'], blocked) if i['id'] == queue_id), None) if row else None
+        if not item or queue_id in (self.injected_queue | self.reserved_queue) or not self.service.store.execute('DELETE FROM queued_messages WHERE id=?', (queue_id,)):
             raise PermissionError('Queued message is not available')
         return item
 
@@ -1172,7 +1187,7 @@ class Runtime:
         if not conversation_id:
             raise PermissionError('Conversation is not accessible')
         async with self.locks.setdefault(conversation_id, asyncio.Lock()):
-            if queue_id in self.injected_queue:
+            if queue_id in self.injected_queue or queue_id in self.reserved_queue:
                 raise PermissionError('Queued message is not available')
             row = self.service.store.one(
                 'SELECT q.id,q.conversation_id,q.content FROM queued_messages q '
@@ -1180,18 +1195,22 @@ class Runtime:
                 (queue_id, identity['userid']))
             if not row or row['conversation_id'] != conversation_id:
                 raise PermissionError('Queued message is not available')
-            raw = self.service.store.open(row['content'])
-            images = [(k, base64.b64decode(d)) for k, d in raw['images']]
-            images, conversation = await self._accept(identity, agent_id, conversation_id, raw['text'], images)
-            target_id = str(uuid.uuid4()) if (conversation and conversation['imported']) else conversation_id
-            return await self._interrupt_and_start(target_id, agent_id, identity['userid'], raw['text'], images, on_event,
-                                                   consume_queue_ids=[queue_id])
+            self.reserved_queue.add(queue_id)
+            try:
+                raw = self.service.store.open(row['content'])
+                images = [(k, base64.b64decode(d)) for k, d in raw['images']]
+                images, conversation = await self._accept(identity, agent_id, conversation_id, raw['text'], images)
+                target_id = str(uuid.uuid4()) if (conversation and conversation['imported']) else conversation_id
+                return await self._interrupt_and_start(target_id, agent_id, identity['userid'], raw['text'], images, on_event,
+                                                       consume_queue_ids=[queue_id])
+            finally:
+                self.reserved_queue.discard(queue_id)
 
     async def submit_queued(self, conversation_id):
         """After a completed run, send everything queued for the conversation as one new instruction."""
         async with self.locks.setdefault(conversation_id, asyncio.Lock()):
             conversation = self.service.store.one('SELECT * FROM conversations WHERE id=?', (conversation_id,))
-            items = self._queued(conversation_id, self.injected_queue)
+            items = self._queued(conversation_id, self.injected_queue | self.reserved_queue)
             if not (items and conversation and conversation_id not in self.running
                     and not conversation['mcp_key_id'] and not conversation['imported']):
                 return
@@ -1267,7 +1286,7 @@ class Runtime:
                                                self.service.store.seal([]), self.service.store.seal(state)))
         return operation_id
 
-    async def _summarize_title(self, conversation_id, prompt, initial_title=None):
+    async def _summarize_title(self, conversation_id, prompt, initial_title):
         if not hasattr(self.service, 'summary_settings'):
             return
         try:
@@ -1301,11 +1320,8 @@ class Runtime:
                     raw_output = run_result.output
             title = self.service.redact(raw_output.strip()).splitlines()[0].strip().strip('"\':')[:80] if isinstance(raw_output, str) and raw_output.strip() else ''
             if title:
-                if initial_title is None:
-                    self.service.store.execute('UPDATE conversations SET title=? WHERE id=?', (title, conversation_id))
-                else:
-                    self.service.store.execute('UPDATE conversations SET title=? WHERE id=? AND title=?',
-                                               (title, conversation_id, initial_title))
+                self.service.store.execute('UPDATE conversations SET title=? WHERE id=? AND title=?',
+                                           (title, conversation_id, initial_title))
         except Exception:
             return
 
@@ -1389,13 +1405,22 @@ class Runtime:
                         if injected_ids:  # injected queue items leave the queue only once the run's messages hold them
                             conn.executemany('DELETE FROM queued_messages WHERE id=?', [(i,) for i in injected_ids])
 
+                commit_task = asyncio.create_task(asyncio.to_thread(commit))
+                cancelled = None
+                while not commit_task.done():
+                    try:
+                        await asyncio.shield(commit_task)
+                    except asyncio.CancelledError as exc:
+                        cancelled = exc
                 try:
-                    await asyncio.to_thread(commit)
+                    commit_task.result()
                 except BaseException:
                     budget['injected'] = injected_ids + budget['injected']
                     raise
                 self.injected_queue.difference_update(injected_ids)
                 last_checkpoint = time.monotonic()
+                if cancelled is not None:
+                    raise cancelled
 
         async def emit(event):
             nonlocal active_tool

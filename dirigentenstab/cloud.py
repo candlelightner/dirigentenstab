@@ -2,6 +2,7 @@
 import asyncio
 import configparser
 from contextlib import suppress
+from contextvars import ContextVar
 import hashlib
 import ipaddress
 import json
@@ -102,9 +103,14 @@ def validate(metadata: dict | None, params: dict):
         # Other paths/URLs are literal remote API values; CloudStack authorizes their use.
 
 
+JOB_HOOK = ContextVar('cloud_job_hook', default=None)
+
+
 async def wait_for_job(call, result, detail_for):
     if result.get('jobid'):
         job_id = result['jobid']
+        if hook := JOB_HOOK.get():
+            hook(job_id)
         deadline = time.monotonic() + 600
         while time.monotonic() < deadline:
             try:
