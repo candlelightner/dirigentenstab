@@ -275,14 +275,18 @@ provider/MCP selections. The parent can narrow the enabled selections during
 creation.
 
 The Main Agent and Global Admin start with a shipped default system prompt
-(`DEFAULT_INSTRUCTIONS`): short sections on role and hierarchy, working method,
-CloudStack practice, VMs and guests, skills, safety, diagnosis and reporting. It
+(`DEFAULT_INSTRUCTIONS`): short sections on role and method, CloudStack footguns,
+guests/escalations/retries, and safety/verification/reporting. It
 is only an editable default: the owner, a parent, or the agent itself can change
-or clear it, and the hub hardcodes no behavioral guidance beyond it. The runtime
-appends only tool/API semantics and enforced safety invariants (list formatting,
-`managed=True`, saved/uncertain operations, untrusted MCP output, environment
-state). A migration upgrades prompts equal to the former one-line default and
-leaves customized prompts untouched.
+or clear it. Beyond that editable prompt, the runtime
+pins `TOOL_RULES` (trust boundaries, secrets and MCP-export placeholders,
+ownership/delegation prohibition, execution/recovery, API/VM/shell semantics,
+skill lock-down, plus conditional GPU request clauses) and supplies cache-friendly
+environment state (`date_utc`, `app_version`, `agent`, `cloudstack`
+domain/account/`zones`/`quotas` limits, `available_api_count`, dynamic
+`tools`, `skills` metadata, `secret_names`, `owner_ssh_public_key`, active-conversation
+count, pending/uncertain `Saved execution state`, and `Execution recovery`).
+A migration upgrades untouched shipped defaults and leaves customized prompts untouched.
 
 Throughout, "owner" means a human root administrator. Domain administrators sign
 in with the same hub but have no platform-level authority: central provider/MCP
@@ -301,6 +305,9 @@ Each of those is refused for a domain administrator and for every agent identity
 - Model providers and MCP connections are centrally managed, not separately
   recreated for every agent. Keep support for local models and the existing
   compatible provider protocols; do not require a commercial provider.
+  Each provider has an optional **Request timeout (seconds)** (10–1800 s,
+  default 60 s) applied across chat inference, compaction, title summary,
+  peer-chat context summary, model discovery, and provider testing.
 - A provider may carry optional extra HTTP headers (root-admin only, under the
   provider dialog's Advanced settings), stored encrypted and sent on inference
   and model-catalogue requests to that provider only; redirects are never
@@ -364,7 +371,8 @@ Each of those is refused for a domain administrator and for every agent identity
   and is never resumed after restart. Escalation, skill and GPU requests made
   over MCP enter the normal owner queue and decision notes appear in that
   conversation; no model turn delivers them, so the harness reads the decision
-  through `execution_state`. `{{mcp_key}}` (and the non-secret `{{mcp_url}}` and `{{mcp_hosts}}`, an `/etc/hosts` line `<address> <hostname>` the hub resolves at expansion time for guests whose DNS cannot resolve its name; empty for an IP-literal origin or an unresolvable name) work in
+  through `execution_state` (which includes `escalation_requests` and
+  `escalation_limit` for both hub runs and MCP export). `{{mcp_key}}` (and the non-secret `{{mcp_url}}` and `{{mcp_hosts}}`, an `/etc/hosts` line `<address> <hostname>` the hub resolves at expansion time for guests whose DNS cannot resolve its name; empty for an IP-literal origin or an unresolvable name) work in
   the two named-secret sinks: `{{mcp_key}}` expands to a per-agent key labelled
   `vm:<vm_id>`, minted on first use, sealed so it can be re-expanded, scrubbed
   like secrets and revocable in the UI (the next use mints a new one). The agent
@@ -387,18 +395,34 @@ Each of those is refused for a domain administrator and for every agent identity
 
 - Skills have a required name, short description, and full text. Metadata appears
   in each eligible agent's context; full text is loaded only through `get_skill`.
-- The creator and its ancestors can read and edit a skill, as can the human owner.
-  Editors may share it with selected descendants of the creator without approval;
-  recipients can read it but cannot edit or reshare it.
+- Shipped built-in skills (`dirigentenstab/skills/*.md`: `agent-shell-host`,
+  `workspace`, `cloudstack-vm-lifecycle`, `cloudstack-triage-and-recovery`,
+  `guest-and-escalations`) are synced automatically under Main Agent as
+  globally shared, read-only (`builtin=1`) skills. They cannot be edited,
+  re-shared, or deleted by agents or the owner; creating a new custom skill is
+  the way to customize them.
+- For custom skills (`builtin=0`), the creator and its ancestors can read and edit
+  a skill, as can the human owner. Editors may share it with selected descendants
+  of the creator without approval; recipients can read it but cannot edit or
+  reshare it.
 - Global sharing requires explicit human approval of the exact revision, either
   in the existing escalation queue or in the human skill editor. Editing removes
   global visibility until the new revision receives approval.
-- `remove_skill` requests removal of a skill the agent can read. Removal always
-  requires human owner approval of the exact revision; requests never delete it immediately.
-- The human owner can delete any skill directly with the editor's Delete button
-  (after confirmation); this uses the same removal as an approved request and is audited.
+- `remove_skill` requests removal of a non-built-in skill the agent can read.
+  Removal always requires human owner approval of the exact revision; requests
+  never delete it immediately.
+- The human owner can delete any custom skill directly with the editor's Delete
+  button (after confirmation); this uses the same removal as an approved request
+  and is audited.
 - The sidebar's existing view selector includes Skills. Selecting a skill opens
-  a minimal editor; names and descriptions are listed without loading full text.
+  a minimal editor (read-only with a built-in note for built-in skills); names
+  and descriptions are listed without loading full text.
+- Agents also have read-only `list_conversations` and `get_conversation_context`
+  tools (hub runs and MCP export), strictly scoped to `(agent_id, human_id)`,
+  returning cached fingerprint-keyed summaries (reusing saved compaction
+  summaries when available so only any uncovered tail is summarized, otherwise
+  summarizing with the agent's compaction or chat model and caching encrypted in
+  `conversation_context_cache`).
 
 ## Quick switcher
 
@@ -474,7 +498,7 @@ current compaction settings.
   `dirigentenstab-agent-shell-host` (any value); several qualifying tagged VMs are an error until the
   setting picks one. Eligibility and ownership are re-checked on every open. When no host
   resolves, Platform settings offers **Set up with <Main Agent>**, and **Re-run setup with <Main Agent>** when one
-  does: with the owner's click the hub saves or updates (overwriting any edited revision of) the shipped
+  does: with the owner's click the hub syncs the built-in
   `agent-shell-host` skill on the root Main Agent and starts a new conversation asking it to prepare the host
   (Docker, image, isolated network, sshd drop-in, firewall, tag) or, when re-running, to check and repair it idempotently.
   Opening the terminal needs only the normal right to operate the agent: the hub connects with the

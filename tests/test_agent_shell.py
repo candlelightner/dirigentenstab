@@ -482,7 +482,9 @@ async def test_install_skill_is_idempotent_and_updates_outdated_text(svc):
     assert again['id'] == first['id'] and again['revision'] == first['revision']
     svc.store.execute('UPDATE skills SET text=? WHERE id=?', (svc.store.seal('old'), first['id']))
     assert (await svc.install_agent_shell_skill(OWNER))['revision'] == first['revision'] + 1
-    assert len(svc.store.all('SELECT id FROM skills')) == 1
+    assert len(svc.store.all("SELECT id FROM skills WHERE builtin=1")) == 5
+    assert len(svc.store.all("SELECT id FROM skills WHERE name='agent-shell-host'")) == 1
+    assert first['builtin'] is True and first['global_shared'] is True and first['can_edit'] is False
     with pytest.raises(PermissionError):
         await svc.install_agent_shell_skill({'userid': 'x', 'type': 2})
 

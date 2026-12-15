@@ -93,9 +93,12 @@ def test_compaction_migration_retains_original_encrypted_history_and_keys(servic
     store.execute('ALTER TABLE conversations DROP COLUMN mcp_key_id')
     store.execute('DROP TABLE mcp_export_keys')
     store.execute('ALTER TABLE providers DROP COLUMN extra_headers')
+    store.execute('ALTER TABLE providers DROP COLUMN timeout_seconds')
+    store.execute('ALTER TABLE skills DROP COLUMN builtin')
+    store.execute('DROP TABLE conversation_context_cache')
     store.execute('PRAGMA user_version=13')
     reopened = Store(str(store.path), str(store.path.parent / 'master'))
-    assert reopened.one('PRAGMA user_version')['user_version'] == 31
+    assert reopened.one('PRAGMA user_version')['user_version'] == 32
     assert reopened.one('SELECT messages FROM conversations')['messages'] == history
     assert reopened.one('SELECT credentials FROM agents')['credentials'] == original
     assert reopened.one('SELECT auto_compact_percent FROM agents')['auto_compact_percent'] is None
@@ -162,7 +165,7 @@ async def test_runtime_uses_selected_compactor_and_keeps_full_archive_across_tur
                    store.seal(json.loads(ModelMessagesTypeAdapter.dump_json(original)))))
     await service.update_agent({'userid': 'owner', 'type': 2}, 'agent', 'main', 'main-model', 'Always be precise.',
                                compaction_provider_id='summary', compaction_model='cheap-summary',
-                               auto_compact_percent=50, context_window=20000)
+                               auto_compact_percent=60, context_window=20000)
 
     async def context(record):
         return {'name': record['name']}

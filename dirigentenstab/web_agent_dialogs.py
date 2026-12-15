@@ -31,7 +31,7 @@ def setup_agent_dialogs(ctx):
             raise ValueError('Select an agent before creating a skill')
         if ctx.client.is_deleted:
             return
-        editable = skill['can_edit']
+        editable = skill['can_edit'] and not skill.get('builtin')
         with ui.dialog() as skill_dialog, ui.card().classes('w-full max-w-2xl min-w-0 gap-3'):
             ui.label('Skill' if skill_id else 'New skill').classes('text-xl font-semibold')
             creator = agents.get(skill['creator_agent_id'])
@@ -46,7 +46,10 @@ def setup_agent_dialogs(ctx):
                                 multiple=True, value=skill['shared_agent_ids'],
                                 label='Share with children').classes('w-full')
             sharing.set_visibility(bool(skill_id and editable and skill['shareable_agents']))
-            if skill['global_shared']:
+            if skill.get('builtin'):
+                ui.label('Built-in skill (updated with the hub). Create a new skill to customize it.').classes(
+                    'text-sm text-stone-600')
+            elif skill['global_shared']:
                 ui.label('This revision is shared globally. Editing requires approval again.').classes(
                     'text-sm text-stone-600')
 
@@ -119,7 +122,7 @@ def setup_agent_dialogs(ctx):
 
                     for field in (name, description, text):
                         field.on_value_change(changed)
-                if skill_id and current.get('type') == 1:
+                if skill_id and current.get('type') == 1 and not skill.get('builtin'):
                     ui.button('Delete', on_click=lambda: protect(delete)).props('outline color=negative')
                 ui.button('Close', on_click=skill_dialog.close).props('flat')
         ctx.close_drawer()

@@ -41,6 +41,16 @@ Guidelines and conventions for AI assistants working in this repository.
   - No redundant status line (`Ready`, `Running`, `Completed`) above the composer.
   - Zero horizontal overflow (`scrollWidth <= clientWidth` in `.messages` and across the page).
 
+### Owner Preferences (Do Not Re-Propose)
+
+- No `list_vms` tool and no VM inventory injected into agent `context()` (keeps hub loosely coupled from CloudStack and avoids prompt KV-cache misses).
+- Keep `owner_ssh_public_key` in agent `context()` as-is (do not replace with boolean/fingerprint).
+- No destructive-action dry-run previews.
+- Keep `run_vm_command` activity card display as-is (do not change nonzero `exit_code` styling).
+- Do not add extra "decision arrived while stopped" escalation notices.
+- Keep effective-prompt preview (issue `#199`) and extra `/metrics` counters (issue `#200`) deferred as issues.
+- **No hub "code mode" tool interpreter** (discussed and intentionally declined; revisit only if new research/requirements justify it): CloudStack is already collapsed behind 3 lazy tools (`search_api`/`describe_api`/`execute_api`) without the `available_api_names` dump, adding a hub sandbox weakens per-call durable checkpoint/Stop/GPU recovery and security boundaries and hurts small/local models, while multi-step scripting is already available inside guests (`run_vm_command`) and from external harnesses via MCP export.
+
 ## 4. Safety Boundaries
 
 - Never modify host SSH configurations or host services outside project boundaries.

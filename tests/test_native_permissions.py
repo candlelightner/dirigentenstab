@@ -510,7 +510,8 @@ async def test_agent_context_discovery_is_informational_for_native_execution():
     service.agent, service.cloud_client, service.guest_assets = agent, cloud_client, assets
     service.agent_chain = chain
     context = await service.context(record)
-    assert context['available_api_names'] == []
+    assert context['available_api_count'] == 0
+    assert 'available_api_names' not in context
     assert context['cloudstack']['domain_id'] == record['domain_id']
     assert await service.execute('agent', 'createServiceOffering', {'name': 'Allowed offering'}) == {'success': True}
     assert all(identity == cloud.credentials for identity in cloud.identities)

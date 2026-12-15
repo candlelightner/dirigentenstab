@@ -1,0 +1,43 @@
+# Troubleshooting
+
+## 1. Three Prompt Layers
+
+Every hub agent run receives three ordered layers:
+1. **Editable agent prompt** (`agents.instructions`, seeded from `DEFAULT_INSTRUCTIONS` / `GLOBAL_ADMIN_INSTRUCTIONS`) — workflow, CloudStack footguns, retry rules, reporting format. Editable or clearable per agent.
+2. **Always-pinned runtime tool rules** (`TOOL_RULES` in `dirigentenstab/runtime.py`) — trust boundaries, secret sinks, delegation prohibition, `execution_state`/`recover_operation` rules, `managed=True/False` semantics, agent-shell rules, skill lock-down, plus conditional GPU request clauses. Cannot be cleared by editing an agent prompt.
+3. **Runtime environment context** (`Service.context()` + runtime additions) — `date_utc`, `app_version`, `agent`, `cloudstack` (`domain_id`, `domain_name`, `domain_path`, `account_id`, `zones`, `quotas` limits), `available_api_count`, `skills` metadata, `secret_names`, `tools`, `owner_ssh_public_key`, active-conversation count, pending/uncertain `Saved execution state`, and `Execution recovery`.
+
+## 2. Error Categories (`diagnostics.py`) → First Action
+
+| Category | Typical Cause | First Action |
+| --- | --- | --- |
+| `authorization` | CloudStack role/domain denial (`432`, `531`) or expired session | Do not retry under another identity; check `search_api` or file `request_escalation`. Re-sign in if human session expired. |
+| `authentication` | Invalid provider API key (`401`/`403`) or invalid agent CloudStack key | Check provider credentials in **Model providers**; for agent CloudStack 401, reconcile keys via admin. |
+| `cloudstack` | Placement (`533`), quota (`532`/`535`), invalid param (`431`), bad VM state | Call `platform_status` on placement/host errors; check `listCapacity`, quotas, `describe_api`, and live VM state. |
+| `model-provider` | Provider 404/429/5xx, malformed tool call, bad model ID | Verify Model ID, Base URL, protocol (`chat`/`responses`), and run **Test tool calling**. |
+| `timeout` | Inference, catalogue, or remote call timed out | Raise **Request timeout (seconds)** on the provider (10–1800 s, default 60) for slow local models; for CloudStack `execute_api` 90 s timeouts, inspect `execution_state` and poll `queryAsyncJobResult`. |
+| `compaction` | Compaction model failed or returned unusable summary | Original history is preserved; check compaction provider/model health or raise provider timeout. |
+| `provisioning` | Run interrupted with `running`/`uncertain` mutation | Inspect `execution_state` and live CloudStack state; use `recover_operation(id)` (`abandon=true` only after confirming no usable VM exists). |
+| `configuration` | Invalid model/provider/param setting | Fix the named parameter or agent setting; logged at `WARNING` without stack traces. |
+| `budget` | Single-step usage limit hit (e.g., provider test) | Progress is saved; continue or inspect provider tool-calling behavior. |
+
+## 3. "MCP tunnel unavailable" Checklist
+
+1. **Host designation & ownership:** Verify **Platform settings → Agent shell host** (or tag `dirigentenstab-agent-shell-host`) points to a managed VM owned by `Main Agent` or `Global Admin` with `host_key` recorded.
+2. **sshd drop-in:** On the shell host, confirm `/etc/ssh/sshd_config.d/60-dirigentenstab-shells.conf` contains `GatewayPorts clientspecified`, `sudo sshd -t` passes, and `sudo systemctl reload ssh` ran.
+3. **Listening socket:** Run `sudo ss -ltn 'sport = :3901'` on the shell host — it must listen on `<gateway>:3901` (default `172.30.0.1:3901`), not `127.0.0.1:3901`.
+4. **Firewall (`INPUT` & `DOCKER-USER`):** Ensure `INPUT` accepts `-s 172.30.0.0/24 -d <gateway> -p tcp --dport 3901` **before** dropping container traffic to host addresses, and `DOCKER-USER` blocks RFC1918/CGNAT/link-local for both `172.30.0.0/24` and `172.17.0.0/16` (`docker0`).
+5. **Tunnel probe:** Run `sudo docker run --rm --network dirigentenstab-shells --entrypoint curl dirigentenstab-shell:latest -sS -m 5 http://<gateway>:3901/healthz` (must return `{"status":"ok"}`) and re-run the `agent-shell-host` skill if any step is missing.
+
+## 4. GPU Uncertain-Operation Recovery
+
+- Never resubmit a GPU deploy/start/stop/scale after a lost response or timeout.
+- Call `execution_state`: for GPU operations it queries the host controller for `gpu_operation_id` and updates completed/failed outcomes automatically.
+- If still unresolved, call `recover_operation(gpu_operation_id)` to resume/bind the saved operation.
+- Only call `recover_operation(gpu_operation_id, abandon=true)` after `listVirtualMachines` proves no usable VM exists; platform admins can also reconcile or resume saved GPU plans in **Platform settings → GPU operation recovery**.
+
+## 5. Local Inference: Timeouts & Tool Calling
+
+- Slow local models (e.g. `llama.cpp` on large prompts or reasoning models) may exceed the 60 s default; raise **Request timeout (seconds)** in **Settings → Model providers** (up to 1800 s).
+- Always run **Test tool calling** after changing provider, protocol (`chat` vs. `responses`), or model ID — it verifies a live nonce round-trip through the `probe` tool.
+- If `context_window` is not advertised by `/v1/models`, enter it manually in **Configure → Context compaction** so automatic compaction and the usage meter work accurately.
