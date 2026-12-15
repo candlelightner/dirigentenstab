@@ -2065,3 +2065,77 @@ async def test_closing_dialog_mid_async_load_and_image_lightbox_survives_transcr
         UserInteraction(user, {lightbox}, ui.dialog).trigger('hide')
         await asyncio.sleep(0.01)
         assert lightbox.is_deleted
+
+
+async def test_mcp_save_assignment_snapshots_agent_enabled_across_server_switch(monkeypatch):
+    from types import SimpleNamespace
+    from dirigentenstab import mcp
+
+    identity = {'userid': 'owner', 'username': 'owner', 'domainid': 'd1', 'type': 2, 'csrf': 'csrf'}
+    agent = {'id': 'a1', 'name': 'Alpha', 'domain_id': 'd1', 'account_id': 'acc1', 'is_main': True}
+    assign_entered, assign_release = asyncio.Event(), asyncio.Event()
+    enabled_calls = []
+
+    class Auth:
+        async def identity(self, token, renew=True):
+            return identity
+
+    class Integration:
+        def __init__(self, service):
+            pass
+
+        async def configuration(self, current, aid):
+            return {'can_manage_servers': False, 'servers': [
+                {'id': 's1', 'name': 'One', 'url': 'https://one.example/mcp', 'enabled': True,
+                 'server_allowed': True, 'agent_enabled': True, 'tools': ['t1'], 'allowed_tools': None},
+                {'id': 's2', 'name': 'Two', 'url': 'https://two.example/mcp', 'enabled': True,
+                 'server_allowed': True, 'agent_enabled': False, 'tools': ['t2'], 'allowed_tools': None},
+            ]}
+
+        async def discover(self, current, aid, sid):
+            return [{'name': 't1' if sid == 's1' else 't2', 'description': 'desc'}]
+
+        async def assign(self, current, aid, sid, tools):
+            assign_entered.set()
+            await assign_release.wait()
+
+        async def set_enabled(self, current, aid, sid, flag):
+            enabled_calls.append((sid, flag))
+
+    class Service(AgentCapabilities):
+        settings = SimpleNamespace(gpu_helper_socket='')
+
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'd1', 'name': 'D1'}], 'agents': [agent]}
+
+        async def authorize(self, current, agent_id):
+            return agent
+
+        async def providers(self, current):
+            return []
+
+    class Runtime:
+        queue = staticmethod(lambda cid: [])
+        queued = set()
+
+        async def conversations(self, current, agent_id):
+            return []
+
+    monkeypatch.setattr(mcp, 'MCP', Integration)
+    async with user_simulation() as user:
+        build_ui(Service(), Auth(), Runtime())
+        user.http_client.cookies.set('ds_session', 'session')
+        await user.open('/')
+        user.find('hierarchy').trigger('update:selected', 'agent:a1')
+        await user.should_see('Configure')
+        user.find('Configure').click()
+        await user.should_see('MCP tools')
+        user.find('MCP tools').click()
+        await user.should_see('1 tools available.')
+        user.find('Save assigned tools').click()
+        await asyncio.wait_for(assign_entered.wait(), 2)
+        user.find('MCP server').trigger('update:modelValue', {'value': 's2'})
+        await asyncio.sleep(0.05)
+        assign_release.set()
+        await asyncio.sleep(0.05)
+        assert enabled_calls == [('s1', True)]

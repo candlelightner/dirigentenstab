@@ -883,6 +883,15 @@ async def test_run_is_queued_until_it_gets_a_slot(service, monkeypatch):
 
     monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
     manager = runtime.Runtime(service)
+    free_queued = []
+
+    async def free_emit(event):
+        if event['type'] == 'run_started':
+            free_queued.append(set(manager.queued))
+
+    assert (await manager.chat({'userid': 'human'}, 'parent', None, 'Free slot', free_emit))['status'] == 'completed'
+    assert free_queued == [set()]
+
     manager.slots = asyncio.Semaphore(0)
     started = asyncio.Event()
 
@@ -892,7 +901,7 @@ async def test_run_is_queued_until_it_gets_a_slot(service, monkeypatch):
 
     task = asyncio.create_task(manager.chat({'userid': 'human'}, 'parent', None, 'Inspect', emit))
     await asyncio.wait_for(started.wait(), 2)
-    operation_id = service.store.one('SELECT id FROM chat_runs')['id']
+    operation_id = service.store.one('SELECT id FROM chat_runs ORDER BY created DESC LIMIT 1')['id']
     assert manager.queued == {operation_id}
     assert (await manager.conversations({'userid': 'human'}, 'parent'))[0]['operation_id'] == operation_id
     manager.slots.release()
@@ -2315,3 +2324,215 @@ async def test_cancelled_pause_agents_does_not_leak_configuring_context_into_rel
             break
         await asyncio.sleep(0.02)
     assert observed_contexts == [frozenset(), frozenset()]
+
+
+async def test_compaction_scrubs_restored_unresolved_action_secrets(service, monkeypatch):
+    import json
+    from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+    from dirigentenstab.cloud import redact
+
+    monkeypatch.setattr(service, 'redact', redact)
+    service.store.execute('INSERT INTO providers(id,name,protocol,base_url,api_key,default_model) VALUES(?,?,?,?,?,?)',
+                          ('summary', 'Summary', 'chat', 'http://summary/v1', service.store.seal('summary-key'), 'summary-model'))
+    service.store.execute('UPDATE agents SET context_window=?,auto_compact_percent=?,compaction_provider_id=? WHERE id=?',
+                          (10000, 10, 'summary', 'parent'))
+    captured_prompts = []
+
+    def fake_model(provider, model_id, store, conversation_id=None):
+        def respond(messages, info):
+            captured_prompts.append(str(messages[-1].parts[0].content))
+            return ModelResponse(parts=[TextPart('Safe summary')])
+
+        async def stream_main(messages, info):
+            yield 'Main reply'
+
+        return FunctionModel(respond) if provider['id'] == 'summary' else FunctionModel(stream_function=stream_main)
+
+    monkeypatch.setattr(runtime, 'build_model', fake_model)
+    history = [
+        ModelRequest(parts=[UserPromptPart('Deploy VM')]),
+        ModelResponse(parts=[ToolCallPart('execute_api', {'command': 'deployVirtualMachine'}, tool_call_id='call-u')]),
+        ModelRequest(parts=[ToolReturnPart('execute_api', 'uncertain', tool_call_id='call-u')]),
+        ModelRequest(parts=[UserPromptPart('Filler ' * 800)]),
+        ModelResponse(parts=[TextPart('Done filler')]),
+        ModelRequest(parts=[UserPromptPart('Continue')]),
+    ]
+    cid = 'conv-redact-unresolved'
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages,imported,mcp_key_id) '
+                          'VALUES(?,?,?,?,?,?,?,?)',
+                          (cid, 'parent', 'human', 'Compaction', 1.0,
+                           service.store.seal(json.loads(ModelMessagesTypeAdapter.dump_json(history))), 0, None))
+    checkpoint = {
+        'requests': 0, 'tool_calls': 0, 'cache_hits': 0, 'cache': {}, 'reason': 'restart', 'resumable': True,
+        'mutations': {'m1': {'status': 'uncertain', 'tool': 'execute', 'call_id': 'call-u',
+                             'args': ['parent', 'deployVirtualMachine', {'password': 'secret-pw', 'userdata': 'secret-ud'}]}},
+    }
+    service.store.execute('INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events,checkpoint) '
+                          'VALUES(?,?,?,?,?,?,?,?)',
+                          ('run-u', cid, 'interrupted', 'parent', 1.0, 1.0, service.store.seal([]), service.store.seal(checkpoint)))
+    manager = runtime.Runtime(service)
+    result = await manager.resume({'userid': 'human'}, 'run-u')
+    assert result['status'] == 'completed'
+    assert captured_prompts
+    assert 'secret-pw' not in captured_prompts[0] and 'secret-ud' not in captured_prompts[0]
+    assert '[redacted]' in captured_prompts[0]
+
+
+async def test_stop_persists_stop_marker_before_cancellation_and_ignores_inflight_checkpoint(service, monkeypatch):
+    import asyncio
+    import time
+
+    manager = runtime.Runtime(service)
+    commit_entered, allow_commit = asyncio.Event(), asyncio.Event()
+    original_connect = service.store.connect
+    gate_checkpoint = False
+
+    class GatedConn:
+        def __init__(self):
+            self.ctx = original_connect()
+
+        def __enter__(self):
+            self.conn = self.ctx.__enter__()
+            return self.conn
+
+        def __exit__(self, *args):
+            if gate_checkpoint:
+                commit_entered.set()
+                deadline = time.monotonic() + 2
+                while not allow_commit.is_set() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            return self.ctx.__exit__(*args)
+
+    release = asyncio.Event()
+
+    async def model(messages, info):
+        yield 'First chunk'
+        await release.wait()
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *a: FunctionModel(stream_function=model))
+    monkeypatch.setattr(service.store, 'connect', lambda: GatedConn())
+    accepted = await manager.submit({'userid': 'human'}, 'parent', None, 'Work')
+    op_id = accepted['operation_id']
+    # Enable gating right after run_started so the text PartStartEvent checkpoint blocks in commit().
+    for _ in range(50):
+        if service.store.one('SELECT checkpoint FROM chat_runs WHERE id=?', (op_id,))['checkpoint']:
+            break
+        await asyncio.sleep(0.01)
+    gate_checkpoint = True
+    await asyncio.wait_for(commit_entered.wait(), 2)
+    gate_checkpoint = False
+    stop_task = asyncio.create_task(manager.stop({'userid': 'human'}, op_id))
+    await asyncio.sleep(0.02)
+    # While stop() is waiting on checkpoint_lock, release the in-flight commit (which carried reason=None).
+    allow_commit.set()
+    stopped = await asyncio.wait_for(stop_task, 2)
+    assert stopped['status'] == 'interrupted'
+    monkeypatch.setattr(service.store, 'connect', original_connect)
+    row = service.store.one('SELECT status,checkpoint FROM chat_runs WHERE id=?', (op_id,))
+    assert row['status'] == 'interrupted'
+    assert service.store.open(row['checkpoint'])['reason'] == 'stopped'
+    # A restart must never resume explicitly stopped work.
+    restarted = runtime.Runtime(service)
+    await restarted.start()
+    assert not restarted.active
+
+    # (a) Restart *during* stop cleanup (status still 'running' right after stop persists marker) must not resume it.
+    service.store.execute("UPDATE chat_runs SET status='running' WHERE id=?", (op_id,))
+    restarted_mid_cleanup = runtime.Runtime(service)
+    await restarted_mid_cleanup.start()
+    row_after = service.store.one('SELECT status,checkpoint FROM chat_runs WHERE id=?', (op_id,))
+    assert row_after['status'] == 'interrupted'
+    assert service.store.open(row_after['checkpoint'])['reason'] == 'stopped'
+    assert not restarted_mid_cleanup.active
+
+
+async def test_failed_checkpoint_retains_injected_queue_ids_until_commit_succeeds(service, monkeypatch):
+    import asyncio
+    import sqlite3
+    from dirigentenstab.diagnostics import OperationError
+
+    manager = runtime.Runtime(service)
+    human = {'userid': 'human'}
+    tool_entered, allow_tool = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def model(messages, info):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {0: DeltaToolCall(name='execute_api', json_args='{"command":"listVirtualMachines","params":{}}', tool_call_id='c1')}
+        else:
+            yield 'Finished'
+
+    async def slow_execute(aid, cmd, params, **kw):
+        tool_entered.set()
+        await allow_tool.wait()
+        return {'virtualmachine': []}
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *a: FunctionModel(stream_function=model))
+    monkeypatch.setattr(service, 'execute', slow_execute)
+    accepted = await manager.submit(human, 'parent', None, 'First')
+    cid = accepted['conversation_id']
+    await asyncio.wait_for(tool_entered.wait(), 2)
+    await manager.enqueue(human, 'parent', cid, 'Queued follow-up')
+
+    fail_next_delete = True
+    original_connect = service.store.connect
+
+    class FailQueueDeleteConn:
+        def __init__(self):
+            self.ctx = original_connect()
+            self.conn = None
+
+        def __enter__(self):
+            self.conn = self.ctx.__enter__()
+            return self
+
+        def execute(self, sql, params=()):
+            return self.conn.execute(sql, params)
+
+        def executemany(self, sql, params):
+            nonlocal fail_next_delete
+            if fail_next_delete and 'DELETE FROM queued_messages' in sql:
+                fail_next_delete = False
+                raise sqlite3.OperationalError('transient sqlite error')
+            return self.conn.executemany(sql, params)
+
+        def __exit__(self, *args):
+            return self.ctx.__exit__(*args)
+
+    monkeypatch.setattr(service.store, 'connect', lambda: FailQueueDeleteConn())
+    allow_tool.set()
+    with pytest.raises(OperationError):
+        await asyncio.wait_for(manager.active[accepted['operation_id']], 2)
+    # The failing first checkpoint must not lose injected IDs: either the follow-up is saved AND deleted from
+    # queued_messages by the finally checkpoint, or absent from both. Never present in history while still queued.
+    saved = service.store.open(service.store.one('SELECT messages FROM conversations WHERE id=?', (cid,))['messages'])
+    in_history = 'Queued follow-up' in str(saved)
+    in_queue = len(service.store.all('SELECT id FROM queued_messages WHERE conversation_id=?', (cid,)))
+    assert in_history and in_queue == 0 and not manager.queue(cid) and not manager.injected_queue
+
+    # Also verify when all checkpoints fail on commit: queued row stays intact and history does not duplicate it.
+    calls = 0
+    tool_entered.clear()
+    allow_tool.clear()
+    accepted2 = await manager.submit(human, 'parent', None, 'Second')
+    cid2 = accepted2['conversation_id']
+    await asyncio.wait_for(tool_entered.wait(), 2)
+    await manager.enqueue(human, 'parent', cid2, 'Queued persistent')
+
+    class AlwaysFailQueueDeleteConn(FailQueueDeleteConn):
+        def executemany(self, sql, params):
+            if 'DELETE FROM queued_messages' in sql:
+                raise sqlite3.OperationalError('persistent sqlite error')
+            return self.conn.executemany(sql, params)
+
+    monkeypatch.setattr(service.store, 'connect', lambda: AlwaysFailQueueDeleteConn())
+    allow_tool.set()
+    with pytest.raises(sqlite3.OperationalError):
+        await asyncio.wait_for(manager.active[accepted2['operation_id']], 2)
+    monkeypatch.setattr(service.store, 'connect', original_connect)
+    saved2 = service.store.open(service.store.one('SELECT messages FROM conversations WHERE id=?', (cid2,))['messages'])
+    assert 'Queued persistent' not in str(saved2)
+    assert len(service.store.all('SELECT id FROM queued_messages WHERE conversation_id=?', (cid2,))) == 1
+    assert not manager.injected_queue

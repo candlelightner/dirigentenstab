@@ -992,3 +992,42 @@ async def test_reconcile_custom_scaling_verifies_requested_resources_and_execute
     op = controller.journal.rows('SELECT phase,result FROM operations WHERE id=?',
                                (operation_id(stop_req['context']),))[0]
     assert op['phase'] == 'reconciliation' and json.loads(op['result']) == {'jobid': 'persisted-job-1'}
+
+
+@pytest.mark.parametrize('state', ['Error', 'Recovering', '', None])
+async def test_reconcile_rejects_unproven_recover_vm_states_without_job_success(controller, state):
+    vm_id = f'vm-rec-{state}'
+    vm = {'id': vm_id, 'domainid': MAIN, 'account': MAIN + '-owner'}
+    if state is not None:
+        vm['state'] = state
+    controller.cloud.vms[vm_id] = vm
+    req = request(f'unproven-recover-{state}', 'recoverVirtualMachine', id=vm_id)
+    identifier = operation_id(req['context'])
+    controller.journal.write('INSERT INTO operations(id,fingerprint,request,phase,result,updated) VALUES(?,?,?,?,?,?)',
+                             (identifier, 'fp', json.dumps(req), 'reconciliation', None, 1))
+    with pytest.raises(RuntimeError, match='not proven'):
+        await controller.dispatch({'action': 'reconcile', 'session': 'human-session', 'operation_id': identifier}, 10001)
+    assert controller.journal.rows('SELECT phase FROM operations WHERE id=?', (identifier,))[0]['phase'] == 'reconciliation'
+
+
+@pytest.mark.parametrize(('state', 'job_complete'), [('Stopped', False), ('Running', False), ('Recovering', True)])
+async def test_reconcile_accepts_proven_recover_vm_states_or_job_complete(controller, monkeypatch, state, job_complete):
+    vm_id = f'vm-ok-{state}-{job_complete}'
+    controller.cloud.vms[vm_id] = {'id': vm_id, 'domainid': MAIN, 'account': MAIN + '-owner', 'state': state}
+    req = request(f'proven-recover-{state}-{job_complete}', 'recoverVirtualMachine', id=vm_id)
+    identifier = operation_id(req['context'])
+    saved = {'jobid': 'recover-job-1'} if job_complete else None
+    if job_complete:
+        original_raw = controller.cloud.raw
+
+        async def raw_with_job(command, params=None):
+            if command == 'queryAsyncJobResult' and (params or {}).get('jobid') == 'recover-job-1':
+                return {'jobstatus': 1, 'jobresult': {'virtualmachine': controller.cloud.vms[vm_id]}}
+            return await original_raw(command, params)
+
+        monkeypatch.setattr(controller.cloud, 'raw', raw_with_job)
+    controller.journal.write('INSERT INTO operations(id,fingerprint,request,phase,result,updated) VALUES(?,?,?,?,?,?)',
+                             (identifier, 'fp', json.dumps(req), 'reconciliation', json.dumps(saved) if saved else None, 1))
+    resumed = await controller.dispatch({'action': 'reconcile', 'session': 'human-session', 'operation_id': identifier}, 10001)
+    assert resumed['recovered'] is True
+    assert controller.journal.rows('SELECT phase FROM operations WHERE id=?', (identifier,))[0]['phase'] == 'completed'

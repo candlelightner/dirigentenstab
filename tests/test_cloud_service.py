@@ -2041,3 +2041,33 @@ async def test_deploy_managed_lease_renewal_survives_transient_lock_and_never_ma
     assert result['virtualmachine'][0]['name'] == 'lease-vm'
     assert lease_ticks >= 2
     assert 'Failed to renew deploy lease' in caplog.text
+
+
+async def test_deploy_managed_lease_delete_failure_preserves_result_and_error(store, monkeypatch, caplog):
+    import sqlite3
+    add_parent(store)
+    service, cloud = _named_deploy_cloud(store)
+    original_execute = store.execute
+
+    def fail_delete(sql, params=()):
+        if sql.startswith('DELETE FROM inflight_deploys'):
+            raise sqlite3.OperationalError('database is locked')
+        return original_execute(sql, params)
+
+    monkeypatch.setattr(store, 'execute', fail_delete)
+    with caplog.at_level('WARNING'):
+        result = await service.execute('parent', 'deployVirtualMachine',
+                                       {'serviceofferingid': OFFER, 'name': 'lease-del-vm'}, managed=True)
+    assert result['virtualmachine'][0]['name'] == 'lease-del-vm'
+    assert 'Failed to delete deploy lease' in caplog.text
+
+    async def fail_cloud(command, params):
+        if command == 'deployVirtualMachine':
+            raise TimeoutError('network down')
+        return await _named_deploy_cloud(store)[1].raw(command, params)
+
+    cloud.raw = fail_cloud
+    with pytest.raises(CloudError, match='uncertain outcome') as caught:
+        await service.execute('parent', 'deployVirtualMachine',
+                              {'serviceofferingid': OFFER, 'name': 'lease-err-vm'}, managed=True)
+    assert caught.value.operation_id

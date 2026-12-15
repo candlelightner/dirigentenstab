@@ -439,3 +439,27 @@ async def test_safe_unresolved_cut_uses_full_view_filters_unresolved_actions_and
     assert [u['call_id'] for u in attempts[1]['unresolved_actions']] == ['ssh-2']
     assert store.one('SELECT covered_messages FROM conversation_compactions')['covered_messages'] == 5
     assert [e['phase'] for e in state2.events if e['type'] == 'compaction'] == ['started', 'completed']
+
+
+async def test_compaction_scrubs_tuple_secrets_in_unresolved_actions(store):
+    history = [
+        ModelRequest(parts=[UserPromptPart('Deploy VM')]),
+        ModelResponse(parts=[ToolCallPart('execute_api', {}, tool_call_id='u-tuple')]),
+        ModelRequest(parts=[ToolReturnPart('execute_api', 'uncertain', tool_call_id='u-tuple')]),
+        ModelResponse(parts=[TextPart('Filler ' * 1500)]),
+        ModelRequest(parts=[UserPromptPart('Current')]),
+    ]
+    prompts = []
+
+    def summary(messages, info):
+        prompts.append(str(messages[-1].parts[0].content))
+        return ModelResponse(parts=[TextPart('Summary')])
+
+    wrapper, _ = engine(store, history, summary_model=FunctionModel(summary),
+                          context_window=estimate_tokens(history, ModelRequestParameters()) + 200,
+                          response_reserve=200, threshold_percent=10,
+                          unresolved=lambda: [{'status': 'uncertain', 'call_id': 'u-tuple',
+                                               'args': ('parent', 'deployVirtualMachine',
+                                                        {'password': 'pw-secret', 'userdata': 'ud-secret'})}])
+    await wrapper.request(history, None, ModelRequestParameters())
+    assert prompts and 'pw-secret' not in prompts[0] and 'ud-secret' not in prompts[0] and '[redacted]' in prompts[0]

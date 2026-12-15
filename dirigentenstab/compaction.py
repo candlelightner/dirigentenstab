@@ -14,6 +14,8 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.usage import UsageLimits
 from pydantic_core import to_jsonable_python
 
+from .cloud import redact
+
 
 ESTIMATE_SOURCE = 'Estimated from UTF-8 message, instruction and tool metadata size (4 bytes per token).'
 
@@ -154,7 +156,7 @@ class CompactionModel(WrapperModel):
             covered_unresolved = [item for item in unresolved_items
                                   if item.get('call_id') in covered_ids and item.get('call_id') not in tail_ids]
             if covered_unresolved:
-                source['unresolved_actions'] = covered_unresolved
+                source['unresolved_actions'] = redact(covered_unresolved)
             try:
                 output_limit = min(4096, self.response_reserve) if self.summary_model is self.wrapped else 4096
                 compactor = Agent(self.summary_model, retries=0, model_settings={'max_tokens': output_limit, 'timeout': 60},

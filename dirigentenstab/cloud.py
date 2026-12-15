@@ -42,6 +42,8 @@ def redact(value, secrets=()):
                     for k, v in item.items()}
         if isinstance(item, list):
             return [walk(entry) for entry in item]
+        if isinstance(item, tuple):
+            return tuple(walk(entry) for entry in item)
         if isinstance(item, str):
             for secret in ordered:
                 item = item.replace(secret, '[redacted]')

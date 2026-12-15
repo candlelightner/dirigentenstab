@@ -313,7 +313,9 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
             build_vm_view(ctx)
             if identity.get('type') == 1:
                 banner_cls = 'w-full rounded shadow px-3 py-1 text-sm whitespace-pre-line shrink-0 '
-                platform_banner = ui.label().classes(banner_cls).style('order:-1').mark('platform_banner')
+                platform_banner = ui.label().classes(banner_cls).style(
+                    'order:-1;max-height:min(96px,calc(var(--viewport-height,100dvh)*0.22));overflow-y:auto'
+                ).mark('platform_banner')
 
                 def refresh_platform_banner():
                     shown = banner(service.platform_status())

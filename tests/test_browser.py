@@ -2007,6 +2007,17 @@ async def test_browser_platform_banner_shows_issues_when_fresh_and_unhealthy(bro
         new_box = await page.get_by_role('button', name='New conversation', exact=True).bounding_box()
         assert banner_box and new_box and banner_box['y'] + banner_box['height'] <= new_box['y'] + 1
         assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        # Many warnings on a tight mobile keyboard viewport must cap banner height and keep composer visible.
+        (state / 'platform-status.json').write_text(json.dumps({
+            'version': 1, 'updated': now, 'healthy': False, 'hosts': [],
+            'issues': [f'host kvm{i} Disconnected with long diagnostic detail' for i in range(1, 6)]}))
+        await page.set_viewport_size({'width': 390, 'height': 400})
+        await playwright.expect(banner).to_contain_text('kvm5', timeout=15000)
+        composer_box = await page.locator('.composer').bounding_box()
+        capped_box = await banner.bounding_box()
+        assert capped_box and capped_box['height'] <= 145
+        assert composer_box and composer_box['y'] + composer_box['height'] <= 401
+        assert await banner.evaluate('el => el.scrollHeight > el.clientHeight')
         (state / 'platform-status.json').write_text(json.dumps({'version': 1, 'updated': now - 900, 'healthy': False}))
         await playwright.expect(banner).to_have_text('Platform status unavailable', timeout=15000)
         assert await banner.evaluate('el => getComputedStyle(el).backgroundColor') != 'rgba(0, 0, 0, 0)'

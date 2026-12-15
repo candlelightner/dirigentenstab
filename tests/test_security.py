@@ -143,6 +143,8 @@ async def test_cloud_blocks_api_local_command_indexed_auth_params_and_redacts_lo
     from dirigentenstab.cloud import redact
 
     assert redact('prefix supersecret-suffix', ['supersecret', 'supersecret-suffix']) == 'prefix [redacted]'
+    assert redact(('parent', 'deployVirtualMachine', {'password': 'pw', 'userdata': 'ud', 'name': 'vm'})) == (
+        'parent', 'deployVirtualMachine', {'password': '[redacted]', 'userdata': '[redacted]', 'name': 'vm'})
     cloud = Cloud(SimpleNamespace(), {'apikey': 'key', 'secretkey': 'secret'})
     with pytest.raises(ValueError, match='local commands'):
         await cloud.raw('api')

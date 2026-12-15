@@ -832,7 +832,10 @@ class Service:
         finally:
             lease.cancel()
             self._inflight_deploys.discard(op_id)
-            self.store.execute('DELETE FROM inflight_deploys WHERE id=?', (op_id,))
+            try:
+                self.store.execute('DELETE FROM inflight_deploys WHERE id=?', (op_id,))
+            except Exception as exc:
+                logging.getLogger(__name__).warning('Failed to delete deploy lease for %s: %s', op_id, exc)
             with suppress(asyncio.CancelledError, Exception):
                 await lease
 

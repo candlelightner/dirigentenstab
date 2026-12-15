@@ -354,7 +354,8 @@ Each of those is refused for a domain administrator and for every agent identity
   that agent, or at `/mcp/<agent_id>` as one of its descendants; a global key
   (Platform settings, root administrator) acts as Global Admin, or at
   `/mcp/<agent_id>` as any agent. Agent-shell containers use a sealed per-agent `shell` key
-  (see Agent shells). Tokens are shown once; only a SHA-256 hash is
+  (see Agent shells); sealed keys (`shell` and `vm:<vm_id>`) act only as their own agent,
+  never descendants. Tokens are shown once; only a SHA-256 hash is
   stored. Agents cannot list or create keys. Each call uses the agent's own
   CloudStack identity and the durable mutation path (saved execution state,
   redaction, bounded output, uncertain outcomes), and is recorded as a run in a

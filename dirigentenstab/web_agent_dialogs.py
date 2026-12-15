@@ -251,7 +251,6 @@ def setup_agent_dialogs(ctx):
                         await actor(), *values[:3], server_id=previous or None, enabled=values[3])
                     if dialog.is_deleted:
                         return
-                    token.set_value('')
                     updated = await integration.configuration(await actor(), agent_id)
                     if dialog.is_deleted:
                         return
@@ -283,11 +282,12 @@ def setup_agent_dialogs(ctx):
                     raise ValueError('Refresh available tools before saving assignments')
                 remember()
                 names = sorted(choices[server_id])
+                server_enabled = bool(agent_enabled.value)
                 assignment_button.disable()
                 try:
                     await integration.assign(await actor(), agent_id, server_id, names)
-                    await integration.set_enabled(await actor(), agent_id, server_id, bool(agent_enabled.value))
-                    servers[server_id]['agent_enabled'] = bool(agent_enabled.value)
+                    await integration.set_enabled(await actor(), agent_id, server_id, server_enabled)
+                    servers[server_id]['agent_enabled'] = server_enabled
                     servers[server_id]['tools'] = names
                     if selected.value == server_id and not dialog.is_deleted:
                         feedback.set_text('Assigned tools saved for this agent.')

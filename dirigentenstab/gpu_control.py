@@ -466,7 +466,8 @@ class Controller:
                 job_complete or _scaled_matches(vm, params))
             or command == 'destroyVirtualMachine' and (vm is None or vm.get('state') in destroyed)
             or command == 'rebootVirtualMachine' and vm is not None and job_complete
-            or command == 'recoverVirtualMachine' and vm is not None and vm.get('state') not in destroyed
+            or command == 'recoverVirtualMachine' and (
+                job_complete or vm is not None and (vm.get('state') or '').lower() in {'stopped', 'running'})
             or command == 'restoreVirtualMachine' and vm is not None and job_complete
         )
         if not done:

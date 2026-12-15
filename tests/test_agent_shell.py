@@ -609,6 +609,7 @@ def test_shell_script_preserves_codex_sections_mtime_and_stays_quiet_noninteract
     (home / '.codex').mkdir(parents=True)
     (home / '.codex/config.toml').write_text(
         'model = "o3"\n\n[mcp_servers.dirigentenstab]\nurl = "http://old:3901/mcp/a"\n\n[mcp_servers.other]\ncommand = "echo"\n')
+    (home / '.codex/config.toml').chmod(0o600)
     # Cross-volume login migration must preserve source mtime so an older local file never beats a newer one later.
     (home / '.logins').mkdir()
     (home / '.codex/auth.json').write_text('older-login')
@@ -619,6 +620,7 @@ def test_shell_script_preserves_codex_sections_mtime_and_stays_quiet_noninteract
     non_interactive = subprocess.run(['bash', '-c', f'. {script}'], env=env, check=True, capture_output=True, text=True)
     assert non_interactive.stdout == '' and non_interactive.stderr == ''
     assert int((home / '.logins/codex/auth.json').stat().st_mtime) == 1000
+    assert stat.S_IMODE((home / '.codex/config.toml').stat().st_mode) == 0o600
     toml = (home / '.codex/config.toml').read_text()
     assert 'model = "o3"' in toml and '[mcp_servers.other]' in toml and 'command = "echo"' in toml
     assert 'http://old:3901' not in toml and URL in toml
@@ -626,6 +628,16 @@ def test_shell_script_preserves_codex_sections_mtime_and_stays_quiet_noninteract
     # Interactive shell prints the login banner.
     interactive = subprocess.run(['bash', '-ic', f'. {script}'], env=env, check=True, capture_output=True, text=True)
     assert 'Hub MCP registered.' in interactive.stdout
+
+    # Failed rewrite must leave previous config.toml and 0600 permissions intact without leftover temp files.
+    (bin_dir / 'awk').write_text('#!/bin/sh\nexit 1\n')
+    (bin_dir / 'awk').chmod(0o755)
+    before = (home / '.codex/config.toml').read_text()
+    fail_env = dict(env, DIRIGENTENSTAB_MCP_URL='http://newer:3901/mcp/a')
+    subprocess.run(['bash', '-c', f'. {script}'], env=fail_env, check=False, capture_output=True, text=True)
+    assert (home / '.codex/config.toml').read_text() == before
+    assert stat.S_IMODE((home / '.codex/config.toml').stat().st_mode) == 0o600
+    assert not list((home / '.codex').glob('config.toml.tmp.*'))
 
 
 @pytest.mark.skipif(not shutil.which('node'), reason='node not installed')

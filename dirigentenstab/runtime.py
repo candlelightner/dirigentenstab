@@ -195,6 +195,7 @@ class Runtime:
         self.active = {}
         self.service.runtime = self
         self.locks = {}
+        self.checkpoint_locks = {}
         self.stop_reasons = {}
         self.gates = {}
         self.gate_counts = {}
@@ -488,7 +489,14 @@ class Runtime:
             task = self.active.get(operation_id)
             if task and not task.done():
                 self.stop_reasons[operation_id] = 'stopped'
-                if not task.cancelling():
+                async with self.checkpoint_locks.setdefault(operation_id, asyncio.Lock()):
+                    fresh = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
+                    if fresh and fresh['status'] in {'running', 'interrupted'}:
+                        saved = self.service.store.open(fresh['checkpoint']) if fresh['checkpoint'] else {}
+                        saved.update(reason='stopped', resumable=True)
+                        self.service.store.execute('UPDATE chat_runs SET checkpoint=? WHERE id=?',
+                                                   (self.service.store.seal(saved), operation_id))
+                if not task.done() and not task.cancelling():
                     task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 fresh = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
@@ -660,7 +668,8 @@ class Runtime:
 
             def unresolved():
                 state = budget.get('state') or {}
-                return [item for item in state.get('mutations', {}).values() if item.get('status') == 'uncertain']
+                return [self.service.redact(item) for item in state.get('mutations', {}).values()
+                        if item.get('status') == 'uncertain']
 
             model = CompactionModel(model, store=self.service.store, conversation_id=conversation_id,
                                     summary_model=summary_model, context_window=limits['context_window'],
@@ -1367,9 +1376,8 @@ class Runtime:
         last_checkpoint = 0
         active_tool = None
         partial_text, partial_message_index = '', None
-        checkpoint_lock = asyncio.Lock()
+        checkpoint_lock = self.checkpoint_locks.setdefault(operation_id, asyncio.Lock())
         self.service.store.execute("UPDATE chat_runs SET status='running',category=NULL WHERE id=?", (operation_id,))
-        self.queued.add(operation_id)
 
         async def checkpoint(final_status=None):
             nonlocal last_checkpoint, accounted_requests, accounted_tools
@@ -1383,9 +1391,10 @@ class Runtime:
                     saved.append(ModelResponse(parts=[TextPart(partial_text)]))
                 events_snapshot = copy.deepcopy(events_log)
                 state_snapshot = copy.deepcopy(state)
+                if reason := self.stop_reasons.get(operation_id):
+                    state_snapshot.update(reason=reason, resumable=True)
                 tool_snapshot = active_tool
                 injected_ids = list(budget['injected'])
-                budget['injected'] = []
 
                 def commit():
                     safe = self.service.redact(json.loads(ModelMessagesTypeAdapter.dump_json(saved)))
@@ -1412,12 +1421,11 @@ class Runtime:
                         await asyncio.shield(commit_task)
                     except asyncio.CancelledError as exc:
                         cancelled = exc
-                try:
-                    commit_task.result()
-                except BaseException:
-                    budget['injected'] = injected_ids + budget['injected']
-                    raise
-                self.injected_queue.difference_update(injected_ids)
+                commit_task.result()
+                if injected_ids:
+                    committed = set(injected_ids)
+                    budget['injected'] = [qid for qid in budget['injected'] if qid not in committed]
+                    self.injected_queue.difference_update(committed)
                 last_checkpoint = time.monotonic()
                 if cancelled is not None:
                     raise cancelled
@@ -1468,6 +1476,8 @@ class Runtime:
         try:
             identity = await self.service.execution_identity(agent_id, conversation['human_id'])
             await emit({'type': 'run_started', 'conversation_id': conversation_id})
+            if self.slots.locked():
+                self.queued.add(operation_id)
             async with self.slots:
                 self.queued.discard(operation_id)
                 while True:
@@ -1518,10 +1528,12 @@ class Runtime:
                 await checkpoint(final_status=status)
             finally:
                 self.injected_queue.difference_update(budget['injected'])
+                self.stop_reasons.pop(operation_id, None)
                 self.running.discard(conversation_id)
                 self.queued.discard(operation_id)
                 self.active.pop(operation_id, None)
                 self.config_changed.discard(operation_id)
+                self.checkpoint_locks.pop(operation_id, None)
                 CURRENT_RUN.reset(context_token)
                 if status == 'completed':
                     self._spawn(self.submit_queued(conversation_id))

@@ -43,15 +43,20 @@ if [ -n "$DIRIGENTENSTAB_MCP_URL" ] && [ -n "$DIRIGENTENSTAB_MCP_KEY" ]; then
     fi
     if command -v codex >/dev/null 2>&1 && ! grep -qsF "\"$DIRIGENTENSTAB_MCP_URL\"" "$HOME/.codex/config.toml"; then
         mkdir -p "$HOME/.codex"
-        if [ -f "$HOME/.codex/config.toml" ]; then
-            awk '
-                /^[[:space:]]*\[mcp_servers\.dirigentenstab\][[:space:]]*(#.*)?$/ { skip = 1; next }
-                /^[[:space:]]*\[/ { skip = 0 }
-                !skip { print }
-            ' "$HOME/.codex/config.toml" > "$HOME/.codex/config.toml.tmp.$$" && mv -f "$HOME/.codex/config.toml.tmp.$$" "$HOME/.codex/config.toml" || rm -f "$HOME/.codex/config.toml.tmp.$$"
-        fi
-        printf '\n[mcp_servers.dirigentenstab]\nurl = "%s"\nbearer_token_env_var = "DIRIGENTENSTAB_MCP_KEY"\n' \
-            "$DIRIGENTENSTAB_MCP_URL" >> "$HOME/.codex/config.toml"
+        _ds_codex_cfg="$HOME/.codex/config.toml"
+        _ds_codex_tmp=$(umask 077 && mktemp "$_ds_codex_cfg.tmp.XXXXXX") && {
+            if [ -f "$_ds_codex_cfg" ]; then
+                chmod --reference="$_ds_codex_cfg" "$_ds_codex_tmp" 2>/dev/null || chmod 600 "$_ds_codex_tmp"
+                awk '
+                    /^[[:space:]]*\[mcp_servers\.dirigentenstab\][[:space:]]*(#.*)?$/ { skip = 1; next }
+                    /^[[:space:]]*\[/ { skip = 0 }
+                    !skip { print }
+                ' "$_ds_codex_cfg"
+            fi &&
+            printf '\n[mcp_servers.dirigentenstab]\nurl = "%s"\nbearer_token_env_var = "DIRIGENTENSTAB_MCP_KEY"\n' \
+                "$DIRIGENTENSTAB_MCP_URL"
+        } > "$_ds_codex_tmp" && mv -f "$_ds_codex_tmp" "$_ds_codex_cfg" || rm -f "$_ds_codex_tmp"
+        unset _ds_codex_cfg _ds_codex_tmp
     fi
     if command -v opencode >/dev/null 2>&1 && ! grep -qsF "\"$DIRIGENTENSTAB_MCP_URL\"" "$HOME/.config/opencode/opencode.json"; then
         mkdir -p "$HOME/.config/opencode"
