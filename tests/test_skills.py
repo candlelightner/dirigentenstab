@@ -463,3 +463,55 @@ async def test_builtin_skills_sync_preserves_ids_and_enforces_readonly(tmp_path)
         with pytest.raises(PermissionError, match='Built-in skills'):
             await make_call()
     assert not (Path(__file__).parent.parent / 'docs' / 'skills').exists()
+
+
+async def test_skill_usage_counts_get_skill_across_visible_agents_and_handles_json_string(env):
+    import json
+
+    custom = await env.service.save_skill(env.owner, 'creator', 'My Skill', 'Desc', 'Full instructions')
+    await env.service.share_skill(env.owner, custom['id'], ['child'])
+    env.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                      ('c-creator', 'creator', 'owner', 'P', 1, env.store.seal([])))
+    env.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                      ('c-child', 'child', 'owner', 'C', 1, env.store.seal([])))
+    env.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                      ('c-sib', 'sibling', 'owner', 'S', 1, env.store.seal([])))
+    env.store.execute('INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) VALUES(?,?,?,?,?,?,?)',
+                      ('r-creator', 'c-creator', 'completed', 'creator', 100, 150, env.store.seal([
+                          {'type': 'tool_call', 'name': 'get_skill', 'call_id': '1', 'content': {'skill_id': custom['id']}, 'started': 140.0},
+                          {'type': 'tool_call', 'name': 'get_skill', 'call_id': '2', 'content': json.dumps({'skill_id': custom['id']}), 'started': 160.0},
+                          {'type': 'tool_call', 'name': 'get_skill', 'call_id': '3', 'content': {'skill_id': 'other-skill'}, 'started': 170.0},
+                      ])))
+    env.store.execute('INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) VALUES(?,?,?,?,?,?,?)',
+                      ('r-child', 'c-child', 'completed', 'child', 200, 210, env.store.seal([
+                          {'type': 'tool_call', 'name': 'get_skill', 'call_id': '4', 'content': {'skill_id': custom['id']}, 'started': 205.0},
+                      ])))
+    env.store.execute('INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) VALUES(?,?,?,?,?,?,?)',
+                      ('r-sib', 'c-sib', 'completed', 'sibling', 300, 310, env.store.seal([
+                          {'type': 'tool_call', 'name': 'get_skill', 'call_id': '5', 'content': {'skill_id': custom['id']}, 'started': 305.0},
+                      ])))
+
+    owner_stats = await env.service.skill_usage(env.owner, custom['id'])
+    assert owner_stats['total'] == 4
+    assert owner_stats['scanned_limit'] == 2000 and owner_stats['truncated'] is False
+    assert [a['agent_id'] for a in owner_stats['by_agent']] == ['creator', 'sibling', 'child']
+    assert owner_stats['by_agent'][0]['count'] == 2 and owner_stats['by_agent'][0]['last_used'] == 160.0
+    assert owner_stats['by_agent'][1]['count'] == 1 and owner_stats['by_agent'][1]['last_used'] == 305.0
+    assert owner_stats['by_agent'][2]['count'] == 1 and owner_stats['by_agent'][2]['last_used'] == 205.0
+
+    with pytest.raises(PermissionError):
+        await env.service.skill_usage(env.sibling, custom['id'])
+
+    # Domain admin scoped to child domain can read globally-shared skills, but only sees child's usage.
+    await env.service.approve_skill_global(env.owner, custom['id'], custom['revision'])
+    original_human_call = env.service.human_call
+
+    async def child_human_call(identity, command, params=None):
+        if identity.get('userid') == 'child-admin' and command == 'listDomains':
+            return {'domain': [{'id': 'child-domain', 'level': 2}]}
+        return await original_human_call(identity, command, params)
+
+    env.service.human_call = child_human_call
+    child_admin = {'userid': 'child-admin', 'account': 'child', 'domainid': 'child-domain', 'type': 2, '_session': 'ca'}
+    child_stats = await env.service.skill_usage(child_admin, custom['id'])
+    assert child_stats['total'] == 1 and [a['agent_id'] for a in child_stats['by_agent']] == ['child']

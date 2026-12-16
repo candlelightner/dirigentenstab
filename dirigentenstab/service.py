@@ -223,16 +223,28 @@ class Service:
                 response.raise_for_status()
             raise PermissionError('CloudStack session validation failed') from None
 
+    async def visible_agents(self, identity, *, domains=None):
+        """Return enabled agents visible to a signed-in CloudStack administrator."""
+        if identity.get('_agent_id') or identity.get('type') not in {1, 2}:
+            raise PermissionError('A CloudStack administrator account is required')
+        if domains is None:
+            domains = (await self.human_call(identity, 'listDomains', {'listall': 'true'})).get('domain', [])
+        visible = {domain['id'] for domain in domains}
+        agents = self.store.all('SELECT id,name,domain_id,account_id,user_id,provider_id,model,instructions,'
+                                'enabled FROM agents')
+        main = self.store.one('SELECT id FROM provisioning WHERE id=? AND phase=?', (APP_ROOT_AGENT, 'complete'))
+        return [
+            a | {'is_main': bool(main and a['id'] == main['id']), 'is_global': a['id'] == GLOBAL_ADMIN_AGENT}
+            for a in agents if a['domain_id'] in visible and a['enabled']
+            and (a['id'] != GLOBAL_ADMIN_AGENT or identity['type'] == 1)
+        ]
+
     async def hierarchy(self, identity):
         if identity['type'] not in {1, 2}:
             raise PermissionError('A CloudStack administrator account is required')
         domains = (await self.human_call(identity, 'listDomains', {'listall': 'true'})).get('domain', [])
         visible = {domain['id'] for domain in domains}
-        agents = self.store.all('SELECT id,name,domain_id,account_id,user_id,provider_id,model,instructions,'
-                                'enabled FROM agents')
-        main = self.store.one('SELECT id FROM provisioning WHERE id=? AND phase=?', (APP_ROOT_AGENT, 'complete'))
-        agents = [a | {'is_main': bool(main and a['id'] == main['id']), 'is_global': a['id'] == GLOBAL_ADMIN_AGENT}
-                  for a in agents if a['domain_id'] in visible and a['enabled'] and (a['id'] != GLOBAL_ADMIN_AGENT or identity['type'] == 1)]
+        agents = await self.visible_agents(identity, domains=domains)
         users = (await self.human_call(identity, 'listUsers', {'listall': 'true'})).get('user', [])
         visible_agents = {a['id'] for a in agents}
         pending = [op for op in self.store.all(
@@ -1293,6 +1305,54 @@ class Service:
                     previous_level = level
                     domain_id = domain.get('parentdomainid')
         return metadata | {'text': self.store.open(row['text']), 'shareable_agents': shareable}
+
+    async def skill_usage(self, identity, skill_id):
+        """Count `get_skill` calls for `skill_id` across visible agents in the newest 2,000 runs."""
+        await self.get_skill(identity, skill_id)
+        visible_agents = {agent['id']: agent['name'] for agent in await self.visible_agents(identity)}
+        scanned_limit = 2000
+        if not visible_agents:
+            return {'total': 0, 'by_agent': [], 'scanned_limit': scanned_limit, 'truncated': False}
+
+        def scan():
+            placeholders = ','.join('?' for _ in visible_agents)
+            rows = self.store.all(
+                f'SELECT agent_id,updated,created,events FROM chat_runs WHERE agent_id IN ({placeholders}) '
+                'ORDER BY updated DESC LIMIT ?',
+                (*visible_agents, scanned_limit + 1),
+            )
+            truncated = len(rows) > scanned_limit
+            counts, last_used, total = {}, {}, 0
+            for run in rows[:scanned_limit]:
+                events = self.store.open(run['events'])
+                if not isinstance(events, list):
+                    continue
+                fallback_ts = float(run['updated'] or run['created'] or 0)
+                for event in events:
+                    if not isinstance(event, dict) or event.get('type') != 'tool_call' or event.get('name') != 'get_skill':
+                        continue
+                    content = event.get('content')
+                    if isinstance(content, str):
+                        try:
+                            content = json.loads(content)
+                        except ValueError:
+                            content = None
+                    if not isinstance(content, dict) or content.get('skill_id') != skill_id:
+                        continue
+                    aid = run['agent_id']
+                    total += 1
+                    counts[aid] = counts.get(aid, 0) + 1
+                    ts = event.get('started')
+                    when = float(ts) if isinstance(ts, (int, float)) else fallback_ts
+                    last_used[aid] = max(last_used.get(aid, 0.0), when)
+            by_agent = sorted(
+                [{'agent_id': aid, 'agent_name': visible_agents[aid], 'count': count, 'last_used': last_used[aid]}
+                 for aid, count in counts.items()],
+                key=lambda item: (-item['count'], -item['last_used'], item['agent_name']),
+            )
+            return {'total': total, 'by_agent': by_agent, 'scanned_limit': scanned_limit, 'truncated': truncated}
+
+        return await asyncio.to_thread(scan)
 
     async def save_skill(self, identity, creator_agent_id, name, description, text, skill_id=None):
         if (not isinstance(name, str) or not name.strip() or len(name) > 100 or not name.isprintable()

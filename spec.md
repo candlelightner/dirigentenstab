@@ -128,11 +128,15 @@ account or registration system; roles come solely from CloudStack.
   "Waiting for your decision on an escalation request" instead of "Thinking…".
 - Dismissal invokes no agent and changes no infrastructure. Its originating chat
   shows only a centered informational note. The top-right icon opens a compact
-  list with the goal and reason on two ellipsized lines; selecting a request opens
-  a separate full-text popup with the exact command and parameters. Approve and
-  Dismiss controls appear only in that detail popup. Each row also names the agent, command and age; the detail popup has an
-  "Open conversation" button that jumps to the originating agent and conversation. Pending requests pulse
-  orange/red with a badge showing their count (hidden at zero); the idle icon is gray.
+  list with Agent, Command and Age (`Any`, `> 1 h`, `> 24 h`) filters, a **Dismiss
+  filtered** bulk action (shown when pending rows match and gated behind a
+  confirmation naming the exact count), and each row's goal and reason on two
+  ellipsized lines; selecting a request opens a separate full-text popup with the
+  exact command and parameters. Approve and individual Dismiss controls appear
+  only in that detail popup. Each row also names the agent, command and age; the
+  detail popup has an "Open conversation" button that jumps to the originating
+  agent and conversation. Pending requests pulse orange/red with a badge showing
+  their count (hidden at zero); the idle icon is gray.
 
 ## Autonomous execution and conversations
 
@@ -213,11 +217,16 @@ account or registration system; roles come solely from CloudStack.
   activity (the latest run, else creation), pinned conversations first, then most
   recent first; typing in it filters by title. The Run details menu also offers
   "Rename" (title up to 80 characters), "Pin"/"Unpin" (a per-conversation `pinned`
-  flag) and "Search messages", a server-side case-insensitive substring search over
-  the signed-in human's own conversations with this agent (titles and message text,
-  decrypted one conversation at a time, newest 200 scanned, at most 20 results);
-  choosing a result opens that conversation. An empty new conversation lists the
-  agent's five most recent conversations as quick links; it never suggests prompts.
+  flag), "Export Markdown" and "Export JSON" (redacted transcript export with
+  image placeholders and no base64 blobs), "Compact now" (manual on-demand
+  compaction of earlier exchanges when idle), a collapsible "Compaction summary"
+  viewer when a summary exists, and "Search messages", a server-side
+  case-insensitive substring search over the signed-in human's own conversations
+  with this agent or across all visible agents when "All visible agents" is
+  checked (titles and message text, decrypted one conversation at a time, newest
+  200 scanned, at most 20 results); choosing a result opens that conversation (and
+  switches agents when needed). An empty new conversation lists the agent's five
+  most recent conversations as quick links; it never suggests prompts.
 - The Run details menu also shows a compact trace built from the run's recorded events: the latest
   run's status, duration, total input/output tokens and pause or stop reason, then one row per model
   request (model, duration, tokens, error type) and per tool call (name, duration, error category),
@@ -416,7 +425,11 @@ Each of those is refused for a domain administrator and for every agent identity
   and is audited.
 - The sidebar's existing view selector includes Skills. Selecting a skill opens
   a minimal editor (read-only with a built-in note for built-in skills); names
-  and descriptions are listed without loading full text.
+  and descriptions are listed without loading full text. Existing skills (both
+  built-in and custom) also include a collapsible **Usage** section (open/closed
+  state remembered per browser, loaded lazily when opened) showing total
+  `get_skill` call counts and a per-agent breakdown across visible agents from the
+  newest 2,000 runs.
 - Agents also have read-only `list_conversations` and `get_conversation_context`
   tools (hub runs and MCP export), strictly scoped to `(agent_id, human_id)`,
   returning cached fingerprint-keyed summaries (reusing saved compaction
@@ -429,18 +442,23 @@ Each of those is refused for a domain administrator and for every agent identity
 - The sidebar remains the primary navigation. A header search button and Ctrl/Cmd+K
   (not while the terminal has focus) open a dialog with one input and a filtered list of
   the agents, the current agent's conversations, VMs/workspaces and skills already loaded
-  in the page. Arrow keys and Enter select through the same handlers as the sidebar and
+  in the page, plus a lightweight `Search messages for "<query>" (all agents)` action when
+  the query is non-empty that opens cross-agent message search without decrypting histories
+  on keystrokes. Arrow keys and Enter select through the same handlers as the sidebar and
   conversation selector; Esc closes it.
 
 ## Context compaction
 
-Retain current configurable automatic compaction behavior, including:
+Retain current configurable automatic compaction behavior, plus manual on-demand
+compaction (**Compact now**) and stored summary inspection (**Compaction summary**)
+in the Run details menu for idle, non-imported, non-MCP conversations, including:
 
 - A selectable compaction provider/model.
 - A configurable percentage threshold for automatic compaction.
 - Existing context-window discovery, manual override, and usage display.
 - Preservation of the full transcript and durable operation state while reducing
-  the history sent to the model.
+  the history sent to the model (a stored compaction summary remains active for
+  that conversation even when automatic compaction is disabled).
 
 Compaction supports long autonomous conversations; it is not a reason to impose
 hard task-length limits. This requirement does not request a redesign of the

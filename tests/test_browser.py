@@ -3213,3 +3213,145 @@ async def test_browser_builtin_skill_is_readonly_and_provider_timeout_persists(b
         await page.get_by_text('Provider saved.', exact=False).wait_for()
         assert store.one("SELECT timeout_seconds FROM providers WHERE id='fixture'")['timeout_seconds'] is None
         await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_export_global_search_compact_inbox_and_skill_usage(browser_app, width, height):
+    from dirigentenstab.limits import APP_ROOT_AGENT
+    from dirigentenstab.store import Store
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height},
+                                            accept_downloads=True)
+        page = await context.new_page()
+        await login(page, url)
+
+        # Conversation in Main Agent for cross-agent search target.
+        await select_agent(page, 'Main Agent')
+        await page.get_by_label('Message', exact=True).fill('Cross-agent unique token omega-77')
+        await page.get_by_role('button', name='Send', exact=True).click()
+        await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).wait_for()
+
+        # Two-turn conversation in Research Admin for export & manual compaction.
+        await select_agent(page, 'Research Admin')
+        await page.get_by_label('Message', exact=True).fill('First research message')
+        await page.get_by_role('button', name='Send', exact=True).click()
+        await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).wait_for()
+        await page.get_by_label('Message', exact=True).fill('Second research message')
+        await page.get_by_role('button', name='Send', exact=True).click()
+        await playwright.expect(page.locator('.q-message')).to_have_count(4)
+        await playwright.expect(page.locator('.q-message').nth(3)).to_contain_text('Infrastructure checked. The research VM is running.')
+        await page.locator('.thinking-indicator').wait_for(state='hidden')
+
+        # 1. Export Markdown & JSON from Run details.
+        menu_button = page.get_by_role('button', name='Run details', exact=True)
+        await menu_button.click()
+        async with page.expect_download() as md_dl:
+            await page.get_by_role('button', name='Export Markdown', exact=True).click()
+        md_download = await md_dl.value
+        assert md_download.suggested_filename.endswith('.md')
+        await md_download.save_as(state / 'export.md')
+        md_text = (state / 'export.md').read_text()
+        assert 'First research message' in md_text and 'Second research message' in md_text
+
+        await menu_button.click()
+        async with page.expect_download() as json_dl:
+            await page.get_by_role('button', name='Export JSON', exact=True).click()
+        json_download = await json_dl.value
+        assert json_download.suggested_filename.endswith('.json')
+        await json_download.save_as(state / 'export.json')
+        exported = json.loads((state / 'export.json').read_text())
+        assert exported['agent_id'] == 'research' and len(exported['messages']) >= 4 and len(exported['runs']) == 2
+
+        # 2. Manual Compact now + Compaction summary inspection.
+        await menu_button.click()
+        await page.get_by_role('button', name='Compact now', exact=True).click()
+        await page.get_by_text('Compacted 5 of 8 messages.', exact=True).wait_for()
+        await page.get_by_text('Compaction summary', exact=True).wait_for()
+        await page.get_by_text('Compaction summary', exact=True).click()
+        await page.get_by_text('Covered 5 messages', exact=True).wait_for()
+        await page.get_by_text('Fixture compaction summary.', exact=True).wait_for()
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await page.keyboard.press('Escape')
+
+        # 3. Quick Switcher (Ctrl+K) -> Search messages across all visible agents.
+        await page.locator('body').press('Control+k')
+        switcher = page.get_by_label('Quick switcher', exact=True)
+        await switcher.wait_for()
+        await switcher.fill('omega-77')
+        search_action = page.get_by_text('Search messages for "omega-77" (all agents)', exact=True)
+        await search_action.wait_for()
+        await search_action.click()
+        dialog = page.get_by_role('dialog')
+        await playwright.expect(dialog.get_by_role('checkbox', name='All visible agents', exact=True)).to_be_checked()
+        result_item = dialog.locator('.q-item').first
+        await playwright.expect(result_item).to_contain_text('Main Agent')
+        await playwright.expect(result_item).to_contain_text('omega-77')
+        assert await dialog.locator('.q-list').evaluate('el => el.scrollWidth <= el.clientWidth')
+        await result_item.click()
+        await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Main Agent', exact=True).wait_for()
+        await page.locator('.q-message').get_by_text('Cross-agent unique token omega-77', exact=True).wait_for()
+
+        # 4. Escalation Inbox Filters + Bulk Dismiss.
+        conv_res = store.one("SELECT * FROM conversations WHERE agent_id='research' ORDER BY created DESC")
+        run_res = store.one('SELECT * FROM chat_runs WHERE conversation_id=?', (conv_res['id'],))
+        conv_main = store.one('SELECT * FROM conversations WHERE agent_id=? ORDER BY created DESC', (APP_ROOT_AGENT,))
+        run_main = store.one('SELECT * FROM chat_runs WHERE conversation_id=?', (conv_main['id'],))
+        now = int(time.time())
+        for req_id, aid, conv, run, cmd, ts in (
+            ('esc-old-res', 'research', conv_res, run_res, 'listVolumes', now - 90000),
+            ('esc-old-main', APP_ROOT_AGENT, conv_main, run_main, 'createServiceOffering', now - 7200),
+            ('esc-new-main', APP_ROOT_AGENT, conv_main, run_main, 'createServiceOffering', now - 60),
+        ):
+            store.execute(
+                'INSERT INTO escalation_requests (id,agent_id,conversation_id,run_id,call_id,human_id,command,description,'
+                "reason,params,status,created,updated) VALUES(?,?,?,?,?,?,?,'Goal','Reason',?,'pending',?,?)",
+                (req_id, aid, conv['id'], run['id'], req_id, conv['human_id'], cmd, store.seal({}), ts, ts),
+            )
+        await page.get_by_role('button', name='Escalation requests: 3 pending', exact=True).click()
+        inbox = page.get_by_role('dialog')
+        await playwright.expect(inbox.locator('.escalation-summary')).to_have_count(3)
+        await inbox.get_by_label('Age', exact=True).click()
+        await page.get_by_role('option', name='> 1 h', exact=True).click()
+        await playwright.expect(inbox.locator('.escalation-summary')).to_have_count(2)
+        await inbox.get_by_label('Command', exact=True).click()
+        await page.get_by_role('option', name='createServiceOffering', exact=True).click()
+        await playwright.expect(inbox.locator('.escalation-summary')).to_have_count(1)
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await inbox.get_by_role('button', name='Dismiss filtered', exact=True).click()
+        confirm = page.get_by_role('dialog').last
+        await confirm.get_by_text('Dismiss 1 pending escalation request?', exact=True).wait_for()
+        await confirm.get_by_role('button', name='Dismiss', exact=True).click()
+        await page.get_by_text('Dismissed 1 escalation request.', exact=True).wait_for()
+        assert store.one("SELECT status FROM escalation_requests WHERE id='esc-old-main'")['status'] == 'deferred'
+        assert store.one("SELECT status FROM escalation_requests WHERE id='esc-new-main'")['status'] == 'pending'
+        await inbox.get_by_role('button', name='Close', exact=True).click()
+        await inbox.wait_for(state='detached')
+
+        # 5. Collapsible Skill Usage Telemetry (lazy load + saved open/closed state).
+        builtin = store.one("SELECT id FROM skills WHERE builtin=1 AND name='workspace'")
+        store.execute(
+            'INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) VALUES(?,?,?,?,?,?,?)',
+            ('skill-usage-run', conv_res['id'], 'completed', 'research', now - 10, now - 5, store.seal([
+                {'type': 'tool_call', 'name': 'get_skill', 'call_id': 'sk1', 'content': {'skill_id': builtin['id']}, 'started': now - 6},
+            ])),
+        )
+        await page.goto(url + f'/?skill={builtin["id"]}')
+        skill_dialog = page.get_by_role('dialog')
+        await skill_dialog.get_by_text('Usage', exact=True).wait_for()
+        assert await skill_dialog.get_by_text('Total: 1 call', exact=True).count() == 0
+        await skill_dialog.get_by_text('Usage', exact=True).click()
+        await skill_dialog.get_by_text('Total: 1 call', exact=True).wait_for()
+        await skill_dialog.get_by_text('Research Admin: 1 ·', exact=False).wait_for()
+        await page.wait_for_function("() => localStorage.getItem('dirigentenstab.skill_usage_open') === 'open'")
+        await page.reload()
+        await wait_ready(page)
+        reloaded = page.get_by_role('dialog')
+        await reloaded.get_by_text('Total: 1 call', exact=True).wait_for()
+        await reloaded.get_by_text('Usage', exact=True).click()
+        await page.wait_for_function("() => localStorage.getItem('dirigentenstab.skill_usage_open') === 'closed'")
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await browser.close()

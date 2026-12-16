@@ -1,3 +1,4 @@
+import json
 import math
 import time
 
@@ -8,6 +9,7 @@ from . import shell_image
 from .diagnostics import diagnose
 from .gpu import FLAG_LABELS, FLAGS, describe_plan
 from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT
+from .web_resources import ago
 from .web_sidebar import agent_label
 from .web_mcp_export import keys_panel
 
@@ -52,6 +54,72 @@ def setup_agent_dialogs(ctx):
             elif skill['global_shared']:
                 ui.label('This revision is shared globally. Editing requires approval again.').classes(
                     'text-sm text-stone-600')
+            usage_panel = None
+            if skill_id:
+                usage_key = json.dumps('dirigentenstab.skill_usage_open')
+                with ui.expansion('Usage', value=False).props('dense dense-toggle').classes('w-full').mark('skill_usage') as usage_panel:
+                    usage_body = ui.column().classes('w-full gap-1')
+                usage_state = {'loaded': False, 'loading': False}
+
+                async def load_usage():
+                    if usage_state['loaded'] or usage_state['loading'] or skill_dialog.is_deleted:
+                        return
+                    usage_state['loading'] = True
+                    usage_body.clear()
+                    with usage_body:
+                        ui.label('Loading…').classes('text-xs text-stone-500')
+                    try:
+                        stats = await service.skill_usage(await actor(renew=False), skill_id)
+                        if skill_dialog.is_deleted or usage_body.is_deleted:
+                            return
+                        usage_state['loaded'] = True
+                        usage_body.clear()
+                        with usage_body:
+                            if not stats['total']:
+                                ui.label('Not used yet.').classes('text-xs text-stone-600')
+                            else:
+                                noun = 'call' if stats['total'] == 1 else 'calls'
+                                suffix = f" (last {stats['scanned_limit']} runs)" if stats.get('truncated') else ''
+                                ui.label(f"Total: {stats['total']} {noun}{suffix}").classes('text-xs font-medium')
+                                now = time.time()
+                                for item in stats['by_agent']:
+                                    when = ago(now - item['last_used'], minute='m', gap='')
+                                    ui.label(f"{item['agent_name']}: {item['count']} · {when}").classes(
+                                        'text-xs text-stone-600 break-words')
+                    except Exception as exc:
+                        if skill_dialog.is_deleted or usage_body.is_deleted:
+                            return
+                        usage_body.clear()
+                        with usage_body:
+                            ui.label(str(diagnose(exc))).classes('text-xs text-amber-900')
+                    finally:
+                        usage_state['loading'] = False
+
+                async def usage_changed(e):
+                    ui.run_javascript(
+                        f'try {{ localStorage.setItem({usage_key}, {json.dumps("open" if e.value else "closed")}) }} catch (_) {{}}'
+                    )
+                    if e.value:
+                        await load_usage()
+
+                async def restore_usage():
+                    if skill_dialog.is_deleted:
+                        return
+                    opened = False
+                    try:
+                        opened = await ui.run_javascript(
+                            f'try {{ return localStorage.getItem({usage_key}) === "open" }} catch (_) {{ return false }}'
+                        ) is True
+                    except TimeoutError:
+                        opened = False
+                    if skill_dialog.is_deleted:
+                        return
+                    if opened:
+                        usage_panel.set_value(True)
+                    if not skill_dialog.is_deleted:
+                        usage_panel.on_value_change(lambda e: protect(lambda: usage_changed(e)))
+                    if opened or usage_panel.value:
+                        await load_usage()
 
             async def save():
                 save_button.disable()
@@ -129,6 +197,8 @@ def setup_agent_dialogs(ctx):
         ctx.sync_url(skill_id)
         skill_dialog.on('hide', lambda: (ctx.sync_url(), safe_delete(skill_dialog)))
         skill_dialog.open()
+        if usage_panel is not None:
+            ui.timer(0.01, restore_usage, once=True)
     ctx.open_skill = open_skill
 
     async def mcp_dialog(agent_id):

@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from nicegui import app, ui
 from websockets.sync.server import serve
-from pydantic_ai.messages import BinaryContent
+from pydantic_ai.messages import BinaryContent, ModelResponse, TextPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 from dirigentenstab import runtime as runtime_module
@@ -304,6 +304,8 @@ async def fake_model(messages, info):
                    if part.part_kind == 'user-prompt'), '')
     if 'Summarize the user request' in str(info.instructions):
         yield 'Summarized Chat Title'
+    elif 'Summarize the supplied conversation data' in str(info.instructions):
+        yield 'Fixture compaction summary.'
     elif seen := [item.media_type for message in messages[-1:] for part in message.parts if part.part_kind == 'user-prompt'
                   and isinstance(part.content, list) for item in part.content if isinstance(item, BinaryContent)]:
         yield 'Image received: ' + ', '.join(seen)
@@ -359,6 +361,15 @@ async def fake_model(messages, info):
     else:
         yield {0: DeltaToolCall(name='execute_api', json_args=json.dumps(
             {'command': 'listVirtualMachines', 'params': {}}))}
+
+
+def fake_nonstream_model(messages, info):
+    assert all(secret not in str(messages) + str(info.instructions) for secret in PRIVATE_VALUES)
+    if 'Summarize the supplied conversation data' in str(info.instructions):
+        return ModelResponse(parts=[TextPart('Fixture compaction summary.')])
+    if 'Summarize the user request' in str(info.instructions):
+        return ModelResponse(parts=[TextPart('Summarized Chat Title')])
+    return ModelResponse(parts=[TextPart('Infrastructure checked. The research VM is running.')])
 
 
 def certificate(directory):
@@ -447,7 +458,7 @@ def main():
 
     MCP.discover = discover_mcp
     auth = Auth(service)
-    runtime_module.build_model = lambda *args: FunctionModel(stream_function=fake_model)
+    runtime_module.build_model = lambda *args: FunctionModel(fake_nonstream_model, stream_function=fake_model)
     attach(app, auth, settings)
     app.on_startup(build_ui(service, auth).start)
     key_file, cert_file = certificate(args.state_dir)

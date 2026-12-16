@@ -48,8 +48,12 @@ def setup_switcher(ctx):
             yield 'description', skill['name'], 'Skill', lambda s=skill: ctx.open_skill(s['id'])
 
     def render():
-        words = (field.value or '').lower().split()
+        raw = (field.value or '').strip()
+        words = raw.lower().split()
         results[:] = [e for e in entries() if all(w in (e[1] + ' ' + e[2]).lower() for w in words)][:50]
+        if raw:
+            results.append(('search', f'Search messages for "{raw}" (all agents)', 'Messages',
+                            lambda q=raw: ctx.search_messages(initial_query=q, all_agents=True)))
         selected['index'] = min(selected['index'], max(len(results) - 1, 0))
         items.clear()
         item_elements.clear()

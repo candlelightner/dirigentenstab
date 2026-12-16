@@ -20,6 +20,19 @@ SHELL_SETUP_MESSAGE = ('Please set up the agent shell host for this hub using th
                        'use an existing tagged VM if there is one, otherwise deploy a new one, and report when it is ready.')
 SHELL_RERUN_MESSAGE = ('Please re-run the agent-shell-host skill on the existing agent shell host: check every step and repair '
                        'what is missing or outdated, idempotently, and report what changed.')
+AGE_CUTOFFS = {'any': 0, '1h': 3600, '24h': 86400}
+
+
+def filter_escalations(rows, *, agent='__all__', command='__all__', age='any', now=None):
+    """Filter escalation rows by agent id, command name, and minimum age bucket."""
+    cutoff = AGE_CUTOFFS.get(age or 'any', 0)
+    current = time.time() if now is None else now
+    return [
+        row for row in rows
+        if (agent in (None, '__all__') or row['agent_id'] == agent)
+        and (command in (None, '__all__') or row['command'] == command)
+        and (cutoff == 0 or (current - row['created']) > cutoff)
+    ]
 
 
 def setup_admin_dialogs(ctx):
@@ -31,13 +44,25 @@ def setup_admin_dialogs(ctx):
 
     ctx.escalation_rows = []
     deciding_escalations = set()
+    bulk_dismissing = False
     detail_request_id = None
     detail_plan = []
 
-    with ui.dialog() as escalation_dialog, ui.card().classes('w-full max-w-xl gap-4'):
+    with ui.dialog() as escalation_dialog, ui.card().classes('w-full max-w-xl min-w-0 gap-4'):
         ui.label('Escalation requests').classes('text-xl font-semibold')
+        with ui.row().classes('w-full flex-wrap items-center gap-2'):
+            agent_filter = ui.select({'__all__': 'All'}, value='__all__', label='Agent').props(
+                'dense outlined').classes('flex-1 min-w-[100px]').mark('escalation_agent_filter')
+            command_filter = ui.select({'__all__': 'All'}, value='__all__', label='Command').props(
+                'dense outlined').classes('flex-1 min-w-[100px]').mark('escalation_command_filter')
+            age_filter = ui.select({'any': 'Any', '1h': '> 1 h', '24h': '> 24 h'}, value='any', label='Age').props(
+                'dense outlined').classes('flex-1 min-w-[90px]').mark('escalation_age_filter')
         escalation_content = ui.column().classes('w-full min-w-0 gap-2')
-        ui.button('Close', on_click=escalation_dialog.close).props('flat')
+        with ui.row().classes('w-full items-center justify-between gap-2'):
+            dismiss_filtered_btn = ui.button('Dismiss filtered', on_click=lambda: protect(dismiss_filtered)).props(
+                'outline color=negative no-caps').mark('dismiss_filtered_escalations')
+            dismiss_filtered_btn.set_visibility(False)
+            ui.button('Close', on_click=escalation_dialog.close).props('flat')
 
     with ui.dialog() as escalation_detail_dialog, ui.card().classes('w-full max-w-xl min-w-0 gap-4'):
         escalation_detail_content = ui.column().classes('w-full min-w-0 gap-4')
@@ -113,12 +138,78 @@ def setup_admin_dialogs(ctx):
         render_escalation_detail()
         escalation_detail_dialog.open()
 
+    def filtered_escalations():
+        return filter_escalations(
+            ctx.escalation_rows,
+            agent=agent_filter.value,
+            command=command_filter.value,
+            age=age_filter.value,
+        )
+
+    async def dismiss_filtered():
+        nonlocal bulk_dismissing
+        targets = [row['id'] for row in filtered_escalations() if row['status'] == 'pending']
+        if not targets or bulk_dismissing:
+            return
+        count = len(targets)
+        noun = 'request' if count == 1 else 'requests'
+        with ui.dialog() as confirm_dialog, ui.card().classes('w-full max-w-md gap-3'):
+            ui.label(f'Dismiss {count} pending escalation {noun}?').classes('text-base font-semibold')
+            ui.label('Agents will not be invoked and no infrastructure changes will be made.').classes('text-sm text-stone-600')
+            with ui.row().classes('w-full justify-end gap-2'):
+                ui.button('Cancel', on_click=lambda: confirm_dialog.submit(False)).props('flat')
+                ui.button('Dismiss', color='negative', on_click=lambda: confirm_dialog.submit(True)).mark('confirm_dismiss_filtered')
+        confirmed = await confirm_dialog
+        safe_delete(confirm_dialog)
+        if not confirmed or escalation_dialog.is_deleted:
+            return
+        bulk_dismissing = True
+        dismiss_filtered_btn.disable()
+        dismissed = 0
+        try:
+            current = await actor()
+            for req_id in targets:
+                if escalation_dialog.is_deleted or ctx.client.is_deleted:
+                    break
+                result = await service.decide_escalation(current, req_id, approve=False)
+                if result.get('status') == 'deferred':
+                    dismissed += 1
+            if escalation_dialog.is_deleted or ctx.client.is_deleted:
+                return
+            await ctx.refresh_escalations(await actor())
+            if not ctx.client.is_deleted:
+                ui.notify(f'Dismissed {dismissed} escalation ' + ('request.' if dismissed == 1 else 'requests.'), type='positive')
+        finally:
+            bulk_dismissing = False
+            if not escalation_dialog.is_deleted:
+                render_escalations()
+
     def render_escalations():
+        agent_options = {'__all__': 'All'} | dict(sorted(
+            ((row['agent_id'], agents.get(row['agent_id'], {}).get('name', row['agent_id']))
+             for row in ctx.escalation_rows),
+            key=lambda item: item[1].casefold(),
+        ))
+        if agent_filter.options != agent_options:
+            next_agent = agent_filter.value if agent_filter.value in agent_options else '__all__'
+            agent_filter.set_options(agent_options, value=next_agent)
+        cmd_options = {'__all__': 'All'} | {cmd: cmd for cmd in sorted({row['command'] for row in ctx.escalation_rows})}
+        if command_filter.options != cmd_options:
+            next_cmd = command_filter.value if command_filter.value in cmd_options else '__all__'
+            command_filter.set_options(cmd_options, value=next_cmd)
+
+        visible_rows = filtered_escalations()
+        pending_count = sum(row['status'] == 'pending' for row in visible_rows)
+        dismiss_filtered_btn.set_visibility(pending_count >= 1)
+        dismiss_filtered_btn.set_enabled(pending_count >= 1 and not bulk_dismissing)
+
         escalation_content.clear()
         with escalation_content:
             if not ctx.escalation_rows:
                 ui.label('No escalation requests.')
-            for row in ctx.escalation_rows:
+            elif not visible_rows:
+                ui.label('No matching escalation requests.')
+            for row in visible_rows:
                 with ui.button(color=None, on_click=lambda _, request_id=row['id']: protect(
                         lambda: open_escalation_detail(request_id))).props(
                             'flat no-caps aria-haspopup="dialog"').classes(
@@ -133,6 +224,9 @@ def setup_admin_dialogs(ctx):
                         ui.label(row['reason']).classes('w-full truncate text-left text-sm text-stone-600')
         if detail_request_id is not None:
             render_escalation_detail()
+
+    for select in (agent_filter, command_filter, age_filter):
+        select.on_value_change(lambda: render_escalations())
 
     async def refresh_escalations(current):
         if current.get('type') != 1:

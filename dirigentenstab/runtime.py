@@ -46,8 +46,22 @@ from .gpu import GPU_COMMANDS, GPU_CONTEXT, helper_call, operation_id as gpu_ope
 from .mcp import MCP
 from .mcp_tools import RemoteTools
 from . import thinking
+from .cloud import redact
 from .images import validate_images
-from .compaction import CompactionModel, _view, saved_compaction, summarize_conversation
+from .compaction import (
+    CompactionModel,
+    _boundaries,
+    _prefix_hash,
+    _scrub,
+    _view,
+    compaction_check,
+    has_compactable_content,
+    redact_messages,
+    save_compaction,
+    stored_compaction,
+    summarize_compaction_slice,
+    summarize_conversation,
+)
 from .service import provider_timeout
 
 
@@ -228,6 +242,134 @@ def deletion_block(store, conversation_id):
                     (conversation_id,))
     if run and run['status'] in ('running', 'reconciliation'):
         return 'Stop the conversation first'
+
+
+def _strip_binary(value):
+    """Strip base64 binary payloads so exported transcripts never retain raw image blobs."""
+    if isinstance(value, dict):
+        if value.get('kind') == 'binary':
+            return {'kind': 'binary', 'media_type': value.get('media_type'), 'placeholder': '[image]'}
+        return {k: _strip_binary(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_strip_binary(item) for item in value]
+    return value
+
+
+def iter_history_items(history):
+    """Yield `(kind, payload, timestamp)` for stored messages and correlated tool events."""
+    saved = {(e['type'], e.get('call_id')): e for run in history.get('runs', []) for e in run.get('events', [])
+             if isinstance(e, dict) and e.get('type') in {'tool_call', 'tool_result'}}
+    emitted = set()
+    for message in history.get('messages', []):
+        msg_ts = message.get('timestamp')
+        for part in message.get('parts', []):
+            kind = part.get('part_kind')
+            if (kind == 'user-prompt' and str(part.get('content', '')).startswith(
+                    '<system>[System notification: escalation decision]')
+                    or kind == 'system-prompt' and part.get('dynamic_ref') == 'escalation_decision'):
+                yield 'notice', 'Escalation result available.', None
+            elif (kind == 'user-prompt' and str(part.get('content', '')).startswith(
+                    '<system>[System notification: compute offering decision]')
+                    or kind == 'system-prompt' and part.get('dynamic_ref') == 'compute_offering_decision'):
+                yield 'notice', 'Compute offering approved and now available.', None
+            elif kind in {'user-prompt', 'text'}:
+                content = part.get('content', '')
+                text = '\n'.join(item for item in content if isinstance(item, str)) if isinstance(content, list) else str(content)
+                if kind == 'text':
+                    text = thinking.visible_text(text)
+                yield kind, (text, content if isinstance(content, list) else None), (
+                    part.get('timestamp') if kind == 'user-prompt' else msg_ts)
+            elif kind in {'tool-call', 'tool-return'}:
+                event_type = 'tool_call' if kind == 'tool-call' else 'tool_result'
+                key = (event_type, part.get('tool_call_id'))
+                event = saved.get(key) or {
+                    'type': event_type, 'name': part.get('tool_name', 'Tool'),
+                    'call_id': part.get('tool_call_id'),
+                    'content': part.get('args' if kind == 'tool-call' else 'content', ''),
+                }
+                emitted.add(key)
+                yield 'activity', (event, part), msg_ts
+    for key, event in saved.items():
+        if key not in emitted:
+            yield 'unmatched', (event, None), None
+
+
+def export_conversation(history, fmt='markdown', *, agent_name=None, exported_at=None, redact_fn=redact):
+    """Format an already-decrypted `runtime.restore(...)` history as redacted Markdown or JSON."""
+    if fmt not in {'markdown', 'json'}:
+        raise ValueError(f'Unsupported export format: {fmt}')
+    exported = exported_at or time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    safe_messages = redact_messages(_strip_binary(history.get('messages') or []), redact_fn=redact_fn)
+    safe_runs = _scrub(_strip_binary(history.get('runs') or []), redact_fn)
+    title = str(_scrub(history.get('title'), redact_fn) or 'Conversation')
+    agent_id = history.get('agent_id') or ''
+    if fmt == 'json':
+        return json.dumps({
+            'conversation_id': history.get('id'),
+            'agent_id': agent_id,
+            'title': title,
+            'exported_at': exported,
+            'messages': safe_messages,
+            'runs': safe_runs,
+        }, indent=2, ensure_ascii=False)
+
+    agent_display = f'{agent_name} ({agent_id})' if agent_name and agent_name != agent_id else agent_id
+    lines = [
+        f'# {title}',
+        '',
+        f'- Conversation ID: `{history.get("id") or ""}`',
+        f'- Agent: {agent_display}',
+        f'- Exported: {exported}',
+    ]
+    if history.get('imported'):
+        lines.append('- History: Imported (read-only)')
+    if history.get('mcp'):
+        lines.append('- History: MCP call log (read-only)')
+
+    def tool_summary(event_type, name, fallback_event=None):
+        event = fallback_event or {}
+        if event_type == 'tool_call':
+            target = event.get('target') or ''
+            return f'- Tool call: `{name}`' + (f' ({target})' if target else '')
+        bits = []
+        if event.get('failed'):
+            bits.append('failed')
+        elif event.get('summary'):
+            bits.append(str(event['summary']))
+        else:
+            bits.append('ok')
+        if event.get('duration') is not None:
+            bits.append(f"{event['duration']}s")
+        if event.get('category'):
+            bits.append(str(event['category']))
+        return f"- Tool result: `{name}` ({', '.join(bits)})"
+
+    unmatched = []
+    for kind, payload, ts in iter_history_items({'messages': safe_messages, 'runs': safe_runs}):
+        if kind == 'notice':
+            lines.extend(['', '### System notice', '', payload])
+        elif kind in {'user-prompt', 'text'}:
+            text, items = payload
+            images = [item.get('media_type') or 'image' for item in (items or ())
+                      if isinstance(item, dict) and item.get('kind') == 'binary']
+            if not text and not images and kind == 'text':
+                continue
+            role = 'Human' if kind == 'user-prompt' else 'Agent'
+            lines.extend(['', f'## {role}' + (f' ({ts})' if ts else ''), ''])
+            if text:
+                lines.append(text)
+            for media_type in images:
+                lines.append(f'[image: {media_type}]' if media_type != 'image' else '[image]')
+        elif kind == 'activity':
+            event, part = payload
+            lines.extend(['', tool_summary(event['type'], part.get('tool_name', 'Tool'), event)])
+        elif kind == 'unmatched':
+            unmatched.append(payload[0])
+    if unmatched:
+        lines.extend(['', '## Recorded tool activity', ''])
+        for event in unmatched:
+            lines.append(tool_summary(event['type'], event.get('name', 'Tool'), event))
+    return '\n'.join(lines).rstrip() + '\n'
 
 
 def user_content(prompt, images):
@@ -453,30 +595,160 @@ class Runtime:
         await self._owned(identity, conversation_id)
         self.service.store.execute('UPDATE conversations SET pinned=? WHERE id=?', (int(bool(pinned)), conversation_id))
 
-    async def search_messages(self, identity, agent_id, query, scan=200, limit=20):
-        """Substring search over the caller's newest conversations of one agent; histories decrypt one row at a time."""
-        await self.service.authorize(identity, agent_id)
+    async def search_messages(self, identity, agent_id, query, scan=200, limit=20, *, all_agents=False):
+        """Substring search over the caller's newest conversations; histories decrypt one row at a time."""
+        if all_agents:
+            targets = [a['id'] for a in await self.service.visible_agents(identity)]
+        else:
+            await self.service.authorize(identity, agent_id)
+            targets = [agent_id]
         needle = query.strip().casefold()
-        if not needle:
+        if not needle or not targets:
             return []
-        rows = self.service.store.all('SELECT id,title,messages FROM conversations WHERE human_id=? AND agent_id=? '
-                                      'ORDER BY created DESC LIMIT ?', (identity['userid'], agent_id, scan))
+        placeholders = ','.join('?' for _ in targets)
+        rows = self.service.store.all(
+            f'SELECT id,agent_id,title,messages FROM conversations WHERE human_id=? AND agent_id IN ({placeholders}) '
+            'ORDER BY created DESC LIMIT ?',
+            (identity['userid'], *targets, scan),
+        )
 
         def search():
             found = []
             for row in rows:
-                texts = [row['title']] + [part['content'] for message in self.service.store.open(row['messages'])
-                                          for part in message.get('parts', []) if part.get('part_kind') in ('user-prompt', 'text')
-                                          and isinstance(part.get('content'), str)]
+                title = self.service.redact(row['title'])
+                texts = [title]
+                for message in self.service.store.open(row['messages']):
+                    for part in message.get('parts', []):
+                        if part.get('part_kind') not in ('user-prompt', 'text'):
+                            continue
+                        content = part.get('content')
+                        raw = ('\n'.join(item for item in content if isinstance(item, str))
+                               if isinstance(content, list) else content if isinstance(content, str) else '')
+                        if raw:
+                            texts.append(self.service.redact(raw))
                 for text in texts:
+                    if not isinstance(text, str):
+                        continue
                     if (at := text.casefold().find(needle)) >= 0:
-                        found.append({'id': row['id'], 'title': row['title'],
+                        found.append({'id': row['id'], 'agent_id': row['agent_id'], 'title': title,
                                       'snippet': text[max(0, at - 40):at + len(needle) + 60].replace('\n', ' ')})
                         break
                 if len(found) >= limit:
                     break
             return found
         return await asyncio.to_thread(search)
+
+    async def _summary_model_spec(self, exec_identity, record, *, require_primary=True):
+        allowed = await self.service.providers(exec_identity)
+        allowed_ids = {row['id'] for row in allowed}
+        provider = (self.service.store.one('SELECT * FROM providers WHERE id=?', (record['provider_id'],))
+                    if record.get('provider_id') in allowed_ids else None)
+        if require_primary and not provider:
+            raise ValueError('Select a model provider in this agent’s settings first')
+        if record.get('compaction_provider_id'):
+            summary_provider = (self.service.store.one('SELECT * FROM providers WHERE id=?',
+                                                       (record['compaction_provider_id'],))
+                                if record['compaction_provider_id'] in allowed_ids else None)
+            if not summary_provider:
+                raise ValueError('Compaction provider is unavailable' if require_primary
+                                 else 'Configure a model provider on this agent first')
+            summary_id = record.get('compaction_model') or summary_provider['default_model']
+        else:
+            summary_provider = provider
+            if not summary_provider:
+                raise ValueError('Configure a model provider on this agent first')
+            summary_id = record.get('model') or summary_provider['default_model']
+        same_model = bool(provider and summary_provider['id'] == provider['id']
+                          and summary_id == (record.get('model') or provider['default_model']))
+        return summary_provider, summary_id, same_model
+
+    async def compact_now(self, identity, conversation_id):
+        """Summarize the older prefix of an idle conversation on demand without altering its full archive."""
+        conversation = self.service.store.one('SELECT * FROM conversations WHERE id=? AND human_id=?',
+                                              (conversation_id, identity['userid']))
+        if not conversation:
+            raise PermissionError('Conversation is not accessible')
+        await self.service.authorize(identity, conversation['agent_id'])
+        if conversation['imported']:
+            raise ValueError('Imported conversations cannot be compacted')
+        if conversation['mcp_key_id']:
+            raise ValueError('Read-only MCP logs cannot be compacted')
+        exec_identity = await self.service.execution_identity(conversation['agent_id'], identity['userid'])
+        record = await self.service.authorize(exec_identity, conversation['agent_id'])
+        summary_provider, summary_id, same_model = await self._summary_model_spec(exec_identity, record)
+        summary_timeout = provider_timeout(summary_provider)
+        summary_model = build_model(summary_provider, summary_id, self.service.store, conversation_id)
+        limits = await self.context_limits(
+            exec_identity, record['provider_id'], record.get('model') or '', record.get('context_window'))
+        output_limit = min(4096, limits['response_reserve']) if same_model else 4096
+        usable_tokens = limits['usable_tokens']
+
+        def prepare(fresh):
+            latest = self.service.store.one('SELECT * FROM chat_runs WHERE conversation_id=? ORDER BY created DESC LIMIT 1',
+                                            (conversation_id,))
+            if conversation_id in self.running or (latest and latest['status'] == 'running'):
+                raise ValueError('Stop or wait for the active run before compacting')
+            if self.queue(conversation_id):
+                raise ValueError('Clear or wait for queued messages before compacting')
+            if latest and latest['status'] == 'reconciliation':
+                raise ValueError('Context compaction cannot proceed while an operation needs reconciliation')
+            checkpoint = self.service.store.open(latest['checkpoint']) if latest and latest['checkpoint'] else {}
+            mutations = checkpoint.get('mutations', {}) if isinstance(checkpoint, dict) else {}
+            if any(item.get('status') == 'running' for item in mutations.values()):
+                raise ValueError('Context compaction cannot proceed while an operation needs reconciliation')
+            unresolved_items = [self.service.redact(item) for item in mutations.values() if item.get('status') == 'uncertain']
+            messages = load_history(self.service.store.open(fresh['messages']))
+            covered, summary, _ = stored_compaction(self.service.store, conversation_id, messages, redact_fn=self.service.redact)
+            cuts = [boundary for boundary in _boundaries(messages) if covered < boundary <= len(messages) - 2]
+            if not cuts:
+                raise ValueError('Everything before the latest exchange is already compacted' if covered
+                                 else 'Conversation has no compactable earlier exchanges yet')
+            cut = cuts[-1]
+            unresolved_ids = {item.get('call_id') for item in unresolved_items if item.get('call_id')}
+            if unresolved_ids:
+                first_unresolved = next((i for i, m in enumerate(messages)
+                                         if any(getattr(p, 'tool_call_id', None) in unresolved_ids for p in m.parts)), None)
+                if first_unresolved is not None:
+                    safe = [b for b in cuts if b <= first_unresolved]
+                    if safe:
+                        cut = safe[-1]
+            if not has_compactable_content(messages, covered, cut):
+                raise ValueError('No earlier exchanges to compact while preserving the current request')
+            return messages, covered, summary, cut, unresolved_items
+
+        lock = self.locks.setdefault(conversation_id, asyncio.Lock())
+        async with lock:
+            fresh = self.service.store.one('SELECT * FROM conversations WHERE id=? AND human_id=?',
+                                           (conversation_id, identity['userid']))
+            if not fresh:
+                raise PermissionError('Conversation is not accessible')
+            messages, covered, summary, cut, unresolved_items = prepare(fresh)
+            snapshot_hash = _prefix_hash(messages[:cut])
+
+        summary_text = await summarize_compaction_slice(
+            summary_model, previous_summary=summary, messages=messages, covered=covered,
+            candidate=cut, unresolved_items=unresolved_items, max_tokens=output_limit,
+            summary_timeout=summary_timeout, redact_fn=self.service.redact,
+        )
+
+        async with lock:
+            fresh = self.service.store.one('SELECT * FROM conversations WHERE id=? AND human_id=?',
+                                           (conversation_id, identity['userid']))
+            if not fresh:
+                raise PermissionError('Conversation is not accessible')
+            current_messages, current_covered, current_summary, current_cut, _ = prepare(fresh)
+            if len(current_messages) < cut or current_cut != cut or _prefix_hash(current_messages[:cut]) != snapshot_hash:
+                raise ValueError('Conversation changed while compacting; try again once idle')
+            fits, _, _ = compaction_check(current_messages, current_covered, current_summary, cut, summary_text,
+                                            usable_tokens=usable_tokens)
+            if not fits:
+                raise ValueError(
+                    'Context compaction did not produce a smaller context that fits; the original conversation is preserved'
+                    if usable_tokens is not None else
+                    'Context compaction did not produce a smaller context; the original conversation is preserved'
+                )
+            updated = save_compaction(self.service.store, conversation_id, current_messages, cut, summary_text)
+        return {'covered_messages': cut, 'total_messages': len(current_messages), 'summary': summary_text, 'updated': updated}
 
     async def delete_conversation(self, identity, conversation_id):
         """Permanently delete one of the caller's idle conversations and everything stored only for it."""
@@ -511,9 +783,21 @@ class Runtime:
         return await asyncio.to_thread(self._restore, conversation)
 
     def _restore(self, conversation):
-        return {name: conversation[name] for name in ('id', 'agent_id', 'title', 'imported')} | {
+        raw_messages = self.service.store.open(conversation['messages'])
+        compaction = None
+        if raw_messages and conversation['id'] not in self.running:
+            try:
+                covered, summary, updated = stored_compaction(
+                    self.service.store, conversation['id'], load_history(raw_messages), redact_fn=self.service.redact)
+                if summary:
+                    compaction = {'covered_messages': covered, 'summary': summary, 'updated': updated}
+            except Exception:
+                compaction = None
+        return {name: conversation[name] for name in ('id', 'agent_id', 'imported')} | {
+            'title': self.service.redact(conversation['title']),
             'mcp': bool(conversation['mcp_key_id']),
-            'messages': self.service.redact(self.service.store.open(conversation['messages'])),
+            'messages': redact_messages(raw_messages, redact_fn=self.service.redact),
+            'compaction': compaction,
             'runs': [{k: row[k] for k in ('id', 'status', 'tool', 'category', 'created')} | {
                 'budget': self._progress(self.service.store.open(row['checkpoint'])) if row['checkpoint'] else None,
                 'events': self.service.redact(self.service.store.open(row['events']))}
@@ -687,23 +971,22 @@ class Runtime:
         timeout = provider_timeout(provider)
         model_settings = {'max_tokens': 8192, 'timeout': timeout, **thinking.model_settings(provider, model_id, level)}
         model = build_model(provider, model_id, self.service.store, conversation_id)
-        if record.get('auto_compact_percent') is not None or record.get('context_window') is not None:
-            limits = await self.context_limits(identity, record['provider_id'], model_id, record.get('context_window'))
-            if limits['context_window'] is not None and isinstance(context.get('agent'), dict) and 'context_window' not in context['agent']:
-                context['agent'] = {**context['agent'], 'context_window': limits['context_window']}
-            model_settings['max_tokens'] = limits['response_reserve']
+        has_stored = bool(conversation_id and self.service.store.one(
+            'SELECT 1 FROM conversation_compactions WHERE conversation_id=?', (conversation_id,)))
+        if record.get('auto_compact_percent') is not None or record.get('context_window') is not None or has_stored:
+            if record.get('auto_compact_percent') is not None or record.get('context_window') is not None:
+                limits = await self.context_limits(identity, record['provider_id'], model_id, record.get('context_window'))
+                if limits['context_window'] is not None and isinstance(context.get('agent'), dict) and 'context_window' not in context['agent']:
+                    context['agent'] = {**context['agent'], 'context_window': limits['context_window']}
+                model_settings['max_tokens'] = limits['response_reserve']
+            else:
+                limits = {'context_window': None, 'response_reserve': None}
             summary_model = None
             summary_timeout = timeout
             if record.get('auto_compact_percent') is not None:
-                summary_provider = (self.service.store.one('SELECT * FROM providers WHERE id=?',
-                                                           (record['compaction_provider_id'],))
-                                    if record.get('compaction_provider_id') else provider)
-                if not summary_provider or not any(row['id'] == summary_provider['id'] for row in allowed):
-                    raise ValueError('Compaction provider is unavailable')
+                summary_provider, summary_id, same_model = await self._summary_model_spec(identity, record)
                 summary_timeout = provider_timeout(summary_provider)
-                summary_id = ((record.get('compaction_model') or summary_provider['default_model'])
-                              if record.get('compaction_provider_id') else model_id)
-                summary_model = (model if summary_provider['id'] == provider['id'] and summary_id == model_id else
+                summary_model = (model if same_model else
                                  build_model(summary_provider, summary_id, self.service.store, conversation_id))
 
             async def context_event(event):
@@ -1167,27 +1450,14 @@ class Runtime:
                 if not raw_messages:
                     return {'conversation_id': target_id, 'title': title, 'summary': '', 'cached': False}
                 messages = load_history(raw_messages, close_pending=False)
-                covered, comp_summary = saved_compaction(self.service.store, target_id, messages)
-                redacted_comp = self.service.redact(comp_summary).strip() if comp_summary else ''
+                covered, comp_summary, _ = stored_compaction(self.service.store, target_id, messages, redact_fn=self.service.redact)
+                redacted_comp = comp_summary.strip() if comp_summary else ''
                 if redacted_comp and covered == len(messages):
                     summary = redacted_comp
                 else:
                     summary_source = _view(messages, covered, redacted_comp) if redacted_comp else messages
-                    allowed = await self.service.providers(identity)
-                    summary_provider_id = record.get('compaction_provider_id') or record.get('provider_id')
-                    summary_provider = (
-                        self.service.store.one('SELECT * FROM providers WHERE id=?', (summary_provider_id,))
-                        if summary_provider_id and any(p['id'] == summary_provider_id for p in allowed)
-                        else None
-                    )
-                    if not summary_provider:
-                        raise ValueError('Configure a model provider on this agent first')
-                    summary_model_id = (
-                        (record.get('compaction_model') or summary_provider['default_model'])
-                        if record.get('compaction_provider_id')
-                        else (record.get('model') or summary_provider['default_model'])
-                    )
-                    summary_model = build_model(summary_provider, summary_model_id, self.service.store, target_id)
+                    summary_provider, summary_id, _ = await self._summary_model_spec(identity, record, require_primary=False)
+                    summary_model = build_model(summary_provider, summary_id, self.service.store, target_id)
                     summary = await summarize_conversation(
                         summary_model, summary_source,
                         summary_timeout=provider_timeout(summary_provider),

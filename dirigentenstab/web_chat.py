@@ -1,14 +1,14 @@
 import asyncio
 import json
+import re
 import time
 from urllib.parse import urlencode
 
 from nicegui import ui
 
-from . import thinking
 from .images import ACCEPT, MAX_IMAGE_BYTES, MEDIA_TYPES, data_url, validate_images
 from .diagnostics import diagnose
-from .runtime import deletion_block
+from .runtime import deletion_block, export_conversation, iter_history_items
 from .web_resources import ago
 from .web_sidebar import agent_label
 
@@ -80,52 +80,29 @@ def history_parts(history, stamps=None):
     """Keep chronological messages and correlated tools, including pre-v0.1.3 histories.
 
     When `stamps` is a list, the stored ISO timestamp (or None) of each human/agent item is appended in order."""
-    saved = {(e['type'], e.get('call_id')): e for run in history.get('runs', []) for e in run['events']
-             if e['type'] in {'tool_call', 'tool_result'}}
-    emitted = set()
-    for message in history.get('messages', []):
-        for part in message.get('parts', []):
-            kind = part.get('part_kind')
-            if (kind == 'user-prompt' and str(part.get('content', '')).startswith(
-                    '<system>[System notification: escalation decision]')
-                    or kind == 'system-prompt' and part.get('dynamic_ref') == 'escalation_decision'):
-                yield 'notice', 'Escalation result available.'
-            elif (kind == 'user-prompt' and str(part.get('content', '')).startswith(
-                    '<system>[System notification: compute offering decision]')
-                    or kind == 'system-prompt' and part.get('dynamic_ref') == 'compute_offering_decision'):
-                yield 'notice', 'Compute offering approved and now available.'
-            elif kind in {'user-prompt', 'text'}:
-                content = part.get('content', '')
-                images = [(item['media_type'], item['data'].translate(URLSAFE_TO_STANDARD)) for item in content if isinstance(item, dict)
-                          and item.get('kind') == 'binary' and item.get('media_type') in MEDIA_TYPES] if isinstance(content, list) else []
-                text = '\n'.join(item for item in content if isinstance(item, str)) if isinstance(content, list) else str(content)
-                if kind == 'text':
-                    text = thinking.visible_text(text)
-                if text or kind == 'user-prompt' and not images:
-                    if stamps is not None:
-                        stamps.append(part.get('timestamp') if kind == 'user-prompt' else message.get('timestamp'))
-                    yield 'human' if kind == 'user-prompt' else 'agent', text
-                if images:
-                    yield 'images', images
-            elif kind in {'tool-call', 'tool-return'}:
-                event_type = 'tool_call' if kind == 'tool-call' else 'tool_result'
-                key = (event_type, part.get('tool_call_id'))
-                event = saved.get(key) or {
-                    'type': event_type, 'name': part.get('tool_name', 'Tool'),
-                    'call_id': part.get('tool_call_id'),
-                    'content': part.get('args' if kind == 'tool-call' else 'content', ''),
-                }
-                emitted.add(key)
-                yield 'activity', event
-                if kind == 'tool-call' and (part.get('tool_name') == 'pause_work' or event.get('name') == 'pause_work'):
-                    if reason := pause_reason(part.get('args'), event.get('content')):
-                        if stamps is not None:
-                            stamps.append(message.get('timestamp'))
-                        yield 'agent', reason
-    for key, event in saved.items():
-        if key not in emitted:
+    for kind, payload, ts in iter_history_items(history):
+        if kind == 'notice':
+            yield 'notice', payload
+        elif kind in {'user-prompt', 'text'}:
+            text, items = payload
+            images = [(item['media_type'], item['data'].translate(URLSAFE_TO_STANDARD)) for item in (items or ())
+                      if isinstance(item, dict) and item.get('kind') == 'binary' and item.get('media_type') in MEDIA_TYPES]
+            if text or kind == 'user-prompt' and not images:
+                if stamps is not None:
+                    stamps.append(ts)
+                yield 'human' if kind == 'user-prompt' else 'agent', text
+            if images:
+                yield 'images', images
+        elif kind in {'activity', 'unmatched'}:
+            event, part = payload
             yield 'activity', event
-            if event.get('type') == 'tool_call' and event.get('name') == 'pause_work':
+            if (part and part.get('part_kind') == 'tool-call'
+                    and (part.get('tool_name') == 'pause_work' or event.get('name') == 'pause_work')):
+                if reason := pause_reason(part.get('args'), event.get('content')):
+                    if stamps is not None:
+                        stamps.append(ts)
+                    yield 'agent', reason
+            elif kind == 'unmatched' and event.get('type') == 'tool_call' and event.get('name') == 'pause_work':
                 if reason := pause_reason(event.get('content')):
                     if stamps is not None:
                         stamps.append(None)
@@ -262,12 +239,23 @@ def build_chat_view(ctx):
                     ctx.budget_label = ui.label('').classes('text-xs text-stone-600').props('role=status')
                     ctx.context_label = ui.label('').classes('text-xs text-stone-600').props('role=status').mark('context_usage')
                     ctx.compaction_status = ui.label('').classes('text-xs text-stone-600').props('role=status').mark('compaction_status')
+                    with ui.expansion('Compaction summary').props('dense').classes('w-full text-xs').mark(
+                            'compaction_summary') as ctx.compaction_summary_box:
+                        ctx.compaction_summary_meta = ui.label('').classes('text-xs text-stone-600')
+                        ctx.compaction_summary_text = ui.label('').classes(
+                            'w-full whitespace-pre-wrap break-words text-xs max-h-48 overflow-auto')
                     ctx.trace = ui.column().classes('w-full gap-1 max-h-72 overflow-auto').mark('run_trace')
-                    with ui.row().classes('w-full gap-0'):
+                    with ui.row().classes('w-full flex-wrap gap-0'):
                         ctx.rename_button = ui.button('Rename', icon='edit').props('flat no-caps align=left').mark('rename_conversation')
                         ctx.pin_button = ui.button('Pin', icon='push_pin').props('flat no-caps align=left').mark('pin_conversation')
                         ctx.search_button = ui.button('Search messages', icon='search').props(
                             'flat no-caps align=left').mark('search_messages')
+                        ctx.export_md_button = ui.button('Export Markdown', icon='download').props(
+                            'flat no-caps align=left').mark('export_markdown')
+                        ctx.export_json_button = ui.button('Export JSON', icon='download').props(
+                            'flat no-caps align=left').mark('export_json')
+                        ctx.compact_button = ui.button('Compact now', icon='compress').props(
+                            'flat no-caps align=left').mark('compact_now')
                     ctx.delete_hint = ui.label('').classes('text-xs text-stone-600').props('role=status')
                     ctx.delete_button = ui.button('Delete conversation', icon='delete').props(
                         'flat no-caps color=negative align=left').classes('w-full').mark('delete_conversation')
@@ -309,14 +297,21 @@ def setup_chat(ctx):
         ctx.budget_label.set_visibility(bool(ctx.budget_label.text))
         ctx.context_label.set_visibility(bool(ctx.context_label.text))
         ctx.compaction_status.set_visibility(bool(ctx.compaction_status.text))
+        has_summary = bool(ctx.compaction_summary_text.text)
+        ctx.compaction_summary_box.set_visibility(has_summary)
         ctx.run_details_fallback.set_visibility(not bool(
             ctx.status_label.text or ctx.budget_label.text or ctx.context_label.text or ctx.compaction_status.text
-            or ctx.trace.default_slot.children
+            or has_summary or ctx.trace.default_slot.children
         ))
-        blocked = state['conversation'] and deletion_block(service.store, state['conversation'])
-        ctx.delete_button.set_visibility(bool(state['conversation']))
-        for button in (ctx.rename_button, ctx.pin_button):
-            button.set_visibility(bool(state['conversation']))
+        has_conv = bool(state['conversation'])
+        blocked = has_conv and deletion_block(service.store, state['conversation'])
+        ctx.delete_button.set_visibility(has_conv)
+        for button in (ctx.rename_button, ctx.pin_button, ctx.export_md_button, ctx.export_json_button, ctx.compact_button):
+            button.set_visibility(has_conv)
+        ctx.compact_button.set_enabled(
+            has_conv and not state.get('busy') and not state.get('readonly')
+            and not state.get('imported') and not state.get('compacting')
+        )
         ctx.pin_button.set_text('Unpin' if state['conversation'] in state.get('pinned', ()) else 'Pin')
         ctx.delete_button.set_enabled(not blocked)
         ctx.delete_hint.set_text(blocked or '')
@@ -490,6 +485,8 @@ def setup_chat(ctx):
         ctx.budget_label.set_text('')
         ctx.context_label.set_text('')
         ctx.compaction_status.set_text('')
+        ctx.compaction_summary_meta.set_text('')
+        ctx.compaction_summary_text.set_text('')
         ctx.trace.clear()
 
     def show_trace(runs):
@@ -735,6 +732,9 @@ def setup_chat(ctx):
             show_trace(restored['runs'])
         elif state['imported']:
             ctx.status_label.set_text('Imported history is read-only. Sending starts a new conversation.')
+        if compaction := restored.get('compaction'):
+            ctx.compaction_summary_meta.set_text(f"Covered {compaction['covered_messages']} messages")
+            ctx.compaction_summary_text.set_text(compaction['summary'])
         sync_composer()
         render_queue()
         ctx.sync_run_details()
@@ -929,42 +929,105 @@ def setup_chat(ctx):
         await histories()
         ctx.sync_run_details()
 
-    async def search_messages():
+    async def export_history(fmt):
+        conversation_id = state['conversation']
+        if not conversation_id:
+            return
+        ctx.run_details_menu.close()
+        restored = await runtime.restore(await actor(), conversation_id)
+        agent = agents.get(restored['agent_id'])
+        content = export_conversation(restored, fmt=fmt, agent_name=agent_label(agent) if agent else None,
+                                      redact_fn=service.redact)
+        slug = re.sub(r'[^a-zA-Z0-9._-]+', '-', (restored.get('title') or 'conversation').strip().lower()).strip('.-')[:60]
+        ext = 'md' if fmt == 'markdown' else 'json'
+        ui.download(content.encode(), f'{slug or "conversation"}.{ext}')
+
+    async def compact_conversation():
+        conversation_id, agent_id, generation = state['conversation'], state['agent'], history_generation
+        if not conversation_id or state.get('compacting'):
+            return
+        state['compacting'] = True
+        ctx.sync_run_details()
+        try:
+            result = await runtime.compact_now(await actor(), conversation_id)
+            if client.is_deleted:
+                return
+            ui.notify(f"Compacted {result['covered_messages']} of {result['total_messages']} messages.", type='positive')
+            if (generation == history_generation and state['agent'] == agent_id
+                    and state['conversation'] == conversation_id):
+                restored = await runtime.restore(await actor(), conversation_id)
+                if (not client.is_deleted and generation == history_generation
+                        and state['agent'] == agent_id and state['conversation'] == conversation_id):
+                    await ctx.render_history(restored)
+        finally:
+            state['compacting'] = False
+            if not client.is_deleted:
+                ctx.sync_run_details()
+
+    async def search_messages(initial_query='', all_agents=False):
         ctx.run_details_menu.close()
         agent_id = state['agent']
-        with ui.dialog() as dialog, ui.card().classes('w-full'):
-            field = ui.input('Search messages').props('autofocus clearable').classes('w-full').mark('search_query')
-            results = ui.list().props('dense').classes('w-full max-h-96 overflow-auto').mark('search_results')
+        with ui.dialog() as dialog, ui.card().classes('w-full max-w-xl min-w-0'):
+            field = ui.input('Search messages', value=initial_query or '').props('autofocus clearable').classes('w-full').mark('search_query')
+            all_switch = ui.checkbox('All visible agents', value=bool(all_agents or not agent_id)).props('dense').mark('search_all_agents')
+            if not agent_id:
+                all_switch.disable()
+            results = ui.list().props('dense').classes('w-full min-w-0 max-h-96 overflow-y-auto overflow-x-hidden').mark('search_results')
+            search_state = {'running': False, 'again': False}
 
             async def run():
-                if not search_btn.enabled:
+                if search_state['running']:
+                    search_state['again'] = True
                     return
+                search_state['running'] = True
                 search_btn.disable()
                 try:
-                    results.clear()
-                    found = await runtime.search_messages(await actor(), agent_id, field.value or '')
-                    if dialog.is_deleted:
-                        return
-                    with results:
-                        for row in found:
-                            with ui.item(on_click=lambda row=row: dialog.submit(row['id'])).mark('search_result'):
-                                with ui.item_section():
-                                    ui.item_label(row['title']).classes('ellipsis')
-                                    ui.item_label(row['snippet']).props('caption').classes('ellipsis')
-                        if not found and field.value:
-                            ui.label('No matches.').classes('text-sm text-stone-600')
+                    while True:
+                        search_state['again'] = False
+                        use_all = bool(all_switch.value or not agent_id)
+                        found = await runtime.search_messages(
+                            await actor(), agent_id, field.value or '', all_agents=use_all,
+                        )
+                        if dialog.is_deleted:
+                            return
+                        if search_state['again']:
+                            continue
+                        results.clear()
+                        with results:
+                            for row in found:
+                                with ui.item(on_click=lambda row=row: dialog.submit((row['agent_id'], row['id']))).props('clickable').classes('min-w-0').mark('search_result'):
+                                    with ui.item_section().classes('min-w-0'):
+                                        with ui.row().classes('w-full min-w-0 items-center gap-2 no-wrap'):
+                                            ui.item_label(row['title']).classes('min-w-0 flex-1 truncate')
+                                            if use_all:
+                                                agent = agents.get(row['agent_id'])
+                                                ui.item_label(agent_label(agent) if agent else row['agent_id']).props('caption').classes('min-w-0 max-w-[45%] truncate')
+                                        ui.item_label(row['snippet']).props('caption').classes('ellipsis')
+                            if not found and (field.value or '').strip():
+                                ui.label('No matches.').classes('text-sm text-stone-600')
+                        break
                 finally:
+                    search_state['running'] = False
                     if not dialog.is_deleted:
                         search_btn.enable()
             field.on('keydown.enter', lambda: protect(run))
+            all_switch.on_value_change(lambda: protect(run) if (field.value or '').strip() else None)
             with ui.row().classes('w-full justify-end'):
                 ui.button('Close', on_click=lambda: dialog.submit(None)).props('flat')
                 search_btn = ui.button('Search', on_click=lambda: protect(run)).mark('run_search')
+        if (initial_query or '').strip():
+            ui.timer(0.01, lambda: protect(run), once=True)
         picked = await dialog
         if not dialog.is_deleted:
             dialog.delete()
         if picked:
-            ctx.history_select.set_value(picked)
+            target_agent, conv_id = picked
+            if (target_agent == state['agent'] and not state.get('current_vm')
+                    and not state.get('terminal_agent') and conv_id in ctx.history_select.options):
+                ctx.history_select.set_value(conv_id)
+            else:
+                await ctx.open_conversation(target_agent, conv_id)
+    ctx.search_messages = search_messages
 
     async def show_recent(renew=True):
         """Empty new conversation: the agent's five latest conversations as quick links."""
@@ -1106,6 +1169,9 @@ def setup_chat(ctx):
     ctx.rename_button.on_click(lambda: protect(rename_conversation))
     ctx.pin_button.on_click(lambda: protect(pin_conversation))
     ctx.search_button.on_click(lambda: protect(search_messages))
+    ctx.export_md_button.on_click(lambda: protect(lambda: export_history('markdown')))
+    ctx.export_json_button.on_click(lambda: protect(lambda: export_history('json')))
+    ctx.compact_button.on_click(lambda: protect(compact_conversation))
     ctx.send_button.on_click(lambda: protect(send))
     for combo in ('ctrl', 'meta'):
         ctx.prompt.on(f'keydown.{combo}.enter.prevent', lambda: protect(send))
