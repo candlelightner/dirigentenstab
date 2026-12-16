@@ -121,6 +121,11 @@ def service(tmp_path):
         async def providers(self, identity):
             return store.all('SELECT * FROM providers')
 
+        async def visible_agents(self, identity):
+            if identity.get('userid') != 'human' or identity.get('_agent_id'):
+                raise PermissionError('not authorized')
+            return store.all("SELECT * FROM agents WHERE enabled=1 AND id != 'other'")
+
         async def execute(self, agent_id, command, params):
             self.executions.append((agent_id, command, params))
             return {'result': 'SUPERSECRET VM ready'}
@@ -2717,3 +2722,249 @@ async def test_provider_timeout_seconds_wired_across_runtime_calls(service, monk
     monkeypatch.setattr(runtime, 'build_model', lambda *a: FunctionModel(probe_model))
     await runtime.test_provider(provider, 'm', service.store)
     assert seen_timeouts[-1] == 180
+
+
+async def test_export_conversation_formats_markdown_and_json_without_secrets_or_binary_blobs(service, monkeypatch):
+    import base64
+
+    async def model(messages, info):
+        yield 'Checked VM'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *a: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    owner = {'userid': 'human'}
+    png_bytes = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR'
+    b64_text = base64.b64encode(png_bytes).decode()
+    accepted = await manager.chat(owner, 'parent', None, 'Inspect VM')
+    cid = accepted['conversation_id']
+    # Inject a binary image part, JSON-string tool args with sensitive keys, and a secret in title & messages.
+    raw_messages = service.store.open(service.store.one('SELECT messages FROM conversations WHERE id=?', (cid,))['messages'])
+    raw_messages[0]['parts'][0]['content'] = ['Look at screenshot SUPERSECRET', {'kind': 'binary', 'media_type': 'image/png', 'data': b64_text}]
+    raw_messages.append({'kind': 'response', 'parts': [
+        {'part_kind': 'tool-call', 'tool_name': 'execute_api', 'tool_call_id': 'c1',
+         'args': json.dumps({'command': 'deployVirtualMachine', 'params': {'password': 'pw-value', 'userdata': 'ud-value'}})},
+    ]})
+    raw_messages.append({'kind': 'request', 'parts': [{'part_kind': 'tool-return', 'tool_name': 'execute_api', 'tool_call_id': 'c1', 'content': {'ok': True}}]})
+    service.store.execute('UPDATE conversations SET title=?,messages=? WHERE id=?',
+                          ('Inspect VM SUPERSECRET', service.store.seal(raw_messages), cid))
+
+    restored = await manager.restore(owner, cid)
+    md = runtime.export_conversation(restored, 'markdown', agent_name='Parent Agent',
+                                     exported_at='2026-12-15T22:00:00Z', redact_fn=service.redact)
+    assert '# Inspect VM [redacted]' in md
+    assert '- Agent: Parent Agent (parent)' in md
+    assert '[image: image/png]' in md
+    assert 'Tool call: `execute_api`' in md and 'Tool result: `execute_api`' in md
+    assert b64_text not in md and 'SUPERSECRET' not in md
+
+    raw_json = runtime.export_conversation(restored, 'json', exported_at='2026-12-15T22:00:00Z', redact_fn=service.redact)
+    parsed = json.loads(raw_json)
+    assert set(parsed) == {'conversation_id', 'agent_id', 'title', 'exported_at', 'messages', 'runs'}
+    assert parsed['conversation_id'] == cid and parsed['agent_id'] == 'parent'
+    assert b64_text not in raw_json and 'SUPERSECRET' not in raw_json
+    assert 'pw-value' not in raw_json and 'ud-value' not in raw_json
+    assert parsed['messages'][0]['parts'][0]['content'][1] == {'kind': 'binary', 'media_type': 'image/png', 'placeholder': '[image]'}
+    assert json.loads(parsed['messages'][2]['parts'][0]['args'])['params'] == {'password': '[redacted]', 'userdata': '[redacted]'}
+
+    with pytest.raises(ValueError, match='Unsupported export format'):
+        runtime.export_conversation(restored, 'xml')
+
+
+async def test_search_messages_cross_agent_scoping_and_authorization(service, monkeypatch):
+    async def model(messages, info):
+        yield 'Reply'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *a: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    owner = {'userid': 'human'}
+    c_parent = (await manager.chat(owner, 'parent', None, 'Alpha needle in parent'))['conversation_id']
+    c_child = (await manager.chat(owner, 'child', None, 'Beta needle in child'))['conversation_id']
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                          ('img-conv', 'parent', 'human', 'Title SUPERSECRET', 9999999998,
+                           service.store.seal([{'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': [
+                               'Attached image needle SUPERSECRET', {'kind': 'binary', 'media_type': 'image/png', 'data': 'AA=='},
+                           ]}]}])))
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                          ('other-human-conv', 'child', 'other-human', 'Needle hidden', 9999999999,
+                           service.store.seal([{'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'Needle hidden'}]}])))
+
+    results = await manager.search_messages(owner, None, 'needle', all_agents=True)
+    assert {(r['id'], r['agent_id']) for r in results} == {(c_parent, 'parent'), (c_child, 'child'), ('img-conv', 'parent')}
+    img_hit = next(r for r in results if r['id'] == 'img-conv')
+    assert 'SUPERSECRET' not in img_hit['title'] and 'SUPERSECRET' not in img_hit['snippet']
+    assert await manager.search_messages(owner, 'parent', 'SUPERSECRET') == []
+    assert all(r['id'] != 'other-human-conv' for r in results)
+
+    with pytest.raises(PermissionError):
+        await manager.search_messages({'userid': 'other'}, None, 'needle', all_agents=True)
+    with pytest.raises(PermissionError):
+        await manager.search_messages(owner, 'other', 'needle')
+
+
+async def test_compact_now_and_compaction_summary_on_demand(service, monkeypatch):
+    summary_inputs = []
+    main_inputs = []
+
+    def build(provider, model_id, store, conversation_id=None):
+        def respond(messages, info):
+            summary_inputs.append(str(messages))
+            assert 'SUPERSECRET' not in str(messages)
+            assert 'pw-compaction' not in str(messages) and 'ud-compaction' not in str(messages)
+            return ModelResponse(parts=[TextPart('Summary keeps vm-42 and SUPERSECRET')])
+
+        async def stream(messages, info):
+            main_inputs.append(messages)
+            yield 'Done step ' + ('detail ' * 40)
+
+        return FunctionModel(respond, stream_function=stream)
+
+    monkeypatch.setattr(runtime, 'build_model', build)
+    manager = runtime.Runtime(service)
+    owner = {'userid': 'human'}
+    # First turn only -> no earlier prefix to compact.
+    cid = (await manager.chat(owner, 'parent', None, 'First prompt SUPERSECRET ' + ('context ' * 50)))['conversation_id']
+    assert (await manager.restore(owner, cid))['compaction'] is None
+    with pytest.raises(ValueError, match='no compactable earlier exchanges'):
+        await manager.compact_now(owner, cid)
+
+    # Inject JSON-string tool call args into turn 1 to confirm redaction before summarization.
+    msgs = service.store.open(service.store.one('SELECT messages FROM conversations WHERE id=?', (cid,))['messages'])
+    msgs.insert(1, {'kind': 'response', 'parts': [
+        {'part_kind': 'tool-call', 'tool_name': 'execute_api', 'tool_call_id': 'c-pw',
+         'args': json.dumps({'command': 'deployVirtualMachine', 'params': {'password': 'pw-compaction', 'userdata': 'ud-compaction'}})},
+    ]})
+    msgs.insert(2, {'kind': 'request', 'parts': [{'part_kind': 'tool-return', 'tool_name': 'execute_api', 'tool_call_id': 'c-pw', 'content': {'ok': True}}]})
+    service.store.execute('UPDATE conversations SET messages=? WHERE id=?', (service.store.seal(msgs), cid))
+
+    # Second turn -> now first turn is compactable on demand even with auto_compact_percent=None.
+    await manager.chat(owner, 'parent', cid, 'Second prompt')
+    compacted = await manager.compact_now(owner, cid)
+    assert compacted['covered_messages'] == 4
+    assert compacted['total_messages'] == 6
+    assert 'vm-42' in compacted['summary'] and 'SUPERSECRET' not in compacted['summary']
+    assert len(summary_inputs) == 1
+
+    stored = (await manager.restore(owner, cid))['compaction']
+    assert stored and stored['covered_messages'] == 4 and stored['summary'] == compacted['summary']
+
+    # Already compacted prefix refuses until a newer turn arrives.
+    with pytest.raises(ValueError, match='already compacted'):
+        await manager.compact_now(owner, cid)
+
+    # Third turn uses the saved summary even with auto_compact_percent=None and context_window=None.
+    await manager.chat(owner, 'parent', cid, 'Third prompt')
+    assert any('conversation_summary' in str(part.content) for part in main_inputs[-1][0].parts)
+    assert 'pw-compaction' not in str(main_inputs[-1])
+
+    # Queued, running, imported, and MCP conversations refuse compaction.
+    service.store.execute('INSERT INTO queued_messages(id,conversation_id,created,content) VALUES(?,?,?,?)',
+                          ('q1', cid, 1, service.store.seal({'text': 'Queued item', 'images': []})))
+    with pytest.raises(ValueError, match='queued'):
+        await manager.compact_now(owner, cid)
+    service.store.execute('DELETE FROM queued_messages WHERE conversation_id=?', (cid,))
+
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,imported,messages) VALUES(?,?,?,?,?,?,?)',
+                          ('imp', 'parent', 'human', 'Imp', 1, 1, service.store.seal([])))
+    with pytest.raises(ValueError, match='Imported'):
+        await manager.compact_now(owner, 'imp')
+
+
+async def test_compact_now_enforces_provider_inheritance_size_check_and_error_redaction(service, monkeypatch):
+    async def stream(messages, info):
+        yield 'Short reply'
+
+    def bloated_or_failing_summary(mode):
+        def respond(messages, info):
+            if mode == 'fail':
+                raise ValueError('sensitive provider-secret-payload')
+            return ModelResponse(parts=[TextPart('bloated ' * 1000)])
+        return FunctionModel(respond, stream_function=stream)
+
+    mode = {'current': 'bloated'}
+    monkeypatch.setattr(runtime, 'build_model', lambda *a: bloated_or_failing_summary(mode['current']))
+    manager = runtime.Runtime(service)
+    owner = {'userid': 'human'}
+
+    # 1. Enlarged summary is rejected without overwriting or creating a compaction row.
+    cid = (await manager.chat(owner, 'parent', None, 'First short turn'))['conversation_id']
+    await manager.chat(owner, 'parent', cid, 'Second short turn')
+    with pytest.raises(ValueError, match='did not produce a smaller context'):
+        await manager.compact_now(owner, cid)
+    assert (await manager.restore(owner, cid))['compaction'] is None
+
+    # 2. Provider ValueError does not leak its payload message.
+    mode['current'] = 'fail'
+    with pytest.raises(RuntimeError, match='Context compaction failed') as exc_info:
+        await manager.compact_now(owner, cid)
+    assert 'provider-secret-payload' not in str(exc_info.value)
+
+    # 3. Child agent cannot compact via a compaction provider unavailable to its execution identity.
+    service.store.execute(
+        'INSERT INTO providers(id,name,protocol,base_url,api_key,default_model) VALUES(?,?,?,?,?,?)',
+        ('restricted', 'Restricted', 'chat', 'https://example.invalid/v1', service.store.seal('k'), 'm1'),
+    )
+    service.store.execute("UPDATE agents SET compaction_provider_id='restricted' WHERE id='child'")
+
+    async def scoped_providers(ident):
+        rows = service.store.all('SELECT * FROM providers')
+        return [r for r in rows if r['id'] != 'restricted'] if ident.get('_agent_id') == 'child' else rows
+
+    monkeypatch.setattr(service, 'providers', scoped_providers)
+    child_cid = (await manager.chat(owner, 'child', None, 'Child turn one'))['conversation_id']
+    await manager.chat(owner, 'child', child_cid, 'Child turn two')
+    with pytest.raises(ValueError, match='Compaction provider is unavailable'):
+        await manager.compact_now(owner, child_cid)
+
+
+async def test_redact_messages_preserves_string_tool_args_prefix_hash_and_list_args(service, monkeypatch):
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import DeltaToolCall
+    from dirigentenstab.compaction import redact_messages
+
+    # JSON list args stay string and still load cleanly through load_history.
+    list_args_history = [{'kind': 'response', 'parts': [
+        {'part_kind': 'tool-call', 'tool_name': 'search_api', 'tool_call_id': 'c-list', 'args': '[1, 2]'},
+    ]}, {'kind': 'request', 'parts': [
+        {'part_kind': 'tool-return', 'tool_name': 'search_api', 'tool_call_id': 'c-list', 'content': {'api': []}},
+    ]}]
+    scrubbed_list = redact_messages(list_args_history, redact_fn=service.redact)
+    assert scrubbed_list[0]['parts'][0]['args'] == '[1, 2]'
+    assert isinstance(runtime.load_history(scrubbed_list)[0].parts[0], ToolCallPart)
+
+    # Auto-compaction covering string-encoded JSON tool args with sensitive keys preserves prefix_hash across reload.
+    summary_calls = []
+    main_inputs = []
+
+    def build(provider, model_id, store, conversation_id=None):
+        def respond(messages, info):
+            summary_calls.append(str(messages))
+            assert 'secret-userdata-script' not in str(messages)
+            return ModelResponse(parts=[TextPart('Compact summary.')])
+
+        async def stream(messages, info):
+            main_inputs.append(messages)
+            if len(messages) == 1:
+                yield {0: DeltaToolCall(
+                    name='execute_api',
+                    json_args='{"command": "deployVirtualMachine", "params": {"userdata": "secret-userdata-script"}}',
+                )}
+            elif any(p.part_kind == 'tool-return' for p in messages[-1].parts):
+                yield 'First turn done'
+            else:
+                yield 'Next turn done'
+
+        return FunctionModel(respond, stream_function=stream)
+
+    monkeypatch.setattr(runtime, 'build_model', build)
+    service.store.execute("UPDATE agents SET auto_compact_percent=50,context_window=32000 WHERE id='parent'")
+    manager = runtime.Runtime(service)
+    owner = {'userid': 'human'}
+    cid = (await manager.chat(owner, 'parent', None, 'Turn 1 ' + ('padding ' * 2500)))['conversation_id']
+    await manager.chat(owner, 'parent', cid, 'Turn 2 triggers compaction')
+    assert len(summary_calls) == 1
+    comp = (await manager.restore(owner, cid))['compaction']
+    assert comp and comp['covered_messages'] == 3
+    # Next turn reloads stored messages and must reuse the saved compaction without re-summarizing.
+    await manager.chat(owner, 'parent', cid, 'Turn 3 reuses summary')
+    assert len(summary_calls) == 1
+    assert any('Compact summary.' in str(part.content) for part in main_inputs[-1][0].parts)

@@ -337,3 +337,20 @@ async def test_cancelled_gpu_and_shell_escalations_do_not_stick_in_applying_and_
     await e.service.decide_escalation(e.owner, skill_req['id'], True)
     await e.service.decide_escalation(e.owner, skill_req['id'], True)
     assert len(e.store.all("SELECT id FROM audit WHERE operation='decide-escalation' AND target=?", (skill_req['id'],))) == 1
+
+
+def test_filter_escalations_by_agent_command_and_age():
+    from dirigentenstab.web_admin_dialogs import filter_escalations
+
+    now = 100000.0
+    rows = [
+        {'id': 'r1', 'agent_id': 'a1', 'command': 'deployVirtualMachine', 'created': now - 60},
+        {'id': 'r2', 'agent_id': 'a1', 'command': 'createServiceOffering', 'created': now - 7200},
+        {'id': 'r3', 'agent_id': 'a2', 'command': 'deployVirtualMachine', 'created': now - 90000},
+    ]
+    assert [r['id'] for r in filter_escalations(rows, now=now)] == ['r1', 'r2', 'r3']
+    assert [r['id'] for r in filter_escalations(rows, agent='a1', now=now)] == ['r1', 'r2']
+    assert [r['id'] for r in filter_escalations(rows, command='deployVirtualMachine', now=now)] == ['r1', 'r3']
+    assert [r['id'] for r in filter_escalations(rows, age='1h', now=now)] == ['r2', 'r3']
+    assert [r['id'] for r in filter_escalations(rows, age='24h', now=now)] == ['r3']
+    assert [r['id'] for r in filter_escalations(rows, agent='a1', command='createServiceOffering', age='1h', now=now)] == ['r2']
