@@ -3211,8 +3211,11 @@ async def test_waiting_for_the_provider_is_interrupted_at_once(service, monkeypa
     assert state['waiting'] is None
 
 
-async def test_retrying_gives_up_and_says_so(service, monkeypatch):
+@pytest.mark.parametrize('partial', ['', 'Half'])
+async def test_retrying_gives_up_and_says_so(service, monkeypatch, partial):
     async def model(messages, info):
+        if partial:
+            yield partial
         raise ModelHTTPError(503, 'm', 'overloaded')
         yield
 
