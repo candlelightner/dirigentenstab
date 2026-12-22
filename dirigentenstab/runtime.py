@@ -122,6 +122,16 @@ class AgentPaused(Exception):
     pass
 
 
+def repeat_notice(tool, args):
+    """Tell the model that a deduplicated mutation returned the earlier result instead of running again."""
+    command = args[1] if tool == 'execute' else tool
+    thing = {'deployVirtualMachine': 'VM', 'createTemplate': 'template', 'create_subgroup': 'subgroup'}.get(command)
+    start = 'Repeated result: this identical request already completed in this run and was not executed again'
+    if not thing:
+        return start + '.'
+    return f'{start}; no new {thing} was created. To create another {thing} on purpose, use a different name.'
+
+
 def load_history(value, *, close_pending=True):
     """Recover usage metadata damaged by v0.1.2's token-name secret redaction."""
     for message in value:
@@ -1098,7 +1108,10 @@ class Runtime:
                     previous = state['mutations'].get(key)
                     if previous and previous['status'] == 'complete':
                         state['cache_hits'] += 1
-                        return copy.deepcopy(previous['result'])
+                        result = copy.deepcopy(previous['result'])
+                        if isinstance(result, dict):
+                            result = {'repeated_result': True, 'notice': repeat_notice(tool, args)} | result
+                        return result
                     if previous and previous['status'] in {'running', 'uncertain'}:
                         # A fresh model tool call is an explicit retry; interrupted pending calls are never replayed.
                         key = hashlib.sha256(json.dumps([key, call_id]).encode()).hexdigest()

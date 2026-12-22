@@ -256,6 +256,9 @@ account or registration system; roles come solely from CloudStack.
 - If the outcome remains uncertain, the agent decides whether to investigate
   further, continue where possible, or pause and ask the owner. Do not impose a
   universal manual-review gate merely because an operation was interrupted.
+- Within one run an identical creation (same VM, template or subgroup request) is not executed
+  twice: the earlier result is returned, marked as repeated, saying that nothing new was created
+  and that another one needs a different name.
 - The runtime does not silently replay uncertain actions. Give the agent saved
   action details, known outcomes, and inspection tools so it can decide whether
   to retry, continue, or pause. Do not build a universal recovery framework for

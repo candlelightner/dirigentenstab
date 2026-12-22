@@ -2968,3 +2968,24 @@ async def test_redact_messages_preserves_string_tool_args_prefix_hash_and_list_a
     await manager.chat(owner, 'parent', cid, 'Turn 3 reuses summary')
     assert len(summary_calls) == 1
     assert any('Compact summary.' in str(part.content) for part in main_inputs[-1][0].parts)
+
+
+async def test_repeated_creation_in_one_run_is_marked_and_executed_once(service, monkeypatch):
+    seen = []
+
+    async def model(messages, info):
+        seen.extend(p.content for p in messages[-1].parts if p.part_kind == 'tool-return')
+        if len(seen) < 3:
+            yield {0: DeltaToolCall(name='execute_api', tool_call_id=f'deploy-{len(seen)}',
+                                    json_args=json.dumps({'command': 'deployVirtualMachine', 'params': {'name': 'one'}}))}
+        else:
+            yield 'Done'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    await manager.chat({'userid': 'human'}, 'parent', None, 'Deploy three')
+    assert len(service.executions) == 1
+    assert 'repeated_result' not in seen[0]
+    for repeat in seen[1:]:
+        assert repeat['repeated_result'] is True and repeat['result'] == seen[0]['result']
+        assert 'no new VM was created' in repeat['notice'] and 'different name' in repeat['notice']
