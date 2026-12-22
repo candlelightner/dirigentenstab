@@ -63,7 +63,8 @@ async def retire_withdrawn(service, conn):
             if not held:
                 continue
             try:
-                withdrawn = 'logins' in held and not service.shell_share_logins()
+                # A revoked agent may hold nothing; its ancestry can no longer be verified, so it is not asked for.
+                withdrawn = not agent['enabled'] or 'logins' in held and not service.shell_share_logins()
                 if not withdrawn and held - {'logins'}:  # asks CloudStack for the agent's ancestry, so only when needed
                     withdrawn = bool(held - {'logins'} - set(grants((await service.shell_secrets(agent))[2], False)))
             except Exception as exc:  # unverifiable now: the next sweep tries again

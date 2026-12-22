@@ -915,7 +915,7 @@ def setup_chat(ctx):
     notified = {'runs': None, 'pending': None, 'unread': None}
 
     async def poll_activity():
-        if client.is_deleted or not state['agent'] or state['submitting'] or state.get('revoked'):
+        if client.is_deleted or not state['agent'] or state['submitting']:
             return
         agent_id, conversation_id = state['agent'], state['conversation']
         try:
@@ -934,7 +934,8 @@ def setup_chat(ctx):
                     if state['agent'] == agent_id and state['conversation'] == conversation_id:
                         await ctx.render_history(restored)
                         state['activity_token'] = activity_token
-            elif conversation_id and conversation_id not in {row['id'] for row in await runtime.conversations(current, agent_id)}:
+            elif conversation_id and conversation_id not in {row['id'] for row in await runtime.conversations(
+                    current, agent_id, **reading())}:
                 await leave_deleted(renew=False)  # deleted from another browser session
                 return
             await histories(renew=False)

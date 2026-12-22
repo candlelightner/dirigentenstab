@@ -3830,7 +3830,8 @@ async def test_browser_deletes_provider_and_reads_revoked_conversations(browser_
     store.execute("UPDATE agents SET enabled=0 WHERE id='research'")
     async with playwright.async_playwright() as p:
         browser = await p.chromium.launch()
-        page = await browser.new_page(ignore_https_errors=True, viewport={'width': width, 'height': height})
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height})
+        page = await context.new_page()
         await login(page, url)
         await open_sidebar(page)
         await page.get_by_label('Sidebar view', exact=True).click()
@@ -3861,6 +3862,27 @@ async def test_browser_deletes_provider_and_reads_revoked_conversations(browser_
         await page.reload()
         await wait_ready(page)
         await page.get_by_text('Remember the haystack', exact=True).wait_for()
+
+        # Approvals still arrive while a revoked agent is shown, and a tapped push notification opens its request.
+        main = store.one("SELECT id FROM agents WHERE name='Agents'")['id']
+        store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                      ('ask', main, human, 'Ask', 1, store.seal([])))
+        store.execute('INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) VALUES(?,?,?,?,?,?,?)',
+                      ('ask', 'ask', 'completed', main, 1, 1, store.seal([])))
+        store.execute('INSERT INTO escalation_requests(id,agent_id,conversation_id,run_id,call_id,human_id,command,description,'
+                      'reason,params,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                      ('ask', main, 'ask', 'ask', 'ask', human, 'updateVirtualMachine', 'Rename it', 'Not permitted',
+                       store.seal({}), 'pending', 1, 1))
+        await page.get_by_label('Escalation requests: 1 pending', exact=True).wait_for(state='attached')
+        await playwright.expect(page.get_by_text('Remember the haystack', exact=True)).to_be_visible()
+        tapped = await context.new_page()  # what the service worker opens
+        await tapped.goto(url + '/?approval=Main%20Agent')
+        await tapped.get_by_role('dialog').last.get_by_text(re.compile('^Goal: Rename it')).wait_for()
+        await tapped.close()
+        await page.goto(url + '/?approval=Main%20Agent')  # an installed app reuses its window
+        await page.get_by_role('dialog').last.get_by_text(re.compile('^Goal: Rename it')).wait_for()
+        await page.goto(url)
+        await wait_ready(page)
 
         await open_sidebar(page)
         await page.get_by_role('button', name='Settings', exact=True).click()

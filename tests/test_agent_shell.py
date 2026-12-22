@@ -824,6 +824,9 @@ async def test_withdrawn_secret_or_login_removes_the_container_and_ends_its_view
     assert not (await swept('logins')).removed()
     svc.save_agent_shell_storage(OWNER, False, 5)  # sharing off withdraws every other agent's logins
     assert (await swept('logins')).removed() == [name]
+    svc.save_agent_shell_storage(OWNER, True, 5)
+    svc.store.execute('UPDATE agents SET enabled=0 WHERE id=?', (AGENT,))  # the agent itself was revoked
+    assert (await swept('logins')).removed() == [name]
     for label_, name_ in (('', name), ('logins', 'ws-unknown-agent'), ('logins', 'other-container')):
         assert not (await swept(label_, name_)).removed()
 

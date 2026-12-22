@@ -645,8 +645,8 @@ current compaction settings.
   update times, the sharing flag and the home size; never values). Because a lasting session keeps its environment
   for days, a withdrawal does not wait for the next open: every 30 s the hub checks, over the tunnel's SSH connection,
   what each of its containers still holds (label `dirigentenstab.grants`, one hash per granted secret version, and
-  `logins`), and removes a container that holds a secret that was since revoked, deleted or replaced, or the shared
-  logins after sharing was turned off. Its session ends, open views say so, and the next open creates a fresh container
+  `logins`), and removes a container that holds a secret that was since revoked, deleted or replaced, the shared
+  logins after sharing was turned off, or either of them after the agent itself was revoked. Its session ends, open views say so, and the next open creates a fresh container
   (the home stays). New grants wait for the next open. An agent whose ancestry cannot be verified right now (CloudStack
   unreachable) is checked again at the next pass; a hub that is down checks when it is back. The owner stores the long-lived token of
   `claude setup-token` as `CLAUDE_CODE_OAUTH_TOKEN`; `GH_TOKEN`, `GEMINI_API_KEY` and `OPENAI_API_KEY` work the same way. (2) File logins.
