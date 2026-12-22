@@ -9,6 +9,7 @@ import copy
 import secrets
 import time
 import uuid
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 
@@ -35,6 +36,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import RunUsage, UsageLimits
 
@@ -112,6 +114,27 @@ def tool_rules(*, gpu_requests=False):
             'Never resubmit an uncertain GPU operation before inspecting execution_state/recover_operation.'
         )
     return '\n'.join(parts)
+
+
+class HubStateModel(WrapperModel):
+    """Send changing hub state after the history, so it neither spoils the prompt cache nor gets saved."""
+
+    note = None
+
+    def _noted(self, messages):
+        if not self.note:
+            return messages
+        last = messages[-1]
+        return [*messages[:-1], replace(last, parts=[*last.parts, UserPromptPart(self.note)])]
+
+    async def request(self, messages, model_settings, model_request_parameters):
+        return await self.wrapped.request(self._noted(messages), model_settings, model_request_parameters)
+
+    @asynccontextmanager
+    async def request_stream(self, messages, model_settings, model_request_parameters, run_context=None):
+        async with self.wrapped.request_stream(self._noted(messages), model_settings, model_request_parameters,
+                                               run_context) as stream:
+            yield stream
 
 
 class ConfigurationChanged(Exception):
@@ -981,7 +1004,8 @@ class Runtime:
                 raise ValueError('Selected thinking level is unavailable for this model; refresh its thinking settings')
         timeout = provider_timeout(provider)
         model_settings = {'max_tokens': 8192, 'timeout': timeout, **thinking.model_settings(provider, model_id, level)}
-        model = build_model(provider, model_id, self.service.store, conversation_id)
+        raw_model = build_model(provider, model_id, self.service.store, conversation_id)
+        model = budget['hub_state'] = HubStateModel(raw_model)
         has_stored = bool(conversation_id and self.service.store.one(
             'SELECT 1 FROM conversation_compactions WHERE conversation_id=?', (conversation_id,)))
         if record.get('auto_compact_percent') is not None or record.get('context_window') is not None or has_stored:
@@ -997,7 +1021,7 @@ class Runtime:
             if record.get('auto_compact_percent') is not None:
                 summary_provider, summary_id, same_model = await self._summary_model_spec(identity, record)
                 summary_timeout = provider_timeout(summary_provider)
-                summary_model = (model if same_model else
+                summary_model = (raw_model if same_model else
                                  build_model(summary_provider, summary_id, self.service.store, conversation_id))
 
             async def context_event(event):
@@ -1506,10 +1530,14 @@ class Runtime:
                 + tool_rules(gpu_requests=gpu_requests)
                 + '\nAdministrative environment (informational; tools enforce access):\n'
                 + json.dumps(self.service.redact(context), ensure_ascii=False)
-                + '\nActive conversations for this agent: ' + str(active_count)
-                + '\nSaved execution state: ' + json.dumps(pending_mutations)
-                + '\nExecution recovery: ' + json.dumps(budget.get('state', {}).get('recovery'))
             )
+            recovery = budget.get('state', {}).get('recovery')
+            if active_count > 1 or pending_mutations or recovery:
+                budget['hub_state'].note = (
+                    '[Hub state added by the runtime; not an owner message and not a new task]'
+                    '\nActive conversations for this agent: ' + str(active_count)
+                    + '\nSaved execution state: ' + json.dumps(pending_mutations)
+                    + '\nExecution recovery: ' + json.dumps(recovery))
 
             @agent.instructions
             def _agent_instructions() -> str:

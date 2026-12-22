@@ -979,8 +979,9 @@ async def test_new_message_and_stop_only_interrupt_the_same_conversation(service
 
     async def model(messages, info):
         assert 'delegate' not in [tool.name for tool in info.function_tools]
-        assert 'Active conversations for this agent: 2' in info.instructions
-        latest = [p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart)][-1]
+        note = messages[-1].parts[-1].content
+        assert 'Active conversations for this agent: 2' in note and 'Active conversations' not in info.instructions
+        latest = [p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart) and p.content != note][-1]
         if latest == 'First':
             yield 'Saved progress'
             first_started.set()
@@ -1031,7 +1032,9 @@ async def test_restart_resumes_only_active_work_and_closes_uncertain_calls(servi
                           (service.store.seal(json.loads(ModelMessagesTypeAdapter.dump_json(history))), active['conversation_id']))
 
     async def model(messages, info):
-        assert 'uncertain-action' in info.instructions and 'deployVirtualMachine' in info.instructions
+        note = messages[-1].parts[-1].content
+        assert 'uncertain-action' in note and 'deployVirtualMachine' in note
+        assert 'uncertain-action' not in info.instructions
         assert messages[-1].parts[0].part_kind == 'tool-return'
         assert 'Outcome unknown' in messages[-1].parts[0].content
         entered.set()
@@ -2561,7 +2564,7 @@ async def test_pinned_tool_rules_dynamic_tools_and_running_only_saved_state(serv
     async def model(messages, info):
         nonlocal calls
         calls += 1
-        captured.append((info.instructions, {t.name for t in info.function_tools}))
+        captured.append((info.instructions, {t.name for t in info.function_tools}, str(messages[-1])))
         if calls == 1:
             yield {0: DeltaToolCall(name='execute_api', json_args=json.dumps({'command': 'deployVirtualMachine', 'params': {'name': 'one'}}), tool_call_id='m1')}
         elif calls == 2:
@@ -2577,22 +2580,22 @@ async def test_pinned_tool_rules_dynamic_tools_and_running_only_saved_state(serv
     manager = runtime.Runtime(service)
     first = await manager.chat({'userid': 'human', 'type': 1}, 'parent', None, 'Deploy one')
     assert first['status'] == 'completed'
-    first_instr, tool_names = captured[0]
+    first_instr, tool_names, _ = captured[0]
     assert 'Tool rules.' in first_instr
     assert 'get_skill procedures guide how you work' in first_instr
     assert 'agent shell env' not in first_instr
     assert '{{mcp_hosts}}' in first_instr
     assert 'Agent shell:' in first_instr
     assert 'request_gpu_profiles' not in first_instr
-    env_json = json.loads(first_instr.split('Administrative environment (informational; tools enforce access):\n', 1)[1].split('\nActive conversations', 1)[0])
+    env_json = json.loads(first_instr.split('Administrative environment (informational; tools enforce access):\n', 1)[1])
     assert env_json['tools'] == sorted(tool_names)
     assert 'human_type' not in env_json and 'conversation_id' not in env_json
     # Completed mutation must NOT appear in Saved execution state in the prompt on turn 2.
     second = await manager.chat({'userid': 'human', 'type': 2}, 'parent', first['conversation_id'], 'Follow up')
     assert second['status'] == 'completed'
-    later_instr = captured[-1][0]
-    saved_line = later_instr.split('\nSaved execution state: ', 1)[1].split('\nExecution recovery:', 1)[0]
-    assert json.loads(saved_line) == {}
+    later_instr, _, later_request = captured[-1]
+    # Only this conversation is active and nothing is open, so no hub-state note follows the history.
+    assert 'Saved execution state' not in later_instr + later_request
 
 
 async def test_peer_chat_context_tools_scope_cache_compaction_and_redaction(service, monkeypatch):
@@ -2989,3 +2992,29 @@ async def test_repeated_creation_in_one_run_is_marked_and_executed_once(service,
     for repeat in seen[1:]:
         assert repeat['repeated_result'] is True and repeat['result'] == seen[0]['result']
         assert 'no new VM was created' in repeat['notice'] and 'different name' in repeat['notice']
+
+
+async def test_hub_state_follows_the_history_without_being_saved(service, monkeypatch):
+    seen = []
+
+    async def model(messages, info):
+        seen.append((info.instructions, messages[-1].parts[-1].content, str(messages[:-1])))
+        if len(seen) == 1:
+            yield {0: DeltaToolCall(name='execution_state', json_args='{}', tool_call_id='es')}
+        else:
+            yield 'Done'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                          ('busy', 'parent', 'human', 'Busy', 1, service.store.seal([])))
+    service.store.execute('INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) '
+                          "VALUES('other','busy','running','parent',1,1,?)", (service.store.seal([]),))
+    service.store.execute("UPDATE chat_runs SET status='running' WHERE id='other'")
+    result = await manager.chat({'userid': 'human'}, 'parent', None, 'Look')
+    assert len(seen) == 2
+    for instructions, note, earlier in seen:
+        assert 'Active conversations' not in instructions and 'Active conversations for this agent: 2' in note
+        assert 'Active conversations' not in earlier
+    restored = await manager.restore({'userid': 'human'}, result['conversation_id'])
+    assert 'Active conversations' not in str(restored['messages'])

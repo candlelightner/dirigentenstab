@@ -298,7 +298,10 @@ skill lock-down, plus conditional GPU request clauses) and supplies cache-friend
 environment state (`date_utc`, `app_version`, `agent`, `cloudstack`
 domain/account/`zones`/`quotas` limits, `available_api_count`, dynamic
 `tools`, `skills` metadata, `secret_names`, `owner_ssh_public_key`, active-conversation
-count, pending/uncertain `Saved execution state`, and `Execution recovery`).
+count, pending/uncertain `Saved execution state`, and `Execution recovery`). The last three
+change often, so they follow the history as a runtime note on the latest request (only when other
+conversations are active or something is open; never saved in the history) to keep the provider's
+prompt cache valid.
 A migration upgrades untouched shipped defaults and leaves customized prompts untouched.
 
 Throughout, "owner" means a human root administrator. Domain administrators sign
