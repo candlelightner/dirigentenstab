@@ -316,6 +316,15 @@ account or registration system; roles come solely from CloudStack.
 
 ## Agent configuration and external services
 
+**Configure** splits an agent's settings into the tabs **Model**, **Prompt**,
+**Tools**, **Access**, **GPU** (only where GPU settings apply) and **Advanced**
+(context compaction, shell image); **Platform settings** into **General**,
+**Shells**, **Secrets**, **MCP** and **GPU** (only with a GPU controller). Each
+dialog keeps **Cancel** and **Save** in view at all times, also above the phone's
+virtual keyboard: only the tab content scrolls. One Save stores the settings of
+all tabs, unsaved changes survive switching tabs, and a refused save switches to
+the tab with the faulty field. Links into the settings open the tab concerned.
+
 Keep per-agent model selection and system prompts. A new subgroup initially
 inherits its parent's model/provider configuration, system prompt, and enabled
 provider/MCP selections. The parent can narrow the enabled selections during
@@ -374,6 +383,19 @@ Each of those is refused for a domain administrator and for every agent identity
   `model_request` events of runs attributed to the provider recorded on each
   event (older events without one count for the agent's current provider). No budget or spend is shown: providers carry no
   configured budget.
+- A root administrator can delete a model provider (in **Model providers**) or an
+  MCP server (in an agent's **MCP tools**). Deletion is refused, naming the
+  agents, while an enabled agent uses it directly: as its model or compaction
+  provider, or with tools selected for an MCP server it has enabled. Allowances
+  and leftover assignments do not block it. The confirmation names them, and
+  deletion removes them together with the stored key, headers or token; a
+  summary model using the provider is switched off. Runs that could use a deleted
+  server are interrupted and resume without it. Deletion is audited.
+- Revoking an agent disables it and deletes its CloudStack keys, but keeps its
+  conversations. The human who owns them can still open, search and export them,
+  read-only (no sending, retry, rename, pin, compaction or deletion), through the
+  sidebar view **Revoked** and message search, under the same CloudStack domain
+  check as before. Nothing restores the agent or its credentials.
 - Per-agent configuration selects from the central catalog and enables or
   disables access. Parent agents cannot grant external-service access they do
   not themselves have.
@@ -407,7 +429,7 @@ Each of those is refused for a domain administrator and for every agent identity
   identity; no new permission system exists. The endpoint bypasses browser
   sessions and cookies and accepts only `Authorization: Bearer dsk_...`; unknown
   or revoked keys get 401 and revocation is immediate. A per-agent key (created
-  in **Configure → MCP export** by a human who may operate that agent) acts as
+  in **Configure → Tools → MCP export** by a human who may operate that agent) acts as
   that agent, or at `/mcp/<agent_id>` as one of its descendants; a global key
   (Platform settings, root administrator) acts as Global Admin, or at
   `/mcp/<agent_id>` as any agent. Agent-shell containers use a sealed per-agent `shell` key
@@ -664,7 +686,7 @@ current compaction settings.
   agent tools `get_shell_image` and `set_shell_image` act on the agent itself or a descendant (Global Admin: any):
   `set_shell_image` takes the desired final list per field; approval-free fields and all removals apply at once, and
   new approval-needing entries create exactly one escalation request showing the rendered steps; approval merges them
-  into the target's spec, dismissal changes nothing. The owner edits all fields directly in Configure agent -> Shell image
+  into the target's spec, dismissal changes nothing. The owner edits all fields directly in Configure agent -> Advanced -> Shell image
   (no approval; clearing everything inherits again). On terminal open the hub builds
   `dirigentenstab-shell-<agent id>:<hash of Dockerfile and base image id>` on the host (`docker build -` over SSH stdin,
   no context, 15 minute bound enforced both by the hub and by `timeout 900` on the host, bounded error text; progress "Building image…" shows in the terminal status), serialized

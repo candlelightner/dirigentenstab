@@ -1856,7 +1856,7 @@ async def test_sidebar_hides_vms_cloudstack_no_longer_lists_unless_listing_fails
         return []
 
     service.human_call, service.list_skills = human_call, skills
-    result = await service.hierarchy({'type': 1})
+    result = await service.hierarchy({'type': 1, 'userid': 'human'})
     assert sorted(v['id'] for v in result['vms']) == (['alive', 'gone'] if listing_fails else ['alive'])
 
 

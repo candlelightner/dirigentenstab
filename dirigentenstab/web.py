@@ -340,7 +340,7 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
         query = request.query_params
         requested = query.get('agent')
 
-        if requested in agents:
+        if requested in agents or any(row['id'] == requested for row in data.get('revoked', [])):
             try:
                 await ctx.show_agent(requested, close_navigation=False)
             except Exception:

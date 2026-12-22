@@ -10,6 +10,7 @@ from .images import ACCEPT, MAX_IMAGE_BYTES, MEDIA_TYPES, data_url, validate_ima
 from .diagnostics import diagnose
 from .runtime import MAX_MESSAGE, clip_middle, deletion_block, export_conversation, iter_history_items
 from .web_resources import ago
+from .web_agent_dialogs import settings_tab
 from .web_sidebar import agent_label
 
 
@@ -304,9 +305,12 @@ def setup_chat(ctx):
             or has_summary or ctx.trace.default_slot.children
         ))
         has_conv = bool(state['conversation'])
-        blocked = has_conv and deletion_block(service.store, state['conversation'])
-        ctx.delete_button.set_visibility(has_conv)
-        for button in (ctx.rename_button, ctx.pin_button, ctx.export_md_button, ctx.export_json_button, ctx.compact_button):
+        writable = has_conv and not state.get('revoked')
+        blocked = writable and deletion_block(service.store, state['conversation'])
+        ctx.delete_button.set_visibility(writable)
+        for button in (ctx.rename_button, ctx.pin_button, ctx.compact_button):
+            button.set_visibility(writable)
+        for button in (ctx.export_md_button, ctx.export_json_button):
             button.set_visibility(has_conv)
         ctx.compact_button.set_enabled(
             has_conv and not state.get('busy') and not state.get('readonly')
@@ -339,7 +343,9 @@ def setup_chat(ctx):
                         ui.element('img').props(f'src="{data_url(item["media_type"], item["data"])}" alt="Image {number}"').classes(
                             'w-8 h-8 object-cover rounded')
         ctx.attachment_row.set_visibility(bool(images))
-        ctx.prompt.props(f'placeholder="{"Read-only log of MCP calls" if readonly else "Give this agent a task"}"')
+        placeholder = ('Agent revoked: read-only' if state.get('revoked') else
+                       'Read-only log of MCP calls' if readonly else 'Give this agent a task')
+        ctx.prompt.props(f'placeholder="{placeholder}"')
     ctx.sync_composer = sync_composer
 
     def render_queue():
@@ -449,12 +455,12 @@ def setup_chat(ctx):
             await ctx.render_history(await runtime.restore(current, conversation_id))
             await histories()
 
-    async def open_settings(target):
+    async def open_settings(target, message=''):
         # Provider credentials and addresses are root-only; everyone else can still pick another provider or model.
         if target == 'provider' and identity.get('type') == 1:
             await ctx.provider_dialog()
         else:
-            await ctx.configure_agent()
+            await ctx.configure_agent(settings_tab(message))
 
     def failure(run):
         with ui.column().classes('w-full min-w-0 gap-1 rounded bg-red-1 text-red-10 p-3').props('role=alert').mark(
@@ -464,9 +470,9 @@ def setup_chat(ctx):
                 if not state.get('readonly') and not state.get('imported'):
                     ui.button('Retry', icon='refresh', on_click=lambda: protect(lambda: retry_run(run['id']))).props(
                         'flat dense no-caps').mark('retry_run')
-                if run['settings']:
+                if run['settings'] and not state.get('revoked'):
                     ui.button('Open settings', icon='tune', on_click=lambda: protect(
-                        lambda: open_settings(run['settings']))).props('flat dense no-caps').mark('open_settings')
+                        lambda: open_settings(run['settings'], run['message']))).props('flat dense no-caps').mark('open_settings')
         return card
 
     def message(kind, content, stamp=None):
@@ -536,10 +542,14 @@ def setup_chat(ctx):
                         ui.label(time.strftime('%d %b %H:%M', time.localtime(run['created']))).classes('text-xs text-stone-500')
                         run_rows(run)
 
+    def reading():
+        # Extra read permission only while a revoked agent's conversations are shown.
+        return {'revoked': True} if state.get('revoked') else {}
+
     async def histories(renew=True):
         current = await actor(renew=renew)
         if state['agent']:
-            rows = await runtime.conversations(current, state['agent'])
+            rows = await runtime.conversations(current, state['agent'], **reading())
             options = {row['id']: (MARKERS[key][0] + ' ' if (key := activity_marker(row, runtime.queued)) else '') + row['title']
                        + (' · Pinned' if row['pinned'] else '') + ' · ' + relative_date(row['activity']) for row in rows}
             state['pinned'] = {row['id'] for row in rows if row['pinned']}
@@ -558,9 +568,13 @@ def setup_chat(ctx):
             ctx.agent_heading.disable()
             ctx.tree.classes('pointer-events-none opacity-50').props('aria-disabled=true')
             try:
-                await render_agent(agent_id, close_navigation=close_navigation)
+                gone = next((row for row in state['data'].get('revoked', []) if row['id'] == agent_id), None)
+                if gone:
+                    await render_revoked(gone, close_navigation=close_navigation)
+                else:
+                    await render_agent(agent_id, close_navigation=close_navigation)
             finally:
-                ctx.agent_heading.set_enabled(bool(state['agent']))
+                ctx.agent_heading.set_enabled(bool(state['agent']) and not state.get('revoked'))
                 ctx.tree.classes(remove='pointer-events-none opacity-50').props(remove='aria-disabled')
     ctx.show_agent = show_agent
 
@@ -593,9 +607,51 @@ def setup_chat(ctx):
         ui.run_javascript('history.replaceState(null, "", ' + json.dumps('?' + urlencode(query)) + ')')
     ctx.sync_url = sync_url
 
+    async def render_revoked(row, *, close_navigation=True):
+        """Read-only conversations of a revoked agent: no agent menu, composer, terminal or new conversation."""
+        nonlocal history_generation
+        current = await actor()
+        await service.authorize(current, row['id'], include_disabled=True)
+        ctx.leave_agent_terminal()
+        ctx.set_console_src()
+        ctx.terminal_pane.set_visibility(False)
+        ctx.conversation_controls.set_visibility(True)
+        ctx.conversation_card.set_visibility(True)
+        state['drafts'][(state['agent'], state['conversation'])] = ctx.prompt.value or ''
+        history_generation += 1
+        state.update(agent=row['id'], conversation=None, current_vm=None, imported=False, readonly=True, revoked=True,
+                     active_operation=None, busy=False, activity_token=None)
+        ctx.prompt.set_value('')
+        ctx.sync_url()
+        ctx.view_toggle.set_visibility(False)
+        ctx.new_button.set_visibility(False)
+        ctx.agent_heading.set_text('Revoked · ' + agent_label(row))  # first, so a phone still shows it
+        ctx.details.clear()
+        ctx.tree.props['selected'] = 'revoked:' + row['id']
+        ctx.tree.update()
+        if close_navigation:
+            ctx.close_drawer()
+        sync_composer()
+        render_queue()
+        reset_run_details()
+        ctx.sync_run_details()
+        ctx.transcript.clear()
+        tool_cards.clear()
+        await histories()
+        remembered = service.store.one('SELECT value FROM platform_settings WHERE name=?',
+                                       (f'last_conversation:{identity["userid"]}:{row["id"]}',))
+        conversation_id = remembered['value'] if remembered else None
+        if conversation_id not in ctx.history_select.options:
+            conversation_id = next(iter(ctx.history_select.options), None)
+        if conversation_id:
+            await ctx.render_history(await runtime.restore(current, conversation_id, revoked=True))
+        ctx.history_select.set_value(state['conversation'])
+
     async def render_agent(agent_id, *, close_navigation=True):
         ctx.leave_agent_terminal()
         ctx.set_console_src()
+        state['revoked'] = False
+        ctx.new_button.set_visibility(True)
         state['current_vm'] = None
         ctx.terminal_pane.set_visibility(False)
         ctx.conversation_controls.set_visibility(True)
@@ -712,7 +768,7 @@ def setup_chat(ctx):
         generation, agent_id = history_generation, state['agent']
         ctx.prompt.disable()
         try:
-            restored = await runtime.restore(await actor(), event.value)
+            restored = await runtime.restore(await actor(), event.value, **reading())
         finally:
             sync_composer()
         if generation != history_generation or agent_id != state['agent'] or client.is_deleted:
@@ -732,7 +788,7 @@ def setup_chat(ctx):
             remember_conversation(restored['id'])
         state['conversation'] = restored['id']
         state['imported'] = bool(restored.get('imported'))
-        state['readonly'] = bool(restored.get('mcp'))
+        state['readonly'] = bool(restored.get('mcp') or state.get('revoked'))
         state['active_operation'] = None
         state['busy'] = False
         state['indicator'] = 'Thinking…'
@@ -859,7 +915,7 @@ def setup_chat(ctx):
     notified = {'runs': None, 'pending': None, 'unread': None}
 
     async def poll_activity():
-        if client.is_deleted or not state['agent'] or state['submitting']:
+        if client.is_deleted or not state['agent'] or state['submitting'] or state.get('revoked'):
             return
         agent_id, conversation_id = state['agent'], state['conversation']
         try:
@@ -974,8 +1030,9 @@ def setup_chat(ctx):
         if not conversation_id:
             return
         ctx.run_details_menu.close()
-        restored = await runtime.restore(await actor(), conversation_id)
-        agent = agents.get(restored['agent_id'])
+        restored = await runtime.restore(await actor(), conversation_id, **reading())
+        agent = agents.get(restored['agent_id']) or next(
+            (row for row in state['data'].get('revoked', []) if row['id'] == restored['agent_id']), None)
         content = export_conversation(restored, fmt=fmt, agent_name=agent_label(agent) if agent else None,
                                       redact_fn=service.redact)
         slug = re.sub(r'[^a-zA-Z0-9._-]+', '-', (restored.get('title') or 'conversation').strip().lower()).strip('.-')[:60]
@@ -1022,7 +1079,8 @@ def setup_chat(ctx):
                         with ui.row().classes('w-full min-w-0 items-center gap-2 no-wrap'):
                             ui.item_label(row['title']).classes('min-w-0 flex-1 truncate')
                             if use_all:
-                                agent = agents.get(row['agent_id'])
+                                agent = agents.get(row['agent_id']) or next(
+                                    (a for a in state['data'].get('revoked', []) if a['id'] == row['agent_id']), None)
                                 ui.item_label(agent_label(agent) if agent else row['agent_id']).props('caption').classes('min-w-0 max-w-[45%] truncate')
                         ui.item_label(row['snippet']).props('caption').classes('ellipsis')
 

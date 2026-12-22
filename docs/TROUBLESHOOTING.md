@@ -40,7 +40,7 @@ Every hub agent run receives three ordered layers:
 
 - Slow local models (e.g. `llama.cpp` on large prompts or reasoning models) may exceed the 60 s default; raise **Request timeout (seconds)** in **Settings → Model providers** (up to 1800 s).
 - Always run **Test tool calling** after changing provider, protocol (`chat` vs. `responses`), or model ID — it verifies a live nonce round-trip through the `probe` tool.
-- If `context_window` is not advertised by `/v1/models`, enter it manually in **Configure → Context compaction** so automatic compaction and the usage meter work accurately.
+- If `context_window` is not advertised by `/v1/models`, enter it manually in **Configure → Advanced → Context compaction** so automatic compaction and the usage meter work accurately.
 
 ## 6. Agent Terminals (lasting sessions)
 

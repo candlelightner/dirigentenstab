@@ -7,6 +7,9 @@ from nicegui import ui
 from .web_resources import build_resources
 
 
+SIDEBAR_VIEWS = ('Agents', 'VMs', 'Workspaces', 'Skills', 'Revoked')
+
+
 def agent_label(agent):
     if agent.get('is_global'):
         return 'Global Admin'
@@ -106,6 +109,10 @@ def hierarchy_nodes(data, mode='Agents', show_aliases=False, show_all_domains=Fa
     order(all_nodes)
     all_nodes = global_nodes + all_nodes
 
+    # Revoked agents have no place in the domain tree any more: listed last, only when asked for.
+    revoked = [{'id': 'revoked:' + row['id'], 'label': agent_label(row) + ' (revoked)', 'icon': 'block',
+                'children': []} for row in data.get('revoked', [])] if 'Revoked' in selected else []
+
     if 'Agents' not in selected:
         def prune_and_mark(node):
             valid_children = []
@@ -131,9 +138,9 @@ def hierarchy_nodes(data, mode='Agents', show_aliases=False, show_all_domains=Fa
             p, has_resource = prune_and_mark(n)
             if has_resource:
                 pruned.append(p)
-        return pruned
+        return pruned + revoked
 
-    return all_nodes
+    return all_nodes + revoked
 
 
 def mark_attention(nodes, attention):
@@ -160,7 +167,7 @@ def build_sidebar(ctx):
             f'if (innerWidth < 900) runMethod({ctx.drawer.id}, "hide", [])')
         with ui.column().classes('h-full w-full no-wrap p-3 gap-3'):
             with ui.row().classes('w-full items-center no-wrap'):
-                ctx.sidebar_select = ui.select(['Agents', 'VMs', 'Workspaces', 'Skills'], multiple=True, value=['Agents']).props(
+                ctx.sidebar_select = ui.select(list(SIDEBAR_VIEWS), multiple=True, value=['Agents']).props(
                     'dense options-dense aria-label="Sidebar view"').classes('sidebar-view-select text-base font-semibold min-w-[140px] max-w-[180px]').mark('sidebar_view_select')
                 ctx.sidebar_select.disable()
                 ui.space()
@@ -327,16 +334,16 @@ def setup_sidebar(ctx):
 
     async def select_node(event):
         value = event.value
-        if not value and (event.previous_value or '').startswith('agent:'):
+        if not value and (event.previous_value or '').startswith(('agent:', 'revoked:')):
             # Quasar unselects a re-clicked node: keep the agent highlighted and treat it as a re-selection.
             value = ctx.tree.props['selected'] = event.previous_value
             ctx.tree.update()
         if ctx.selection_lock.locked() or not value:
             return
-        if 'Agents' not in (ctx.sidebar_select.value or []) and not value.startswith(('vm:', 'skill:')):
+        if 'Agents' not in (ctx.sidebar_select.value or []) and not value.startswith(('vm:', 'skill:', 'revoked:')):
             return
         kind, identifier = value.split(':', 1)
-        if kind == 'agent':
+        if kind in ('agent', 'revoked'):
             if identifier != state.get('requested_agent', state['agent']) or ctx.terminal_pane.visible:
                 await ctx.show_agent(identifier)
             else:
@@ -413,7 +420,7 @@ def setup_sidebar(ctx):
 
     def select_sidebar_view(e):
         nonlocal last_view
-        val = [x for x in (e.value or []) if x in {'Agents', 'VMs', 'Workspaces', 'Skills'}]
+        val = [x for x in (e.value or []) if x in SIDEBAR_VIEWS]
         if not val:
             ctx.sidebar_select.set_value(last_view)
             return
@@ -454,7 +461,7 @@ def setup_sidebar(ctx):
             settings = json.loads(await ui.run_javascript(
                 f'try {{ return localStorage.getItem({sidebar_key}) }} catch (_) {{ return null }}') or '{}')
             raw_view = settings.get('view')
-            view = ([x for x in raw_view if isinstance(x, str) and x in {'Agents', 'VMs', 'Workspaces', 'Skills'}]
+            view = ([x for x in raw_view if isinstance(x, str) and x in SIDEBAR_VIEWS]
                     if isinstance(raw_view, list) else [])
             if isinstance(settings.get('expanded'), list):
                 saved['expanded'] = [k for k in settings['expanded'] if isinstance(k, str)]

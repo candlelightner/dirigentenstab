@@ -587,7 +587,7 @@ def setup_vm(ctx):
             host = bool(await service.agent_shell_host())
         except ValueError:  # ambiguous tags: the open attempt reports it
             host = True
-        ctx.view_toggle.set_visibility(host and not state.get('current_vm') and bool(state.get('agent')))
+        ctx.view_toggle.set_visibility(host and not state.get('current_vm') and not state.get('revoked') and bool(state.get('agent')))
         if not host and state.get('terminal_agent'):
             leave_agent_terminal()
             ctx.sync_url()
