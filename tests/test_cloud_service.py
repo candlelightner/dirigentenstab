@@ -1,8 +1,8 @@
 import asyncio
 import base64
 import collections
+from datetime import datetime, timezone
 import json
-import os
 import sqlite3
 import time
 from types import SimpleNamespace
@@ -16,6 +16,7 @@ from dirigentenstab.cloud import Cloud, CloudError, redact, validate
 from dirigentenstab.gpu import GPU_COMMANDS, GPU_CONTEXT
 from dirigentenstab.limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT
 from dirigentenstab.service import Service
+from dirigentenstab.signing import sign
 from dirigentenstab.store import Store
 
 
@@ -84,120 +85,128 @@ async def test_invalid_thinking_level_cannot_partially_change_agent_configuratio
     assert await service.agent('parent') == before
 
 
-@pytest.fixture
-def fake_cmk(tmp_path, monkeypatch):
-    executable = tmp_path / 'fake-cmk'
-    observations = tmp_path / 'observations.jsonl'
-    executable.write_text('''#!/usr/bin/env python3
-import configparser,json,os,stat,sys,time
-from pathlib import Path
-path=Path(os.environ['CMK_CONFIG'])
-config=configparser.ConfigParser(interpolation=None)
-config.read(path)
-profile=config['DEFAULT']['profile']
-cache=Path(os.environ['HOME'])/'.cmk/profiles'/(profile+'.cache')
-record={'argv':sys.argv[1:], 'config':str(path), 'mode':stat.S_IMODE(path.stat().st_mode),
-        'directory_mode':stat.S_IMODE(path.parent.stat().st_mode),
-        'home':os.environ['HOME'], 'cache':str(cache), 'descriptor':json.loads(cache.read_text()),
-        'cache_mode':stat.S_IMODE(cache.stat().st_mode),
-        'cache_directory_mode':stat.S_IMODE(cache.parent.stat().st_mode),
-        'cache_home_mode':stat.S_IMODE(cache.parent.parent.stat().st_mode),
-        'credential_present':config[profile]['apikey']=='unit-api-key',
-        'signature_algorithm':config[profile]['signaturealgorithm'],
-        'overrides_removed':not any(k in os.environ for k in ('CMK_API_KEY','CMK_DEBUG','OPENAI_API_KEY',
-                                                            'CLOUDSTACK_SECRET_KEY')), 'pid':os.getpid()}
-with open(os.environ['DS_TEST_OBSERVATIONS'],'a') as log: log.write(json.dumps(record)+'\\n')
-command=sys.argv[1]
-if command=='sync': raise AssertionError('Native requests must not invoke sync')
-elif command=='listApis' or command=='futureNativeOperation' and 'deny=true' in sys.argv:
-    print(json.dumps({'errorresponse':{'errorcode':403,'errortext':'Native account denied unit-api-key'}}));sys.exit(1)
-elif command=='overflow': print('x'*8000000,flush=True);time.sleep(30)
-elif command=='slow': time.sleep(30)
-elif command=='rejected': print('private backend secret',file=sys.stderr);sys.exit(1)
-elif command=='quotaReject':
-    print(json.dumps({'deployvirtualmachineresponse':{'errorcode':535,
-          'errortext':'GPU limit exceeded unit-api-key unit-secret-key '+sys.argv[2].split('=',1)[1]}}))
-    sys.exit(1)
-elif command=='quotaTextReject':
-    print('🙈 Error: (HTTP 535, error code 9999) Maximum gpu limit exceeded unit-api-key '+sys.argv[2].split('=',1)[1])
-    sys.exit(1)
-else: print(json.dumps({'listvirtualmachinesresponse':{'virtualmachine':[], 'arguments':sys.argv[2:]}}))
-''')
-    executable.chmod(0o700)
-    monkeypatch.setenv('DS_TEST_OBSERVATIONS', str(observations))
-    monkeypatch.setenv('CMK_API_KEY', 'must-not-override')
-    monkeypatch.setenv('CMK_DEBUG', 'true')
-    monkeypatch.setenv('OPENAI_API_KEY', 'do-not-inherit')
-    monkeypatch.setenv('CLOUDSTACK_SECRET_KEY', 'do-not-inherit')
-    settings = SimpleNamespace(cmk=str(executable), cloudstack_url='http://cloudstack.invalid/client/api')
-    return Cloud(settings, {'apikey': 'unit-api-key', 'secretkey': 'unit-secret-key'}), observations
+def java_reference_request():
+    return {'command': 'deployVirtualMachine', 'response': 'json', 'name': 'A b+c*~d/e=f&g%\u00e4\u20ac\U0001f648\n"\'()!',
+            'tags[0].key': 'Owner', 'tags[0].value': 'x', 'tags[10].key': 'T', 'id': ''}
 
 
-async def test_subprocess_preserves_literal_arguments_uses_private_tmpfs_and_cleans_credentials(fake_cmk, tmp_path):
-    cloud, observations = fake_cmk
+def test_signature_equals_the_one_cloudstacks_java_code_computes():
+    # The value comes from running the statements of ApiServer.verifyRequest (4.23.0.0) in Java 17.
+    signed = sign(java_reference_request(), {'apikey': 'Test-Key_1', 'secretkey': 'Test-Secret'},
+                  now=datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc))
+    assert signed['expires'] == '2026-12-22T10:10:00Z' and signed['signatureversion'] == '3'
+    assert signed['signature'] == 'xZUptVTICu0aijgOTsOJgPH5XTc='
+
+
+async def test_request_is_a_signed_post_with_literal_values_and_no_secret_in_the_url(cloudstack, tmp_path, caplog):
+    caplog.set_level('DEBUG')
+    cloud = Cloud(cloudstack.settings, cloudstack.credentials)
     marker = tmp_path / 'shell-was-invoked'
-    value = f'$(touch {marker}) | cat /etc/shadow; printf dangerous'
-    result = await cloud.raw('listVirtualMachines', {'name': value, 'listall': True})
-    assert result == {'virtualmachine': [], 'arguments': ['name=' + value, 'listall=true']}
-    assert not marker.exists()
-    records = [json.loads(line) for line in observations.read_text().splitlines()]
-    assert [row['argv'][0] for row in records] == ['listVirtualMachines']
-    assert all(row['credential_present'] and row['overrides_removed'] for row in records)
-    assert all(row['signature_algorithm'] == 'HmacSHA1' for row in records)
-    assert all(row['mode'] == row['cache_mode'] == 0o600 for row in records)
-    assert all(row['directory_mode'] == row['cache_directory_mode'] == row['cache_home_mode'] == 0o700 for row in records)
-    for row in records:
-        assert row['config'].startswith('/dev/shm/ds-cmk-')
-        assert row['home'] == os.path.dirname(row['config'])
-        assert row['descriptor'] == {'api': [{'name': row['argv'][0], 'isasync': False, 'description': '',
-                                              'params': [], 'response': []}]}
-        assert not await asyncio.to_thread(os.path.exists, row['cache'])
-        assert not await asyncio.to_thread(os.path.exists, row['config'])
-    assert 'unit-api-key' not in str([row['argv'] for row in records])
-    with pytest.raises(CloudError, match='rejected') as error:
-        await cloud.raw('rejected')
-    assert 'private backend secret' not in str(error.value)
+    values = {'name': f'$(touch {marker}) | cat; printf ~*+ä€\n&x=1', 'tags[0].key': 'k', 'tags[10].key': 'l',
+              'password': 'guest-password', 'empty': ''}
+    assert await cloud.raw('listVirtualMachines', {**values, 'listall': True, 'page': 2}) == {'success': True}
+    request, = cloudstack.requests
+    assert request.path == '/client/api'
+    assert {**values, 'listall': 'true', 'page': '2'}.items() <= request.values.items()
+    assert 'unit-secret-key' not in str(request.values) and not marker.exists()
+    assert all(secret not in caplog.text for secret in ('unit-api-key', 'unit-secret-key', 'guest-password'))
 
 
-@pytest.mark.parametrize('command,error', [('overflow', CloudError), ('slow', TimeoutError)])
-async def test_subprocess_limit_and_timeout_reap_children(fake_cmk, monkeypatch, command, error):
-    cloud, observations = fake_cmk
+async def test_connections_are_reused_within_bounds_and_cookies_are_not_kept(cloudstack):
+    cloud = Cloud(cloudstack.settings, cloudstack.credentials)
+    for _ in range(3):
+        await cloud.raw('listZones')
+    assert len({request.connection for request in cloudstack.requests}) == 1
+    assert not any('Cookie' in request.headers for request in cloudstack.requests)
+    busy, peak = 0, 0
+
+    def slow(values):
+        nonlocal busy, peak
+        busy += 1
+        peak = max(peak, busy)
+        time.sleep(0.05)
+        busy -= 1
+        return 200, {'listzonesresponse': {}}
+    cloudstack.answer = slow
+    await asyncio.gather(*(cloud.raw('listZones') for _ in range(12)))
+    assert 1 < peak <= 4
+    other = Cloud(cloudstack.settings, cloudstack.credentials)
+    await other.raw('listZones')
+    assert cloudstack.requests[-1].connection not in {request.connection for request in cloudstack.requests[:-1]}
+
+
+@pytest.mark.parametrize('answer', [
+    (None, None), (502, b'<html>Bad gateway</html>'), (403, b'<html>proxy</html>'), (200, b''), (200, b'{"cut'), (200, b'[]'),
+    (302, b''), (503, {'message': 'proxy'}), (530, {'deployvirtualmachineresponse': {'errorcode': 530, 'errortext': 'x'}}),
+])
+async def test_a_lost_or_unclear_answer_is_uncertain_and_never_sent_again(cloudstack, answer):
+    cloud = Cloud(cloudstack.settings, cloudstack.credentials)
+    await cloud.raw('listZones')  # the change then uses a connection that is already open
+    cloudstack.answer = lambda values: answer
+    with pytest.raises(CloudError) as error:
+        await cloud.raw('deployVirtualMachine', {'name': 'vm'})
+    assert not error.value.rejected
+    assert [request.values['command'] for request in cloudstack.requests] == ['listZones', 'deployVirtualMachine']
+
+
+async def test_unreachable_cloudstack_is_an_uncertain_error():
+    cloud = Cloud(SimpleNamespace(cloudstack_url='http://127.0.0.1:9/client/api'), {'apikey': 'unit-api-key', 'secretkey': 's'})
+    with pytest.raises(CloudError, match='could not be reached') as error:
+        await cloud.raw('listZones')
+    assert not error.value.rejected
+
+
+async def test_response_size_is_limited_and_leaves_the_client_usable(cloudstack):
+    cloud = Cloud(cloudstack.settings, cloudstack.credentials)
+    cloudstack.answer = lambda values: (200, b' ' * 5_000_000 + b'{"listapisresponse":{"count":1}}')
+    assert await cloud.raw('listApis') == {'count': 1}  # the API catalogue may be larger
+    with pytest.raises(CloudError, match='size limit') as error:
+        await cloud.raw('listVirtualMachines')
+    assert not error.value.rejected
+    cloudstack.answer = lambda values: (200, {'listzonesresponse': {'count': 2}})
+    assert await cloud.raw('listZones') == {'count': 2}
+
+
+async def test_a_request_without_an_answer_times_out(cloudstack, monkeypatch):
     original_timeout = asyncio.timeout
-    monkeypatch.setattr(cloud_module.asyncio, 'timeout', lambda seconds: original_timeout(0.5))
-    with pytest.raises(error):
-        await asyncio.wait_for(cloud.raw(command), timeout=3)
-    records = [json.loads(line) for line in observations.read_text().splitlines()]
-    assert len(records) == 1
-    for record in records:
-        with pytest.raises(ProcessLookupError):
-            os.kill(record['pid'], 0)
-        assert not await asyncio.to_thread(os.path.exists, record['config'])
+    monkeypatch.setattr(cloud_module.asyncio, 'timeout', lambda seconds: original_timeout(0.2 if seconds == 90 else seconds))
+    cloudstack.answer = lambda values: time.sleep(1) or (200, {'x': {}})
+    with pytest.raises(TimeoutError):
+        await Cloud(cloudstack.settings, cloudstack.credentials).raw('deployVirtualMachine')
+    assert len(cloudstack.requests) == 1
+
+
+async def test_wrong_secret_is_a_definite_rejection(cloudstack):
+    with pytest.raises(CloudError, match='401') as error:
+        await Cloud(cloudstack.settings, {**cloudstack.credentials, 'secretkey': 'other'}).raw('deployVirtualMachine')
+    assert error.value.rejected
 
 
 @pytest.mark.parametrize('denied', [False, True])
-async def test_transport_metadata_denial_cannot_block_or_replace_native_request(fake_cmk, denied):
-    cloud, observations = fake_cmk
+async def test_metadata_denial_cannot_block_or_replace_native_request(cloudstack, denied):
+    def answer(values):
+        if values['command'] == 'listApis' or values['deny'] == 'true':
+            return 403, {'errorresponse': {'errorcode': 403, 'errortext': 'Native account denied unit-api-key'}}
+        return 200, {'futurenativeoperationresponse': {'name': values['name']}}
+    cloudstack.answer = answer
+    cloud = Cloud(cloudstack.settings, cloudstack.credentials)
     params = {'name': 'native caller value', 'deny': denied}
     if denied:
         with pytest.raises(CloudError, match='403') as failure:
             await cloud.execute('futureNativeOperation', params)
         assert failure.value.rejected and 'unit-api-key' not in str(failure.value)
     else:
-        result = await cloud.execute('futureNativeOperation', params)
-        assert result['arguments'] == ['name=native caller value', 'deny=false']
-    records = [json.loads(line) for line in observations.read_text().splitlines()]
-    assert [record['argv'][0] for record in records] == ['listApis', 'futureNativeOperation']
-    assert all(record['credential_present'] and record['overrides_removed'] for record in records)
-    assert [record['descriptor']['api'][0]['name'] for record in records] == ['listApis', 'futureNativeOperation']
-    assert len({record['home'] for record in records}) == 2
+        assert await cloud.execute('futureNativeOperation', params) == {'name': 'native caller value'}
+    assert [request.values['command'] for request in cloudstack.requests] == ['listApis', 'futureNativeOperation']
 
 
-@pytest.mark.parametrize('command', ['quotaReject', 'quotaTextReject'])
-async def test_native_quota_error_is_useful_and_redacts_credentials_and_userdata(fake_cmk, command):
-    cloud, _ = fake_cmk
+async def test_native_quota_error_is_useful_and_redacts_credentials_and_userdata(cloudstack):
+    cloudstack.answer = lambda values: (535, {'deployvirtualmachineresponse': {
+        'uuidList': [], 'errorcode': 535, 'cserrorcode': 4350,
+        'errortext': 'GPU limit exceeded unit-api-key unit-secret-key ' + values['userdata']}})
     userdata = 'private-guest-host-key-material' * 4
-    with pytest.raises(CloudError, match='(?i)gpu limit exceeded') as error:
-        await cloud.raw(command, {'userdata': userdata})
+    with pytest.raises(CloudError, match='GPU limit exceeded') as error:
+        await Cloud(cloudstack.settings, cloudstack.credentials).raw('deployVirtualMachine', {'userdata': userdata})
     assert error.value.rejected
     assert '535' in str(error.value)
     assert all(secret not in str(error.value) for secret in ('unit-api-key', 'unit-secret-key', userdata))
@@ -1847,7 +1856,7 @@ async def test_sidebar_hides_vms_cloudstack_no_longer_lists_unless_listing_fails
         return []
 
     service.human_call, service.list_skills = human_call, skills
-    result = await service.hierarchy({'type': 1})
+    result = await service.hierarchy({'type': 1, 'userid': 'human'})
     assert sorted(v['id'] for v in result['vms']) == (['alive', 'gone'] if listing_fails else ['alive'])
 
 

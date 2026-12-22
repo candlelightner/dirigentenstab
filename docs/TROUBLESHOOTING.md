@@ -23,7 +23,7 @@ Every hub agent run receives three ordered layers:
 
 ## 3. "MCP tunnel unavailable" Checklist
 
-1. **Host designation & ownership:** Verify **Platform settings → Agent shell host** (or tag `dirigentenstab-agent-shell-host`) points to a managed VM owned by `Main Agent` or `Global Admin` with `host_key` recorded.
+1. **Host designation & ownership:** Verify **Platform settings → Shells → Agent shell host** (or tag `dirigentenstab-agent-shell-host`) points to a managed VM owned by `Main Agent` or `Global Admin` with `host_key` recorded.
 2. **sshd drop-in:** On the shell host, confirm `/etc/ssh/sshd_config.d/60-dirigentenstab-shells.conf` contains `GatewayPorts clientspecified`, `sudo sshd -t` passes, and `sudo systemctl reload ssh` ran.
 3. **Listening socket:** Run `sudo ss -ltn 'sport = :3901'` on the shell host — it must listen on `<gateway>:3901` (default `172.30.0.1:3901`), not `127.0.0.1:3901`.
 4. **Firewall (`INPUT` & `DOCKER-USER`):** Ensure `INPUT` accepts `-s 172.30.0.0/24 -d <gateway> -p tcp --dport 3901` **before** dropping container traffic to host addresses, and `DOCKER-USER` blocks RFC1918/CGNAT/link-local for both `172.30.0.0/24` and `172.17.0.0/16` (`docker0`).
@@ -34,10 +34,17 @@ Every hub agent run receives three ordered layers:
 - Never resubmit a GPU deploy/start/stop/scale after a lost response or timeout.
 - Call `execution_state`: for GPU operations it queries the host controller for `gpu_operation_id` and updates completed/failed outcomes automatically.
 - If still unresolved, call `recover_operation(gpu_operation_id)` to resume/bind the saved operation.
-- Only call `recover_operation(gpu_operation_id, abandon=true)` after `listVirtualMachines` proves no usable VM exists; platform admins can also reconcile or resume saved GPU plans in **Platform settings → GPU operation recovery**.
+- Only call `recover_operation(gpu_operation_id, abandon=true)` after `listVirtualMachines` proves no usable VM exists; platform admins can also reconcile or resume saved GPU plans in **Platform settings → GPU → GPU operation recovery**.
 
 ## 5. Local Inference: Timeouts & Tool Calling
 
 - Slow local models (e.g. `llama.cpp` on large prompts or reasoning models) may exceed the 60 s default; raise **Request timeout (seconds)** in **Settings → Model providers** (up to 1800 s).
 - Always run **Test tool calling** after changing provider, protocol (`chat` vs. `responses`), or model ID — it verifies a live nonce round-trip through the `probe` tool.
-- If `context_window` is not advertised by `/v1/models`, enter it manually in **Configure → Context compaction** so automatic compaction and the usage meter work accurately.
+- If `context_window` is not advertised by `/v1/models`, enter it manually in **Configure → Advanced → Context compaction** so automatic compaction and the usage meter work accurately.
+
+## 6. Agent Terminals (lasting sessions)
+
+- **"No lasting session: this shell image is outdated":** the shell host still has an image without zellij, so the tab holds a plain shell. Update the hub first, then **Platform settings → Shells → Re-run setup with Main Agent** (or rebuild `dirigentenstab-shell:latest` from `docker/agent-shell/` at the hub's tag). Each agent's container is recreated from the new image on its next terminal open; homes and logins stay, running programs do not.
+- **A running session disappeared:** it ends when the shell exits, when the container is recreated (new image, changed grants, login sharing, home size, shell key or tunnel URL), at once when a secret or shared login is withdrawn or the agent holding one is revoked (audit `retire-agent-shell`), and when the container, Docker or the shell host restarts. Closing tabs and restarting the hub do not end it.
+- **The session hangs or looks broken:** typing `exit` in the shell ends it. Otherwise, on the shell host, `sudo docker exec -u dev ws-<agent id> pkill zellij` ends the session; the next open starts a new one.
+- **Keys and copying:** zellij takes no key bindings. A lone `Alt+P`, `Alt+_` or `Alt+Esc` arrives after about a second. A lone `Ctrl+\` arrives with the next key (it starts Docker's detach sequence): press it twice to send `SIGQUIT`. Drag copies to the clipboard (needs HTTPS); Shift+drag selects with the browser terminal.

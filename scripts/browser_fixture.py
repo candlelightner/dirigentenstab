@@ -3,6 +3,7 @@
 
 import argparse
 import asyncio
+import base64
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -208,6 +209,31 @@ class FixtureCloud(Cloud):
                    for name in ('createDomain', 'createAccount', 'registerUserKeys')}}
 
 
+async def fixture_shell(process):
+    """An echo shell. Typing fixture:<word> makes it behave like something that happens to a real terminal."""
+    import asyncssh
+    typed = b''
+    while True:
+        try:
+            data = await process.stdin.read(1024)
+        except asyncssh.TerminalSizeChanged:
+            continue
+        if not data:
+            return
+        process.stdout.write(data.replace(b'\x1b[<', b'^[<'))  # show mouse reports instead of running them
+        typed = (typed + data)[-40:]
+        if typed.endswith(b'fixture:exit'):  # the program ends
+            process.exit(0)
+            return
+        if typed.endswith(b'fixture:drop'):  # the connection is lost
+            process.channel.get_connection().abort()
+            return
+        if typed.endswith(b'fixture:copy'):  # zellij copying a selection
+            process.stdout.write(b'\x1b]52;c;' + base64.b64encode('copied-by-zellij ü'.encode()) + b'\x07')
+        if typed.endswith(b'fixture:mouse'):  # zellij asking for the mouse: wheel reports are echoed
+            process.stdout.write(b'\r\nmouse-on\r\n\x1b[?1000h\x1b[?1006h')
+
+
 class FixtureService(Service):
     sftp_root = None
     sftp_server = None
@@ -220,8 +246,13 @@ class FixtureService(Service):
                 def begin_auth(self, username):
                     return False
 
+            async def guest_shell(process):  # reports what the hub asked for, then echoes
+                process.stdout.write(f'vm-shell-ready command={process.command!r}\r\n'.encode())
+                await fixture_shell(process)
+
             self.sftp_server = await asyncssh.create_server(
                 Server, '127.0.0.1', 0, server_host_keys=[asyncssh.generate_private_key('ssh-ed25519')],
+                process_factory=guest_shell, encoding=None,
                 sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=self.sftp_root))
         if operation:
             self.store.audit(identity['userid'], operation, vm_id)
@@ -247,14 +278,7 @@ class FixtureService(Service):
                     process.exit(0)
                     return
                 process.stdout.write(b'agent-shell-ready\r\n')
-                while True:
-                    try:
-                        data = await process.stdin.read(1024)
-                    except asyncssh.TerminalSizeChanged:
-                        continue
-                    if not data:
-                        break
-                    process.stdout.write(data)
+                await fixture_shell(process)
 
             class Server(asyncssh.SSHServer):
                 def begin_auth(self, username):

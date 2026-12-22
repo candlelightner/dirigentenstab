@@ -4,7 +4,32 @@ import time
 
 from nicegui import ui
 
+from . import push
 from .web_resources import build_resources
+
+# Safari only asks for permission during the click itself, before the server hears of it.
+PUSH_CLICK_JS = """value => { window.dsPushPermission = value && window.Notification && window.PushManager
+  ? Notification.requestPermission() : null }"""
+PUSH_ON_JS = """if (!window.PushManager || !navigator.serviceWorker) return {problem: 'unsupported'};
+if (await window.dsPushPermission !== 'granted') return {problem: 'blocked'};
+try {
+  await navigator.serviceWorker.register('/sw.js');
+  const manager = (await navigator.serviceWorker.ready).pushManager;
+  await (await manager.getSubscription())?.unsubscribe();  // another account's, or bound to a replaced hub key
+  return (await manager.subscribe({userVisibleOnly: true, applicationServerKey: %s})).toJSON();
+} catch (e) { return {problem: String(e)} }"""
+PUSH_STATE_JS = """try { const worker = await navigator.serviceWorker?.getRegistration();
+  return (await worker?.pushManager?.getSubscription())?.endpoint || null } catch (_) { return null }"""
+PUSH_OFF_JS = """try { const worker = await navigator.serviceWorker?.getRegistration();
+  await (await worker?.pushManager?.getSubscription())?.unsubscribe() } catch (_) {}"""
+PUSH_PROBLEMS = {
+    'unsupported': 'This browser offers no push notifications here. On iPhone and iPad, first add this page to the '
+                   'Home Screen and open it from there.',
+    'blocked': 'Notifications for this page are blocked. Allow them in the browser or system settings.',
+}
+
+
+SIDEBAR_VIEWS = ('Agents', 'VMs', 'Workspaces', 'Skills', 'Revoked')
 
 
 def agent_label(agent):
@@ -106,6 +131,10 @@ def hierarchy_nodes(data, mode='Agents', show_aliases=False, show_all_domains=Fa
     order(all_nodes)
     all_nodes = global_nodes + all_nodes
 
+    # Revoked agents have no place in the domain tree any more: listed last, only when asked for.
+    revoked = [{'id': 'revoked:' + row['id'], 'label': agent_label(row) + ' (revoked)', 'icon': 'block',
+                'children': []} for row in data.get('revoked', [])] if 'Revoked' in selected else []
+
     if 'Agents' not in selected:
         def prune_and_mark(node):
             valid_children = []
@@ -131,9 +160,9 @@ def hierarchy_nodes(data, mode='Agents', show_aliases=False, show_all_domains=Fa
             p, has_resource = prune_and_mark(n)
             if has_resource:
                 pruned.append(p)
-        return pruned
+        return pruned + revoked
 
-    return all_nodes
+    return all_nodes + revoked
 
 
 def mark_attention(nodes, attention):
@@ -160,7 +189,7 @@ def build_sidebar(ctx):
             f'if (innerWidth < 900) runMethod({ctx.drawer.id}, "hide", [])')
         with ui.column().classes('h-full w-full no-wrap p-3 gap-3'):
             with ui.row().classes('w-full items-center no-wrap'):
-                ctx.sidebar_select = ui.select(['Agents', 'VMs', 'Workspaces', 'Skills'], multiple=True, value=['Agents']).props(
+                ctx.sidebar_select = ui.select(list(SIDEBAR_VIEWS), multiple=True, value=['Agents']).props(
                     'dense options-dense aria-label="Sidebar view"').classes('sidebar-view-select text-base font-semibold min-w-[140px] max-w-[180px]').mark('sidebar_view_select')
                 ctx.sidebar_select.disable()
                 ui.space()
@@ -215,6 +244,12 @@ def build_sidebar(ctx):
                             ui.label('Theme')
                             ctx.theme = ui.toggle(['System', 'Light', 'Dark'], value='System').props('dense no-caps').mark('theme_choice')
                         ctx.notifications = ui.switch('Desktop notifications').mark('desktop_notifications')
+                        ctx.push_device = None
+                        if identity.get('type') == 1:
+                            ctx.push = ui.switch('Push notifications on this device').mark('push_notifications').on(
+                                'update:model-value', js_handler=PUSH_CLICK_JS)
+                            ui.label('When an agent needs your decision, even with the hub closed. iPhone and iPad: first '
+                                     'add this page to the Home Screen.').classes('text-xs text-stone-600 max-w-[260px] px-3')
                         if identity.get('type') == 1:
                             ctx.providers_button = ui.button('Model providers', icon='settings').props('flat no-caps align=left').classes('w-full')
                             ctx.platform_button = ui.button('Platform settings', icon='admin_panel_settings').props('flat no-caps align=left').classes('w-full')
@@ -327,16 +362,16 @@ def setup_sidebar(ctx):
 
     async def select_node(event):
         value = event.value
-        if not value and (event.previous_value or '').startswith('agent:'):
+        if not value and (event.previous_value or '').startswith(('agent:', 'revoked:')):
             # Quasar unselects a re-clicked node: keep the agent highlighted and treat it as a re-selection.
             value = ctx.tree.props['selected'] = event.previous_value
             ctx.tree.update()
         if ctx.selection_lock.locked() or not value:
             return
-        if 'Agents' not in (ctx.sidebar_select.value or []) and not value.startswith(('vm:', 'skill:')):
+        if 'Agents' not in (ctx.sidebar_select.value or []) and not value.startswith(('vm:', 'skill:', 'revoked:')):
             return
         kind, identifier = value.split(':', 1)
-        if kind == 'agent':
+        if kind in ('agent', 'revoked'):
             if identifier != state.get('requested_agent', state['agent']) or ctx.terminal_pane.visible:
                 await ctx.show_agent(identifier)
             else:
@@ -413,7 +448,7 @@ def setup_sidebar(ctx):
 
     def select_sidebar_view(e):
         nonlocal last_view
-        val = [x for x in (e.value or []) if x in {'Agents', 'VMs', 'Workspaces', 'Skills'}]
+        val = [x for x in (e.value or []) if x in SIDEBAR_VIEWS]
         if not val:
             ctx.sidebar_select.set_value(last_view)
             return
@@ -449,12 +484,37 @@ def setup_sidebar(ctx):
         finally:
             ctx.notifications.on_value_change(lambda e: protect(lambda: ctx.set_notifications(e.value)))
 
+    async def set_push(enabled):
+        if not enabled:
+            if ctx.push_device:
+                push.unsubscribe(service, await actor(), ctx.push_device)
+                ctx.push_device = None
+            ui.run_javascript(PUSH_OFF_JS)
+            return
+        try:
+            key = push.b64(push.public_point(push.vapid_key(service.store)))
+            result = await ui.run_javascript(PUSH_ON_JS % json.dumps(key), timeout=120)  # the permission prompt waits
+            if problem := result.get('problem'):
+                raise ValueError(PUSH_PROBLEMS.get(problem, 'The browser could not switch on push notifications: ' + problem))
+            ctx.push_device = await push.subscribe(service, await actor(), result)
+        except Exception:
+            ctx.push.set_value(False)
+            raise
+
+    async def restore_push():
+        try:
+            ctx.push_device = push.subscribed(service, identity, await ui.run_javascript(PUSH_STATE_JS, timeout=10))
+            if ctx.push_device:
+                ctx.push.set_value(True)
+        finally:
+            ctx.push.on_value_change(lambda e: protect(lambda: set_push(e.value)))
+
     async def restore_sidebar():
         try:
             settings = json.loads(await ui.run_javascript(
                 f'try {{ return localStorage.getItem({sidebar_key}) }} catch (_) {{ return null }}') or '{}')
             raw_view = settings.get('view')
-            view = ([x for x in raw_view if isinstance(x, str) and x in {'Agents', 'VMs', 'Workspaces', 'Skills'}]
+            view = ([x for x in raw_view if isinstance(x, str) and x in SIDEBAR_VIEWS]
                     if isinstance(raw_view, list) else [])
             if isinstance(settings.get('expanded'), list):
                 saved['expanded'] = [k for k in settings['expanded'] if isinstance(k, str)]
@@ -492,6 +552,8 @@ def setup_sidebar(ctx):
     ui.timer(0.01, lambda: protect(restore_theme), once=True)
     ui.timer(0.01, lambda: protect(restore_sidebar), once=True)
     ui.timer(0.01, lambda: protect(restore_notifications), once=True)
+    if identity.get('type') == 1:
+        ui.timer(0.01, lambda: protect(restore_push), once=True)
 
     if ctx.providers_button is not None:
         ctx.providers_button.on_click(lambda: protect(lambda: open_dialog(ctx.provider_dialog)))

@@ -160,6 +160,13 @@ account or registration system; roles come solely from CloudStack.
   tasks. A valid human login authorizes submitting instructions; background work
   runs under the agent's own credentials and current native permissions, without
   requiring a live human session. This does not bypass revoked agent authority.
+  Within runs, one answer of CloudStack about the domain tree is reused for up to
+  5 seconds, only for the credentials that asked. It serves the checks before a
+  model step and read-only tools. Every action that can change something, and the
+  checks inside it, asks CloudStack again first, and every change the hub makes
+  discards the answers. Failed answers are never kept. People, approvals and the MCP
+  export always ask directly. The agents' own settings are never reused, so a
+  disabled provider, server or tool still stops the next dispatch.
 - Unfinished work survives an application restart and resumes without requiring
   the owner to press Continue. Explicitly stopped or agent-paused work must not
   be mistaken for work interrupted by a restart.
@@ -287,20 +294,58 @@ account or registration system; roles come solely from CloudStack.
   conversation in the selector carries a compact running, queued, blocked/paused,
   or unread-output marker, and the sidebar tree dots agents with unread or
   blocked/paused conversations. Opening a conversation marks it seen (tracked per
-  human). A run waiting for one of the 4 global run slots shows as Queued.
+  human). A run waiting for one of the global run slots shows as Queued.
+  "Runs at the same time" in **Platform settings → General** (1-32, default 4, effective at once)
+  sets how many runs of all agents may use their model together. Slots are given in
+  the order runs asked. A run keeps its slot across short tool calls, gives it back
+  when a tool takes longer than 2 seconds (guest commands, CloudStack jobs) or its
+  provider fails and it waits to retry, and takes one again before its next model
+  step. Stop, Send now and configuration changes work while it waits. Up to four
+  guest commands per slot run at once.
   The page title carries the unread count, e.g. `(2) Dirigentenstab`. An opt-in
   "Desktop notifications" switch in Settings (stored per browser in
   localStorage, asks for Notification permission when turned on) shows a Web
   Notification, only while the tab is hidden, when a run completes, fails, or
   pauses, or when the pending escalation count grows. It reuses the 1 s activity
   poll; each event notifies once, also across tabs. Clicking it focuses the tab
-  and opens that conversation or the escalation dialog. No service worker or
-  external push service.
+  and opens that conversation or the escalation dialog. While push notifications
+  are on for the device, it leaves escalations to them.
+- Push notifications: a root administrator can switch on "Push notifications on
+  this device" in Settings, per browser, and off again there; permission is
+  requested only by that click. When an agent files an escalation request, each
+  such device of the human who may decide it shows "<agent> needs your decision",
+  also when locked and with the hub closed. The encrypted message contains the
+  agent's displayed name and nothing else: no goal, reason, command, parameters or
+  conversation title. Tapping it opens the approvals with that agent's newest
+  pending request on top, after signing in if the session ended.
+  - Web Push only (VAPID, RFC 8291), with a web app manifest and a service worker
+    that shows and opens notifications and caches nothing. iPhone and iPad offer it
+    only to the hub opened from the Home Screen; Settings says so.
+  - Before sending, CloudStack is asked through Global Admin's identity whether the
+    human is still an enabled root administrator and sees the agent's domain, so it
+    works while no browser session is alive. Signing out does not switch it off;
+    lost authority removes the human's subscriptions, and so does a push service
+    answering that the subscription is gone (404/410) for that device.
+  - Each request is announced at most once per device, also across restarts, never
+    after it was decided and never for requests older than the switch. A push service
+    that is unreachable, overloaded or failing is retried every minute for a day; an
+    unclear outcome is not repeated. Messages expire after an hour, and a newer one
+    for the same agent replaces the older. Sending never delays or fails a run.
+  - At most 10 devices per human; the oldest gives way.
 - Theme: a System (default) / Light / Dark choice in Settings, stored per browser
   in localStorage and applied before first paint (Quasar dark mode; System
   follows the browser's color scheme). The terminal stays black.
 
 ## Agent configuration and external services
+
+**Configure** splits an agent's settings into the tabs **Model**, **Prompt**,
+**Tools**, **Access**, **GPU** (only where GPU settings apply) and **Advanced**
+(context compaction, shell image); **Platform settings** into **General**,
+**Shells**, **Secrets**, **MCP** and **GPU** (only with a GPU controller). Each
+dialog keeps **Cancel** and **Save** in view at all times, also above the phone's
+virtual keyboard: only the tab content scrolls. One Save stores the settings of
+all tabs, unsaved changes survive switching tabs, and a refused save switches to
+the tab with the faulty field. Links into the settings open the tab concerned.
 
 Keep per-agent model selection and system prompts. A new subgroup initially
 inherits its parent's model/provider configuration, system prompt, and enabled
@@ -360,6 +405,19 @@ Each of those is refused for a domain administrator and for every agent identity
   `model_request` events of runs attributed to the provider recorded on each
   event (older events without one count for the agent's current provider). No budget or spend is shown: providers carry no
   configured budget.
+- A root administrator can delete a model provider (in **Model providers**) or an
+  MCP server (in an agent's **MCP tools**). Deletion is refused, naming the
+  agents, while an enabled agent uses it directly: as its model or compaction
+  provider, or with tools selected for an MCP server it has enabled. Allowances
+  and leftover assignments do not block it. The confirmation names them, and
+  deletion removes them together with the stored key, headers or token; a
+  summary model using the provider is switched off. Runs that could use a deleted
+  server are interrupted and resume without it. Deletion is audited.
+- Revoking an agent disables it and deletes its CloudStack keys, but keeps its
+  conversations. The human who owns them can still open, search and export them,
+  read-only (no sending, retry, rename, pin, compaction or deletion), through the
+  sidebar view **Revoked** and message search, under the same CloudStack domain
+  check as before. Nothing restores the agent or its credentials.
 - Per-agent configuration selects from the central catalog and enables or
   disables access. Parent agents cannot grant external-service access they do
   not themselves have.
@@ -393,9 +451,9 @@ Each of those is refused for a domain administrator and for every agent identity
   identity; no new permission system exists. The endpoint bypasses browser
   sessions and cookies and accepts only `Authorization: Bearer dsk_...`; unknown
   or revoked keys get 401 and revocation is immediate. A per-agent key (created
-  in **Configure → MCP export** by a human who may operate that agent) acts as
+  in **Configure → Tools → MCP export** by a human who may operate that agent) acts as
   that agent, or at `/mcp/<agent_id>` as one of its descendants; a global key
-  (Platform settings, root administrator) acts as Global Admin, or at
+  (**Platform settings → MCP**, root administrator) acts as Global Admin, or at
   `/mcp/<agent_id>` as any agent. Agent-shell containers use a sealed per-agent `shell` key
   (see Agent shells); sealed keys (`shell` and `vm:<vm_id>`) act only as their own agent,
   never descendants. Tokens are shown once; only a SHA-256 hash is
@@ -558,7 +616,8 @@ current compaction settings.
   host's managed key and runs fixed `sudo -n docker` commands (never a host shell for the human):
   it ensures container `ws-<agent id>` from image `dirigentenstab-shell:latest` on the
   `dirigentenstab-shells` network (no docker socket, host mounts, privileges or capabilities;
-  home on volume `ws-home-<agent id>`), and execs `bash -l` as user `dev`. The container's
+  home on volume `ws-home-<agent id>`), and execs one fixed command as user `dev` that attaches to the
+  container's lasting terminal session (see Lasting agent terminals). The container's
   environment file (root-only, written over SSH stdin) carries a per-agent export key labelled `shell`
   (minted on first use, revocable like other keys; after revocation the next open mints a new key
   and recreates the container) and the MCP URL, which a login script registers with Claude Code,
@@ -583,7 +642,13 @@ current compaction settings.
   `NAME=value` (names that collide with `DIRIGENTENSTAB_*`, `PATH`, `HOME`, `LD_*`, `LC_*` and similar, and
   values with newlines, are skipped and reported in the terminal status). The container is recreated when the
   set of granted names or a secret's update time changes (label `dirigentenstab.config`, a SHA-256 over names,
-  update times, the sharing flag and the home size; never values). The owner stores the long-lived token of
+  update times, the sharing flag and the home size; never values). Because a lasting session keeps its environment
+  for days, a withdrawal does not wait for the next open: every 30 s the hub checks, over the tunnel's SSH connection,
+  what each of its containers still holds (label `dirigentenstab.grants`, one hash per granted secret version, and
+  `logins`), and removes a container that holds a secret that was since revoked, deleted or replaced, the shared
+  logins after sharing was turned off, or either of them after the agent itself was revoked. Its session ends, open views say so, and the next open creates a fresh container
+  (the home stays). New grants wait for the next open. An agent whose ancestry cannot be verified right now (CloudStack
+  unreachable) is checked again at the next pass; a hub that is down checks when it is back. The owner stores the long-lived token of
   `claude setup-token` as `CLAUDE_CODE_OAUTH_TOKEN`; `GH_TOKEN`, `GEMINI_API_KEY` and `OPENAI_API_KEY` work the same way. (2) File logins.
   Docker volume `ws-logins` is mounted at `~/.logins` in every agent container (Platform settings -> Share
   harness logins across agents, default on; off = no mount). The login script symlinks only credential files
@@ -599,6 +664,31 @@ current compaction settings.
   formatted owned by the remapped uid 1000. On touch or narrow screens a key
   bar (Esc, Tab, Ctrl and Alt that arm for one key on a tap and lock on a double tap until tapped again, arrows, `| ~ / -`) sits above every SSH terminal; modifiers
   are applied by the server to typed characters and key-bar keys (double tap = within 400 ms, measured server-side).
+- Lasting agent terminals: each agent container runs at most one zellij session (pinned official static build,
+  verified by SHA-256 in the image; VM SSH terminals are untouched and stay a plain SSH shell). Opening the Terminal view
+  attaches to it or creates it; closing the tab, losing a connection or restarting the hub only detaches, so programs
+  keep running. It ends when its shell exits (`exit`, even with background jobs, which keep running; the next open starts a new one), when the container is recreated
+  (changed or rebuilt image, changed grants, login sharing or home size, a new shell key or tunnel URL; on the next open,
+  with a notice, or at once for a withdrawal, see above), or when the container or shell host restarts. The hub never
+  stops idle containers. Nothing is serialized or resurrected. zellij only holds the session: locked mode with every key
+  binding removed, no frames, bars or tips, and the programs inside get the keys they would get without it (a lone
+  `Alt+P`, `Alt+_` or `Alt+Esc` is delivered after about a second, because they also start escape sequences). Docker's
+  detach keys are moved from Ctrl+P Ctrl+Q to Ctrl+\ Ctrl+@ Ctrl+^, so only a lone `Ctrl+\` waits for the next key.
+  The image runs in the `C.UTF-8` locale, and containers run with an init that reaps ended sessions.
+  There is one view at a time: opening the terminal in another tab or on another device takes over (earlier clients are
+  detached, so a forgotten phone does not shrink the desktop); the old view says it was opened elsewhere, offers
+  **Reconnect**, drops `view=terminal` from its URL and never takes the session back on its own. Neither does an
+  automatic reconnect or a page reload (a sleeping phone waking up, a restarted hub): while another view is attached they
+  show the same notice. The toggle, **Reconnect**, and following a `?view=terminal` link take over.
+  The mouse wheel and touch swipes scroll zellij's 10000-line scrollback; releasing a drag selection copies it to the
+  clipboard (zellij sends OSC 52, honoured only in agent terminals and only right after a key or pointer action; a
+  program inside can use the same way to copy), and Shift+drag selects with the browser terminal instead. An image from
+  before this feature opens a plain login shell with a one-line hint to rebuild the image (**Re-run setup with <Main
+  Agent>** rebuilds it; each agent gets the new image on its next open).
+- Both terminal kinds (agent and VM SSH): when the connection drops (not when the remote shell exits or the user
+  disconnects) the view reconnects by itself after 1, 2, 4, 8, 16 and then 30 s (8 attempts), and **Reconnect** works at
+  any time; for a VM each reconnect is a new shell. A text-size control sets the terminal font size, remembered in the
+  browser.
 - Images can be pasted (an image file in the clipboard, intercepted only then), dropped or picked with an
   **Upload image** button in the SSH terminal of an agent shell or a VM (not the CloudStack console or Files). The browser
   downscales and uploads over HTTP exactly as in chat and the hub applies the same validation. The hub writes the
@@ -618,7 +708,7 @@ current compaction settings.
   agent tools `get_shell_image` and `set_shell_image` act on the agent itself or a descendant (Global Admin: any):
   `set_shell_image` takes the desired final list per field; approval-free fields and all removals apply at once, and
   new approval-needing entries create exactly one escalation request showing the rendered steps; approval merges them
-  into the target's spec, dismissal changes nothing. The owner edits all fields directly in Configure agent -> Shell image
+  into the target's spec, dismissal changes nothing. The owner edits all fields directly in Configure agent -> Advanced -> Shell image
   (no approval; clearing everything inherits again). On terminal open the hub builds
   `dirigentenstab-shell-<agent id>:<hash of Dockerfile and base image id>` on the host (`docker build -` over SSH stdin,
   no context, 15 minute bound enforced both by the hub and by `timeout 900` on the host, bounded error text; progress "Building image…" shows in the terminal status), serialized
@@ -705,11 +795,34 @@ guest licensing service, or development-workload orchestration to V1.
 ## Platform status
 
 - A host-side watchdog writes a read-only, secret-free `status.json` (hosts,
-  management API, system VMs, capacity, `issues`, owner-only `actions`, and an
+  management API, system VMs, capacity, host `resources`, `issues`, owner-only `actions`, and an
   `updated` timestamp). Compose mounts `/var/lib/dirigentenstab/platform` read-only
   at `/platform`; `PLATFORM_STATUS_FILE` overrides the path. A missing file, invalid
   JSON, or a status older than 300 seconds is "unknown/stale" and never blocks work.
   Create the host directory before `docker compose up` (otherwise Docker creates it as root).
+- Native setup installs the watchdog's service and timer (idempotent; `--existing`
+  only on a host this installer set up natively, otherwise the operator runs its
+  installer), and `dirigentenstab update` keeps an installed one current.
+- The watchdog also reports available memory, swap use and the free space of the
+  VM storage, database and Docker file systems. A value past its limit is listed
+  first in `issues` and makes the status unhealthy. It only observes and warns: it
+  never kills processes, stops VMs or frees memory. Default limits: available
+  memory below a tenth of the host's (at least 2 GB, a quarter on hosts under
+  8 GB; at most 8 GB), swap more than 75% used, free disk space below a tenth of
+  the file system (at most 20 GB). `HOST_MIN_AVAILABLE_MEMORY_MB`,
+  `HOST_MAX_SWAP_USED_PCT` and `HOST_MIN_FREE_DISK_GB` in `.env` override them
+  once the watchdog installer has run again.
+- The hub refuses, before anything is sent, an agent, MCP export or owner-approved
+  request that would take more host memory than the memory limit leaves: deploy
+  (also from a backup or as a VNF appliance) unless `startvm=false`, start of a
+  stopped VM, scale up of a running VM, and revert to a memory snapshot of a
+  stopped VM. The VM's size (offering or custom memory) counts when it is known,
+  as do operations admitted since the last measurement. The message names the
+  available memory, the VM's need and the limit. Only memory refuses; swap and
+  disk space warn. Stop, delete, reads, reboot and reinstall always pass. The
+  refusal applies only when the VM is certain to land on the watchdog's host (every
+  `Up` and `Enabled` host is that one, or the request or VM names it). A missing,
+  invalid or older than 300 seconds status never refuses; the hub logs a warning.
 - The watchdog also flags `cloudstack-agent`/`cloudstack-management` whose JVM runs
   JDK files deleted by an upgrade (unhealthy; they cannot spawn processes, which
   CloudStack reports as insufficient capacity) and restarts them, only while no
@@ -754,7 +867,7 @@ guest licensing service, or development-workload orchestration to V1.
 - Additional human-user product workflows or a separate authentication system.
 - Duplicate CloudStack permission enforcement or a replacement CloudStack dashboard.
 - Direct VM lifecycle buttons in the hub's informational VM list.
-- External notification integrations.
+- External notification integrations other than Web Push for escalation requests.
 - Full GPU passthrough.
 
 Previous audit suggestions, such as conversation archiving or a broad refactor,

@@ -18,7 +18,9 @@ VM file downloads use single-use grants (60 seconds) bound to the browser sessio
 
 Each managed agent account has one encrypted CloudStack API key pair, shared by generic API calls and managed subgroup provisioning. CloudStack's current account, domain and role authorize every infrastructure request. New keys contain no additional per-key allow/deny rules; the application adds no command blacklist, parameter-name blacklist or duplicate infrastructure permission table. Search and description use the same identity's live `listApis` catalogue, including service-offering, account and domain APIs that CloudStack permits.
 
-Native API denials are returned under that same identity. The backend never substitutes a parent, bootstrap or host-controller key to make an agent request succeed. Local transport validation prevents command injection, CloudMonkey `@file` expansion and credential/configuration selectors; these checks protect the application process and do not grant or remove CloudStack APIs. Secrets returned by native APIs are redacted before model history or UI display. Keep each managed account's role and domain appropriate for the resources it should control.
+Runs reuse CloudStack's answer about the domain tree for up to 5 seconds, separately for each credential pair, for model steps and read-only tools. Before an action that can change something the answers are discarded, so its authorization and ancestry are checked against CloudStack's current state. Errors are never reused.
+
+Native API denials are returned under that same identity. The backend never substitutes a parent, bootstrap or host-controller key to make an agent request succeed. Local transport validation prevents command injection, `@file` values and credential selectors; these checks protect the application process and do not grant or remove CloudStack APIs. Secrets returned by native APIs are redacted before model history or UI display. Keep each managed account's role and domain appropriate for the resources it should control.
 
 The managed subordinate-agent feature switch controls creating an application AI-agent entity, its model/instructions and durable provisioning workflow. It does not authorize or deny ordinary CloudStack APIs: native-authorized `createDomain`/`createAccount` remain usable through the runtime tools regardless of that feature switch. Conversation ownership, managed guest SSH enrollment and privileged host-helper policies remain application/host security boundaries.
 
@@ -42,6 +44,8 @@ Managed cloud-init disables password and root SSH and gives the guest's non-root
 
 ## Named secrets
 
+Deleting a model provider or MCP server removes its sealed key, headers or token from the database and its write-ahead log. Backups and pre-upgrade database copies made earlier still contain them; revoke the credential at its issuer if it must stop working. Revoked agents' conversations stay readable only by the human who owns them, under the same CloudStack domain check as before; the agent stays disabled.
+
 The platform administrator sets named secrets (for example `gh` tokens) in Platform settings. They are write-only, Fernet-sealed with the master key, and replaced or deleted but never displayed. Agents see only the names granted to them; grants follow strict ancestor inheritance and an unset selection grants nothing. The hub substitutes `{{secret:NAME}}` at execution time in the `env` of `run_vm_command` and in the content of `write_vm_secret_file` (a mode 600 file on an enrolled VM). The value travels over the guest SSH channel's stdin, never on a command line. Unknown or ungranted names fail closed. Tool results, histories and events are scrubbed of the exact value and its base64 and URL-encoded forms.
 
 Limits: this guards against accidental leaks, not hostile agents. An agent with a shell on the VM can read the value (for example from the environment of its own command or from the written file), and encodings other than those above are not recognized. Values shorter than 8 characters are refused so scrubbing stays reliable.
@@ -55,6 +59,14 @@ Automatic tool discovery lists available tools without granting access. Only exp
 MCP server instructions, model sampling and elicitation are disabled. Tool descriptions and results remain untrusted external data, never an authorization source. A custom per-agent system prompt cannot override backend permission checks. Configured servers receive tool arguments, which may contain private data: review the selected service and its tools before granting access.
 
 Generic external tools may have side effects even when their metadata claims otherwise. Every MCP call therefore uses durable mutation tracking and its tool-call identity. Completed results are reused; ambiguous failures are not automatically replayed and require administrator review. Disabling an endpoint prevents new calls but cannot undo a request already accepted remotely.
+
+## Push notifications
+
+Push notifications are off until a root administrator switches them on for a browser. The hub then sends one HTTPS request per escalation request and device to the push service that browser's vendor runs. The message is encrypted for that browser (RFC 8291) and contains only the agent's displayed name. The push service still learns the hub's address on the internet, the time of each message, its approximate size and an opaque topic per agent, derived with the hub's signing key so that nobody else can recognise the agent. It does not learn `PUBLIC_ORIGIN` or the hub's host name: the contact the VAPID standard asks for is this project's public address, the same for every installation. The name is visible on the lock screen according to the device's own settings, also after signing out of the hub: switch push off on a device you give away.
+
+Endpoint, browser keys and the hub's signing key are sealed with the master key. The endpoint is supplied by the browser and requested by the server, so it is treated as hostile: HTTPS on port 443 only, no credentials in it, no redirects, no proxy, bounded time, and the response body is not read. The host name is resolved once per message, refused if any answer is a private, loopback, link-local, tailnet, multicast or otherwise non-public address, and the connection goes to exactly the checked address while TLS verifies the name.
+
+Only the human whose conversation raised the request is told, after CloudStack confirms through Global Admin's identity that this human is still an enabled root administrator and that the agent's domain exists for them. If CloudStack cannot be asked, nothing is sent. Lost authority deletes all of that human's subscriptions; a 404 or 410 from the push service deletes that device's. The notification itself grants nothing: opening the request and deciding it need a valid session.
 
 ## Operations
 

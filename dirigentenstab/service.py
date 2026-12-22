@@ -24,7 +24,8 @@ from .diagnostics import OperationError
 from .hierarchy import validate_child
 from . import shell_image
 from .shell_tunnel import SHELL_TUNNEL_PORT, ShellTunnel
-from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, check_vm_policy, gpu_count
+from .limits import (APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, RUN_SLOTS, check_host_memory, check_vm_policy, gpu_count,
+                     run_slots)
 from .auth import NATIVE_POLL_SECONDS
 from .gpu import FLAGS, GPU_COMMANDS, GPU_CONTEXT, effective_policy, helper_call, policy_gain, validate_policy
 from .gpu_control import Controller
@@ -58,6 +59,10 @@ def provider_timeout(provider):
 
 
 _CONFIGURING = ContextVar('configuring_agents', default=frozenset())
+# Set for agent runs only: people, approvals and the MCP export always ask CloudStack itself.
+SHARE_DOMAIN_READS = ContextVar('share_domain_reads', default=False)
+DOMAIN_READ_SECONDS = 5
+READ_COMMANDS = ('list', 'get')  # not queryAsyncJobResult: it can report that a domain change is done
 DEFAULT_SUMMARY_PROMPT = 'Summarize the user request into a concise 3-6 word conversation title. Return only the title text without quotes or punctuation.'
 DEFAULT_INSTRUCTIONS = '''\
 ## Role & Method
@@ -142,8 +147,11 @@ class Service:
         self._secrets = set()
         self._terminal_sessions = {}
         self._visible_domains = {}
+        self._domain_reads = {}
         self._escalation_lists = {}
+        self.push_wake = asyncio.Event()
         self.gpu_local = False
+        self.memory_admitted = []  # (time, MB) of VM operations admitted by check_host_memory
         self.gpu_deployment_id = None
         for row in store.all('SELECT credentials FROM agents UNION ALL SELECT credentials FROM legacy_agent_credentials'):
             self._remember(store.open(row['credentials']))
@@ -201,17 +209,59 @@ class Service:
     async def cloud_client(self, agent):
         return self.client(self.store.open(agent['credentials']))
 
+    async def domain_tree(self, cloud):
+        """Every domain this client's credentials can see, by ID. A run shares one answer for a few seconds.
+
+        CloudStack stays the authority: an answer is only reused for the credentials that asked, errors are never
+        kept, and every change starts with forget_domains(), so its checks see the current tree.
+        """
+        async def read():
+            return {d['id']: d for d in (await cloud.raw('listDomains', {'listall': True})).get('domain', []) if d.get('id')}
+
+        if not SHARE_DOMAIN_READS.get():
+            return await read()
+        now = time.monotonic()
+        # Age counts from the question, not the answer. Service.client keeps one client per credential pair.
+        self._domain_reads = {c: kept for c, kept in self._domain_reads.items() if now - kept[0] < DOMAIN_READ_SECONDS}
+        if cloud not in self._domain_reads:
+            task = asyncio.create_task(read())
+            self._domain_reads[cloud] = kept = (now, task)
+
+            def finished(done):
+                if done.cancelled() or done.exception():
+                    if self._domain_reads.get(cloud) is kept:
+                        del self._domain_reads[cloud]
+            task.add_done_callback(finished)
+        # One run that is stopped must not cancel the answer other runs wait for.
+        return await asyncio.shield(self._domain_reads[cloud][1])
+
+    async def visible_domain(self, cloud, domain_id):
+        """The domain as this client's credentials see it, or None."""
+        if SHARE_DOMAIN_READS.get() and (found := (await self.domain_tree(cloud)).get(domain_id)):
+            return found
+        # Also for a domain missing from the tree: it may be new or beyond CloudStack's page limit.
+        result = await cloud.raw('listDomains', {'id': domain_id, 'listall': True})
+        return next((d for d in result.get('domain', []) if d.get('id') == domain_id), None)
+
+    def forget_domains(self):
+        """Call before the checks of a change and after a change; answers still under way are not reused either."""
+        self._domain_reads = {}
+
     async def human_call(self, identity, command, params=None):
         session = self.store.one('SELECT identity FROM sessions WHERE token_hash=? AND expires>?',
                                  (identity['_session'], time.time()))
         if not session:
             raise PermissionError('Session expired')
         private = self.store.open(session['identity'])
-        async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
-            response = await client.post(self.settings.cloudstack_url,
-                                         data={'command': command, 'response': 'json',
-                                               'sessionkey': private['sessionkey'], **(params or {})},
-                                         cookies=private['cookies'])
+        try:
+            async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+                response = await client.post(self.settings.cloudstack_url,
+                                             data={'command': command, 'response': 'json',
+                                                   'sessionkey': private['sessionkey'], **(params or {})},
+                                             cookies=private['cookies'])
+        finally:
+            if not command.startswith(READ_COMMANDS):
+                self.forget_domains()
         try:
             data = response.json()
             value = next(iter(data.values()))
@@ -249,6 +299,22 @@ class Service:
             and (a['id'] != GLOBAL_ADMIN_AGENT or identity['type'] == 1)
         ]
 
+    async def revoked_agents(self, identity, *, domains=None):
+        """Revoked agents whose conversations this human can still read, with the same owner and domain
+        checks as before the revocation. Names only: nothing here touches the agent's credentials."""
+        if identity.get('_agent_id') or identity.get('type') not in {1, 2}:
+            raise PermissionError('A CloudStack administrator account is required')
+        rows = self.store.all('SELECT id,name,domain_id FROM agents WHERE enabled=0 AND EXISTS('
+                              'SELECT 1 FROM conversations WHERE agent_id=agents.id AND human_id=?) ORDER BY name,id',
+                              (identity['userid'],))
+        if not rows:
+            return []
+        if domains is None:
+            domains = (await self.human_call(identity, 'listDomains', {'listall': 'true'})).get('domain', [])
+        visible = {domain['id'] for domain in domains}
+        return [row for row in rows if row['domain_id'] in visible
+                and (row['id'] != GLOBAL_ADMIN_AGENT or identity['type'] == 1)]
+
     async def hierarchy(self, identity):
         if identity['type'] not in {1, 2}:
             raise PermissionError('A CloudStack administrator account is required')
@@ -284,6 +350,7 @@ class Service:
                 'displayname': cs_displays.get(row['id']), 'state': cs_states.get(row['id']), 'workspace': row['id'] in cs_workspaces}
                for row in managed_vms if row['owner_agent'] in visible_agents and (not listed or row['id'] in cs_names)]
         return {'domains': domains, 'agents': agents, 'pending_provisioning': pending,
+                'revoked': await self.revoked_agents(identity, domains=domains),
                 'users': [{k: user.get(k) for k in ('id', 'username', 'domainid', 'account', 'state', 'accounttype')}
                           for user in users if user.get('domainid') in visible],
                 'vms': vms,
@@ -350,19 +417,20 @@ class Service:
             raise PermissionError('Global Admin requires a root administrator')
         if identity.get('_agent_id'):
             actor = await self.agent(identity['_agent_id'])
-            result = await (await self.cloud_client(actor)).raw('listDomains', {'id': agent['domain_id'], 'listall': True})
+            visible = await self.visible_domain(await self.cloud_client(actor), agent['domain_id'])
         else:
             if identity['type'] not in {1, 2}:
                 raise PermissionError('A CloudStack administrator account is required')
             result = await self.human_call(identity, 'listDomains', {'id': agent['domain_id'], 'listall': 'true'})
-        if not any(d['id'] == agent['domain_id'] for d in result.get('domain', [])):
+            visible = any(d['id'] == agent['domain_id'] for d in result.get('domain', []))
+        if not visible:
             raise PermissionError('Agent outside your CloudStack domain')
         return agent
 
     async def context(self, agent):
         cloud = await self.cloud_client(agent)
         try:
-            domains = (await cloud.raw('listDomains', {'listall': True})).get('domain', [])
+            domains = list((await self.domain_tree(cloud)).values())
         except CloudError:
             domains = []
         domain = next((d for d in domains if d['id'] == agent['domain_id']), {'id': agent['domain_id']})
@@ -722,6 +790,8 @@ class Service:
         agent = await self.agent(agent_id)
         cloud = await self.cloud_client(agent)
         try:
+            if not self.gpu_local:  # the GPU helper only dispatches what the hub has already checked
+                await check_host_memory(self, lambda name, args: cloud.raw(name, args), command, params)
             gpu_request = None
             if managed and command not in GPU_COMMANDS | {'createTemplate'}:
                 raise ValueError('Managed enrollment supports VM deployment, private template creation and GPU lifecycle operations')
@@ -772,6 +842,9 @@ class Service:
             self.store.audit(agent_id, command if isinstance(command, str) and len(command) < 100 else 'invalid-api',
                              status='failed')
             raise
+        finally:
+            if not isinstance(command, str) or not command.startswith(READ_COMMANDS):
+                self.forget_domains()
 
     def platform_status(self):
         return platform_status.read(getattr(self.settings, 'platform_status', ''))
@@ -1227,6 +1300,7 @@ class Service:
 
     @asynccontextmanager
     async def configuration_change(self, agent_ids):
+        self.forget_domains()
         runtime = getattr(self, 'runtime', None)
         new_ids = set(agent_ids) - _CONFIGURING.get()
         token = None
@@ -1238,6 +1312,7 @@ class Service:
             token = _CONFIGURING.set(_CONFIGURING.get() | new_ids)
             yield
         finally:
+            self.forget_domains()
             # Resumed tasks must inherit the cleared transition context.
             if token is not None:
                 _CONFIGURING.reset(token)
@@ -1290,10 +1365,10 @@ class Service:
         if metadata['can_edit']:
             if identity.get('_agent_id'):
                 actor = await self.agent(identity['_agent_id'])
-                native = await (await self.cloud_client(actor)).raw('listDomains', {'listall': True})
+                domains = await self.domain_tree(await self.cloud_client(actor))
             else:
                 native = await self.human_call(identity, 'listDomains', {'listall': 'true'})
-            domains = {domain['id']: domain for domain in native.get('domain', [])}
+                domains = {domain['id']: domain for domain in native.get('domain', [])}
             agents = self.store.all('SELECT id,name,domain_id FROM agents WHERE enabled=1')
             managed = {agent['domain_id']: agent for agent in agents}
             for target in agents:
@@ -1476,6 +1551,20 @@ class Service:
                            'ON CONFLICT(name) DO UPDATE SET value=excluded.value', (str(value),))
         self.store.audit(identity['userid'], 'configure-escalation-request-limit')
 
+    def run_slots(self):
+        return run_slots(self.store)
+
+    def save_run_slots(self, identity, value):
+        if identity.get('_agent_id') or identity.get('type') != 1:
+            raise PermissionError('Platform administrator required')
+        if type(value) is not int or not RUN_SLOTS[0] <= value <= RUN_SLOTS[1]:
+            raise ValueError(f'Runs at the same time must be a whole number from {RUN_SLOTS[0]} to {RUN_SLOTS[1]}')
+        self.store.execute("INSERT INTO platform_settings VALUES('run_slots',?) "
+                           'ON CONFLICT(name) DO UPDATE SET value=excluded.value', (str(value),))
+        if runtime := getattr(self, 'runtime', None):
+            runtime.resize_slots(value)
+        self.store.audit(identity['userid'], 'configure-run-slots')
+
     async def escalation_access(self, agent):
         chain = await self.agent_chain(agent)
         selected = bool(agent['escalation_requests_enabled'])
@@ -1555,6 +1644,7 @@ class Service:
                              (request_id, agent_id, conversation_id, run_id, call_id, run['human_id'], command,
                               description, reason, self.store.seal(params), now, now))
                 row = dict(conn.execute('SELECT * FROM escalation_requests WHERE id=?', (request_id,)).fetchone())
+                self.push_wake.set()  # the push task runs once this request is committed
         if (row['command'], row['description'], row['reason'], self.store.open(row['params'])) != (command, description, reason, params):
             raise ValueError('Tool call already requested a different escalation')
         return self._escalation_request(row)
@@ -1695,6 +1785,7 @@ class Service:
             if not metadata:
                 raise PermissionError('Requested native API is unavailable to the approving administrator')
             validate(metadata, params)
+            await check_host_memory(self, lambda name, args: self.human_call(current, name, args), command, params)
         status = 'applying' if approve else 'deferred'
         changed = self.store.execute("UPDATE escalation_requests SET status=?,updated=? WHERE id=? AND status='pending'",
                                      (status, time.time(), request_id))
@@ -1798,6 +1889,13 @@ class Service:
                 except Exception:
                     pass
                 self._terminal_sessions.pop(sid, None)
+
+    def close_agent_terminal_sessions(self, agent_id, reason, keep=None):
+        """End the other hub views of an agent's lasting session (never a VM terminal) and tell each why."""
+        for sid, session in list(self._terminal_sessions.items()):
+            if session is not keep and getattr(session, 'agent', False) and session.vm_id == agent_id:
+                self._terminal_sessions.pop(sid, None)
+                session.end(reason)
 
     def close_all_terminal_sessions(self):
         for sid, session in list(self._terminal_sessions.items()):
@@ -2040,7 +2138,7 @@ class Service:
             raise ValueError('No agent shell host is configured')
         self.store.audit(identity['userid'], 'open-agent-shell', agent_id)
         address, _ = await self.vm_address(await self.agent(record['owner_agent']), host)
-        conn = await self.ssh_connect(address, record)
+        conn = await self.ssh_connect(address, record, keepalive_interval=15, keepalive_count_max=3)  # notice a dead link
         try:
             await self.ensure_agent_shell(conn, agent, progress=progress, created_by=identity['userid'])
             await self.shell_tunnel.follow(host)
@@ -2049,7 +2147,8 @@ class Service:
         except BaseException:
             conn.close()
             raise
-        return conn, f'sudo -n docker exec -it -u dev -w /home/dev ws-{agent_id} bash -l'
+        return conn, (f'sudo -n docker exec -it --detach-keys {shlex.quote(shell_image.DETACH_KEYS)} -u dev -w /home/dev ws-{agent_id} '
+                      f'bash -lc {shlex.quote(shell_image.ATTACH)}')
 
     async def ensure_agent_shell(self, conn, agent, key_id=None, token=None, progress=None, *, created_by=None):
         """Idempotently build the agent's image, create or start its container; the token travels only over SSH stdin.
@@ -2098,7 +2197,8 @@ class Service:
         name, env_file = 'ws-' + agent['id'], f"{SHELL_ENV_DIR}/{agent['id']}.env"
         share, gib = self.shell_share_logins(), self.shell_home_gib()
         secrets, skipped, marks = await self.shell_secrets(agent)
-        config = hashlib.sha256(json.dumps([marks, share, gib, url]).encode()).hexdigest()[:32]  # names and timestamps only
+        # names and timestamps only; '--init' stands for the run options, so containers created without it are recreated
+        config = hashlib.sha256(json.dumps([marks, share, gib, url, '--init']).encode()).hexdigest()[:32]
         inspect_format = '{{.State.Running}} {{index .Config.Labels "dirigentenstab.key"}} {{.Image}} {{index .Config.Labels "dirigentenstab.config"}}'
         found = await docker('inspect', '-f', inspect_format, name)
         state = found.stdout.split() if not found.returncode else None
@@ -2115,6 +2215,8 @@ class Service:
                 await self._prune_shell_images(docker, agent['id'], image)
             return
         if state:
+            if state[0] == 'true':
+                progress('New session: the shell image or its settings changed')
             await docker('rm', '-f', name)
         progress('Preparing home…')
         await self._ensure_shell_home(docker, agent['id'], gib, progress)
@@ -2123,8 +2225,9 @@ class Service:
                                      + ''.join(f'{key}={value}\n' for key, value in secrets.items()))
         slug = re.sub(r'[^a-z0-9]+', '-', agent['name'].lower()).strip('-')[:32] or 'agent'
         created = written if written.returncode else await docker(
-            'run', '-d', '--name', name, '--hostname', slug, '--restart', 'unless-stopped', '--network', SHELL_NETWORK,
+            'run', '-d', '--init', '--name', name, '--hostname', slug, '--restart', 'unless-stopped', '--network', SHELL_NETWORK,
             '--label', 'dirigentenstab.key=' + key_id, '--label', 'dirigentenstab.config=' + config, '--env-file', env_file,
+            '--label', 'dirigentenstab.grants=' + ','.join(shell_image.grants(marks, share)),
             '-v', f"ws-home-{agent['id']}:/home/dev",
             *(['-v', f'{SHELL_LOGINS_VOLUME}:/home/dev/.logins', '-e', 'DIRIGENTENSTAB_SHARED_LOGINS=1'] if share else []),
             image)
@@ -2374,6 +2477,49 @@ class Service:
                 (provider_id, name.strip(), protocol, base_url, encrypted, default_model, extra, timeout_val))
         self.store.audit(identity['userid'], 'configure-provider', provider_id)
         return provider_id
+
+    def agent_names(self, agents):
+        fixed = {APP_ROOT_AGENT: 'Main Agent', GLOBAL_ADMIN_AGENT: 'Global Admin'}
+        return sorted(fixed.get(agent['id'], agent['name']) for agent in agents)
+
+    def _provider_references(self, provider_id):
+        agents = self.store.all('SELECT * FROM agents WHERE enabled=1')
+        using = [a for a in agents if provider_id in (a['provider_id'], a['compaction_provider_id'])]
+        allowed = [a for a in agents if a not in using and a['enabled_providers'] is not None
+                   and provider_id in json.loads(a['enabled_providers'])]
+        return {'using': self.agent_names(using), 'allowed': self.agent_names(allowed),
+                'summary': self.summary_settings()['provider_id'] == provider_id}
+
+    async def provider_references(self, identity, provider_id):
+        """Agents that use a provider directly (they block its deletion) or only have it enabled."""
+        await self.get_provider(identity, provider_id)
+        return self._provider_references(provider_id)
+
+    async def delete_provider(self, identity, provider_id):
+        await self.get_provider(identity, provider_id)
+        async with self._provision_lock:
+            with self.store.connect() as conn:
+                conn.execute('PRAGMA secure_delete=ON')  # the sealed key must not linger in free pages
+                conn.execute('BEGIN IMMEDIATE')
+                references = self._provider_references(provider_id)
+                if references['using']:
+                    raise ValueError('Model provider is still used by: ' + ', '.join(references['using']))
+                # Only revoked agents and provisioning journals can still point here.
+                conn.execute('UPDATE agents SET provider_id=NULL WHERE provider_id=?', (provider_id,))
+                conn.execute("UPDATE agents SET compaction_provider_id=NULL,compaction_model='' "
+                             'WHERE compaction_provider_id=?', (provider_id,))
+                conn.execute('UPDATE provisioning SET provider_id=NULL WHERE provider_id=?', (provider_id,))
+                for row in conn.execute('SELECT id,enabled_providers FROM agents '
+                                        'WHERE enabled_providers IS NOT NULL').fetchall():
+                    conn.execute('UPDATE agents SET enabled_providers=? WHERE id=?', (json.dumps(
+                        [item for item in json.loads(row['enabled_providers']) if item != provider_id]), row['id']))
+                if references['summary']:
+                    conn.execute("UPDATE platform_settings SET value='' "
+                                 "WHERE name IN ('summary_provider_id','summary_model')")
+                conn.execute('DELETE FROM platform_settings WHERE name=?', ('model_catalogue:' + provider_id,))
+                conn.execute('DELETE FROM providers WHERE id=?', (provider_id,))
+            self.store.all('PRAGMA wal_checkpoint(TRUNCATE)')  # nor in the write-ahead log
+        self.store.audit(identity['userid'], 'delete-provider', provider_id)
 
     async def update_agent(self, identity, agent_id, provider_id, model, instructions,
                            *, thinking=None, compaction_provider_id=_UNSET, compaction_model=_UNSET,
@@ -2756,6 +2902,8 @@ class Service:
                                ('Provisioning interrupted; retry using the same parent and name', time.time(), op_id))
             self.store.audit(op['parent_id'] or 'bootstrap', 'create-subgroup', op_id, 'incomplete')
             raise
+        finally:
+            self.forget_domains()
 
     async def bootstrap(self, credentials):
         cloud = self.client(credentials)

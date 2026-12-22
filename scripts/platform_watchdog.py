@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Root-run host watchdog: publish CloudStack platform health and repair one known agent failure.
 
-Read-only data sources: the CloudStack DB (root MySQL socket auth), the management API landing page and
-agent.properties. The only changes it ever makes are fixing the agent's management address (with a
-backup), restarting cloudstack-agent, restarting cloudstack-agent/cloudstack-management only when their JVM
+Read-only data sources: the CloudStack DB (root MySQL socket auth), the management API landing page,
+agent.properties, /proc/meminfo and the free space of the VM storage, database and Docker file systems. Low memory,
+swap or disk space is only reported: nothing is killed, stopped or freed.
+The only changes it ever makes are fixing the agent's management address (with a backup), restarting cloudstack-agent, restarting cloudstack-agent/cloudstack-management only when their JVM
 runs deleted Java files (a JDK upgrade replaced them; the JVM can no longer spawn processes) and only while no
 CloudStack job is running, and raising the nfsd thread count (never above 64), all rate limited. It never
 restarts nfs-server, never unmounts, and never touches VMs, volumes or the database.
@@ -18,6 +19,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -34,6 +36,8 @@ DIRECTORY = Path('/var/lib/dirigentenstab/platform')
 STATUS = DIRECTORY / 'status.json'
 STATE = DIRECTORY / 'state.json'
 PROPERTIES = Path('/etc/cloudstack/agent/agent.properties')
+MEMINFO = Path('/proc/meminfo')
+DOCKER_CONFIG = Path('/etc/docker/daemon.json')
 NOT_UP_SECONDS = 180
 RESTART_INTERVAL = 900
 AGENT_HOST_FIX_INTERVAL = 900
@@ -147,10 +151,76 @@ def stale_jvm(unit):
     return any(JVM_DIRECTORY in line and line.endswith(' (deleted)') for line in lines)
 
 
+def limit(key, default):
+    """An operator's override from .env (installed with the network values), else the default for this host."""
+    return int(CONFIG.get(key) or default)
+
+
+def gib(megabytes):
+    return f'{megabytes / 1024:.1f} GB'
+
+
+def storage_paths():
+    try:
+        match = re.search(r'^local\.storage\.path=(.+)$', PROPERTIES.read_text(), re.M)
+    except OSError:
+        match = None
+    try:
+        docker = json.loads(DOCKER_CONFIG.read_text()).get('data-root')
+    except (OSError, ValueError, AttributeError):
+        docker = None
+    return (('VM storage', match.group(1).strip() if match else '/var/lib/libvirt/images'),
+            ('database', '/var/lib/mysql'), ('Docker', docker or '/var/lib/docker'))
+
+
+def resources():
+    """(memory, swap and free disk space of this machine with their limits, one message per low resource)."""
+    info = {key: int(value.split()[0]) // 1024 for key, _, value in
+            (line.partition(':') for line in MEMINFO.read_text().splitlines())}
+    total = info['MemTotal']
+    # Keep a tenth of the host free, at least 2 GB (a quarter on hosts under 8 GB) and never more than 8 GB.
+    memory = {'available_mb': info['MemAvailable'], 'total_mb': total,
+              'min_available_mb': limit('HOST_MIN_AVAILABLE_MEMORY_MB', max(min(total // 4, 2048), min(total // 10, 8192)))}
+    swap = {'used_mb': info['SwapTotal'] - info['SwapFree'], 'total_mb': info['SwapTotal'],
+            'max_used_pct': limit('HOST_MAX_SWAP_USED_PCT', 75)}
+    disks = {}
+    for name, path in storage_paths():
+        try:
+            device, usage = os.stat(path).st_dev, shutil.disk_usage(path)
+        except OSError:
+            continue
+        if device in disks:  # one file system, reported once
+            disks[device]['name'] += f', {name}'
+            continue
+        size = usage.total // 2**20
+        minimum = CONFIG.get('HOST_MIN_FREE_DISK_GB')
+        disks[device] = {'name': name, 'free_mb': usage.free // 2**20, 'total_mb': size,
+                         'min_free_mb': int(minimum) * 1024 if minimum else min(size // 10, 20480)}
+    low = []
+    if memory['available_mb'] < memory['min_available_mb']:
+        low.append(f"Host memory low: {gib(memory['available_mb'])} available, limit {gib(memory['min_available_mb'])}")
+    if 100 * swap['used_mb'] > swap['max_used_pct'] * swap['total_mb']:
+        low.append(f"Host swap high: {gib(swap['used_mb'])} of {gib(swap['total_mb'])} used, "
+                   f"limit {swap['max_used_pct']}%")
+    low += [f"Disk space low ({d['name']}): {gib(d['free_mb'])} free, limit {gib(d['min_free_mb'])}"
+            for d in disks.values() if d['free_mb'] < d['min_free_mb']]
+    return {'memory': memory, 'swap': swap, 'disks': list(disks.values())}, low
+
+
+def add_resources(status, sample, hosts):
+    """Put the host's resources into the status; the hub refuses new VMs only where they are sure to land here."""
+    usage, low = sample
+    candidates = [h for h in hosts if h['status'] == 'Up' and h['resource_state'] == 'Enabled']
+    status['resources'] = {**usage, 'local_host_ids': [h['id'] for h in hosts if local_host(h)],
+                           'only_local_host': bool(candidates) and all(local_host(h) for h in candidates)}
+    status['issues'] = low + status['issues']  # first: the owner banner shows only a few
+    status['healthy'] = status['healthy'] and not low
+
+
 def collect(query=mysql, reachable=http_ok, jvm_stale=stale_jvm):
     """Read the platform; raises on database failure so callers never act on missing data."""
-    hosts = [{'name': n, 'status': s, 'resource_state': r, 'address': a} for n, s, r, a in query(
-        "SELECT name, status, resource_state, private_ip_address FROM host "
+    hosts = [{'name': n, 'status': s, 'resource_state': r, 'address': a, 'id': i} for n, s, r, a, i in query(
+        "SELECT name, status, resource_state, private_ip_address, uuid FROM host "
         "WHERE type='Routing' AND removed IS NULL")]
     vms = [{'name': n, 'type': t, 'state': s} for n, t, s in query(
         "SELECT name, type, state FROM vm_instance WHERE removed IS NULL AND type IN ("
@@ -335,9 +405,10 @@ def load_state():
         return {}
 
 
-def main(dry_run=False, now=None, collector=collect, restart=systemctl_restart):
+def main(dry_run=False, now=None, collector=collect, restart=systemctl_restart, sampler=resources):
     now = time.time() if now is None else now
     state = load_state()
+    data = None
     try:
         data = collector()
     except (OSError, subprocess.SubprocessError, ValueError) as error:
@@ -352,6 +423,10 @@ def main(dry_run=False, now=None, collector=collect, restart=systemctl_restart):
     else:
         status, state = evaluate(data, state, now)
         steps = plan(data, state, now)
+    try:  # independent of the database: a full disk may be why that one is unreadable
+        add_resources(status, sampler(), data['hosts'] if data else [])
+    except (OSError, ValueError, KeyError, IndexError) as error:
+        print(f'platform-watchdog: resources unreadable: {error}', file=sys.stderr, flush=True)
     if dry_run:
         print(json.dumps({'status': status, 'planned_actions': [{'action': a, 'detail': d} for a, d in steps]},
                          indent=2))

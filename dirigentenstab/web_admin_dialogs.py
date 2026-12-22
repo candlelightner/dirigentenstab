@@ -11,6 +11,7 @@ from .runtime import provider_models, test_provider
 from .diagnostics import diagnose
 from .gpu import describe_plan
 from .health import load_provider_usage, usage_rows
+from .limits import RUN_SLOTS
 from .service import SHELL_HOME_GIB
 from .web_mcp_export import keys_panel
 from .web_resources import ago
@@ -33,6 +34,47 @@ def filter_escalations(rows, *, agent='__all__', command='__all__', age='any', n
         and (command in (None, '__all__') or row['command'] == command)
         and (cutoff == 0 or (current - row['created']) > cutoff)
     ]
+
+
+def settings_card():
+    """A dialog card of fixed height: only the tab panels inside scroll, so Save stays in view."""
+    return ui.card().classes('w-full max-w-xl gap-3 p-3 flex-nowrap').style(
+        'height:calc(var(--viewport-height,100dvh)*.85);overflow:hidden')
+
+
+def tabbed(names, value=None):
+    with ui.tabs().props('dense no-caps').classes('w-full shrink-0') as tabs:
+        for name in names:
+            ui.tab(name).style('min-width:0;padding:0 1px;flex:1 0 auto')
+    panels = {}
+    with ui.tab_panels(tabs, value=value if value in names else names[0]).classes('w-full flex-1 min-h-0 bg-transparent'):
+        for name in names:
+            panels[name] = ui.tab_panel(name).classes('px-0 py-2 gap-4')
+    return tabs, panels
+
+
+async def confirm_delete(kind, name, references, remedy):
+    """True once the owner confirms; while agents still use it, only say which."""
+    with ui.dialog() as dialog, ui.card().classes('w-full max-w-md gap-3'):
+        if references['using']:
+            ui.label(f'{name} is still in use').classes('text-base font-semibold')
+            ui.label('Used by: ' + ', '.join(references['using']) + '. ' + remedy).classes('text-sm break-words')
+            ui.button('Close', on_click=lambda: dialog.submit(False)).props('flat')
+        else:
+            ui.label(f'Delete {kind} {name}?').classes('text-base font-semibold break-words')
+            ui.label('Its stored credential is removed. This cannot be undone.').classes('text-sm')
+            if references['allowed']:
+                ui.label('Also removed from the selection of: ' + ', '.join(references['allowed'])).classes(
+                    'text-sm break-words')
+            if references.get('summary'):
+                ui.label('The summary model is switched off.').classes('text-sm')
+            with ui.row().classes('w-full justify-end gap-2'):
+                ui.button('Cancel', on_click=lambda: dialog.submit(False)).props('flat')
+                ui.button('Delete', color='negative', on_click=lambda: dialog.submit(True)).mark('confirm-delete')
+    confirmed = await dialog
+    if not dialog.is_deleted:
+        dialog.delete()
+    return bool(confirmed)
 
 
 def setup_admin_dialogs(ctx):
@@ -242,10 +284,15 @@ def setup_admin_dialogs(ctx):
             render_escalations()
     ctx.refresh_escalations = refresh_escalations
 
-    async def open_escalations():
+    async def open_escalations(agent_name=None):
+        """The approvals list; a push notification names an agent, whose newest pending request opens on top."""
         await ctx.refresh_escalations(await actor())
         render_escalations()
         escalation_dialog.open()
+        waiting = next((row for row in ctx.escalation_rows if row['status'] == 'pending' and
+                        agent_label(agents.get(row['agent_id'], {'name': row['agent_name']})) == agent_name), None)
+        if waiting:
+            await open_escalation_detail(waiting['id'])
     ctx.open_escalations = open_escalations
 
     async def platform_dialog():
@@ -254,74 +301,82 @@ def setup_admin_dialogs(ctx):
             raise PermissionError('Platform administrator required')
         if ctx.client.is_deleted:
             return
-        with ui.dialog() as dialog, ui.card().classes('w-full max-w-xl'):
-            ui.label('Platform settings').classes('text-xl font-semibold')
-            url = ui.input('CloudStack Dashboard URL', value=service.dashboard_url(current)).classes('w-full')
-            ui.label('Browser-accessible private URL. CloudStack uses its own login; blank hides the link.').classes('text-sm')
-            owner_key = ui.textarea('Owner SSH public key', value=service.owner_ssh_key(current)).classes('w-full')
-            ui.label('Added alongside agent access to compatible new managed VMs.').classes('text-sm')
-            request_limit = ui.number('Open escalation requests per agent', value=service.escalation_request_limit(),
-                                      min=1, step=1, precision=0).classes('w-full')
-            ui.label('Global limit across all conversations. Pending requests and commands being applied count as open.').classes('text-sm')
-            hosts = set(service.agent_shell_hosts())
-            names = {vm['id']: vm.get('displayname') or vm['name'] for vm in ctx.state['data'].get('vms', []) if vm['id'] in hosts}
-            saved = service.store.one("SELECT value FROM platform_settings WHERE name='agent_shell_host'")
-            shell_host = ui.select({'': 'Off', **names}, value=saved['value'] if saved and saved['value'] in names else '',
-                                   label='Agent shell host').classes('w-full').mark('agent-shell-host')
-            ui.label('Managed VM (owned by Global Admin or the root Main Agent) that runs each agent\'s terminal container. '
-                     'A VM tagged dirigentenstab-agent-shell-host also qualifies when this is Off.').classes('text-sm')
-            share_logins = ui.switch('Share harness logins across agents', value=service.shell_share_logins()).mark('shell-share-logins')
-            ui.label('File logins (Codex, Gemini, opencode, gh) live in one volume shared by every agent shell; env-var logins use secrets. '
-                     'Applies when a shell container is next recreated.').classes('text-sm')
-            home_gib = ui.number('Agent shell home size (GiB)', value=service.shell_home_gib(), min=SHELL_HOME_GIB[0],
-                                 max=SHELL_HOME_GIB[1], step=1, precision=0).classes('w-full').mark('shell-home-gib')
-            ui.label('Fixed per agent; a larger value grows homes on their next container recreation, homes never shrink.').classes('text-sm')
-            main = next((a for a in ctx.agents.values() if a.get('is_main')), None)
-            try:
-                resolved = await service.agent_shell_host(fresh=True)
-            except ValueError as exc:
-                resolved = str(exc)
-            if dialog.is_deleted:
-                return
-            if main:
-                async def setup_shell_host():
-                    if not dialog.is_deleted:
-                        dialog.close()
-                    await service.install_agent_shell_skill(await actor())
-                    await ctx.show_agent(main['id'])
-                    await ctx.new_conversation()
-                    ctx.prompt.set_value(SHELL_RERUN_MESSAGE if resolved in hosts else SHELL_SETUP_MESSAGE)
-                    await ctx.send()
-                ui.button(('Re-run setup with ' if resolved in hosts else 'Set up with ') + agent_label(main), on_click=lambda: protect(setup_shell_host)).props(
-                    'outline no-caps').mark('setup-agent-shell-host')
-            if resolved and resolved not in hosts:
-                ui.label(resolved).classes('text-sm text-red-600')
-            ui.separator()
-            ui.label('Secrets').classes('font-semibold')
-            ui.label('Write-only named values injected by the hub into VM commands and files; agents see names only. '
-                     'Granting is per agent in its settings. Setting an existing name replaces its value.').classes('text-sm')
-            secret_name = ui.select(service.secret_names(), label='Secret name', with_input=True,
-                                    new_value_mode='add-unique').classes('w-full').mark('secret-name')
-            secret_value = ui.input('Value (never shown again)', password=True, password_toggle_button=True).classes('w-full').mark('secret-value')
+        with ui.dialog() as dialog, settings_card():
+            ui.label('Platform settings').classes('text-xl font-semibold shrink-0')
+            gpu_recovery = bool(service.settings.gpu_helper_socket)
+            tabs, panels = tabbed(['General', 'Shells', 'Secrets', 'MCP', *(['GPU'] if gpu_recovery else [])])
+            with panels['General']:
+                url = ui.input('CloudStack Dashboard URL', value=service.dashboard_url(current)).classes('w-full')
+                ui.label('Browser-accessible private URL. CloudStack uses its own login; blank hides the link.').classes('text-sm')
+                owner_key = ui.textarea('Owner SSH public key', value=service.owner_ssh_key(current)).classes('w-full')
+                ui.label('Added alongside agent access to compatible new managed VMs.').classes('text-sm')
+                request_limit = ui.number('Open escalation requests per agent', value=service.escalation_request_limit(),
+                                          min=1, step=1, precision=0).classes('w-full')
+                ui.label('Global limit across all conversations. Pending requests and commands being applied count as open.').classes('text-sm')
+                slots = ui.number('Runs at the same time', value=service.run_slots(), min=RUN_SLOTS[0], max=RUN_SLOTS[1],
+                                  step=1, precision=0).classes('w-full').mark('run-slots')
+                ui.label('How many runs of all agents may use their model at once; others queue. A run waiting for a long command '
+                         'does not count. Applies at once.').classes('text-sm')
+            with panels['Shells']:
+                hosts = set(service.agent_shell_hosts())
+                names = {vm['id']: vm.get('displayname') or vm['name'] for vm in ctx.state['data'].get('vms', []) if vm['id'] in hosts}
+                saved = service.store.one("SELECT value FROM platform_settings WHERE name='agent_shell_host'")
+                shell_host = ui.select({'': 'Off', **names}, value=saved['value'] if saved and saved['value'] in names else '',
+                                       label='Agent shell host').classes('w-full').mark('agent-shell-host')
+                ui.label('Managed VM (owned by Global Admin or the root Main Agent) that runs each agent\'s terminal container. '
+                         'A VM tagged dirigentenstab-agent-shell-host also qualifies when this is Off.').classes('text-sm')
+                share_logins = ui.switch('Share harness logins across agents', value=service.shell_share_logins()).mark('shell-share-logins')
+                ui.label('File logins (Codex, Gemini, opencode, gh) live in one volume shared by every agent shell; env-var logins use secrets. '
+                         'Applies when a shell container is next recreated.').classes('text-sm')
+                home_gib = ui.number('Agent shell home size (GiB)', value=service.shell_home_gib(), min=SHELL_HOME_GIB[0],
+                                     max=SHELL_HOME_GIB[1], step=1, precision=0).classes('w-full').mark('shell-home-gib')
+                ui.label('Fixed per agent; a larger value grows homes on their next container recreation, homes never shrink.').classes('text-sm')
+                main = next((a for a in ctx.agents.values() if a.get('is_main')), None)
+                try:
+                    resolved = await service.agent_shell_host(fresh=True)
+                except ValueError as exc:
+                    resolved = str(exc)
+                if dialog.is_deleted:
+                    return
+                if main:
+                    async def setup_shell_host():
+                        if not dialog.is_deleted:
+                            dialog.close()
+                        await service.install_agent_shell_skill(await actor())
+                        await ctx.show_agent(main['id'])
+                        await ctx.new_conversation()
+                        ctx.prompt.set_value(SHELL_RERUN_MESSAGE if resolved in hosts else SHELL_SETUP_MESSAGE)
+                        await ctx.send()
+                    ui.button(('Re-run setup with ' if resolved in hosts else 'Set up with ') + agent_label(main), on_click=lambda: protect(setup_shell_host)).props(
+                        'outline no-caps').mark('setup-agent-shell-host')
+                if resolved and resolved not in hosts:
+                    ui.label(resolved).classes('text-sm text-red-600')
+            with panels['Secrets']:
+                ui.label('Secrets').classes('font-semibold')
+                ui.label('Write-only named values injected by the hub into VM commands and files; agents see names only. '
+                         'Granting is per agent in its settings. Setting an existing name replaces its value.').classes('text-sm')
+                secret_name = ui.select(service.secret_names(), label='Secret name', with_input=True,
+                                        new_value_mode='add-unique').classes('w-full').mark('secret-name')
+                secret_value = ui.input('Value (never shown again)', password=True, password_toggle_button=True).classes('w-full').mark('secret-value')
 
-            async def set_secret():
-                service.save_secret(await actor(), secret_name.value or '', secret_value.value or '')
-                secret_value.set_value('')
-                secret_name.set_options(service.secret_names(), value=secret_name.value)
-                ui.notify('Secret saved.', type='positive')
+                async def set_secret():
+                    service.save_secret(await actor(), secret_name.value or '', secret_value.value or '')
+                    secret_value.set_value('')
+                    secret_name.set_options(service.secret_names(), value=secret_name.value)
+                    ui.notify('Secret saved.', type='positive')
 
-            async def delete_secret():
-                service.delete_secret(await actor(), secret_name.value or '')
-                secret_name.set_options(service.secret_names(), value=None)
-                secret_value.set_value('')
-                ui.notify('Secret deleted.', type='positive')
-            with ui.row().classes('w-full gap-2'):
-                ui.button('Set secret', on_click=lambda: protect(set_secret)).props('outline').mark('set-secret')
-                ui.button('Delete secret', on_click=lambda: protect(delete_secret), color='negative').props('flat').mark('delete-secret')
-            ui.separator()
-            keys_panel(ctx)
-            if service.settings.gpu_helper_socket:
-                with ui.expansion('GPU operation recovery', icon='restore').classes('w-full'):
+                async def delete_secret():
+                    service.delete_secret(await actor(), secret_name.value or '')
+                    secret_name.set_options(service.secret_names(), value=None)
+                    secret_value.set_value('')
+                    ui.notify('Secret deleted.', type='positive')
+                with ui.row().classes('w-full gap-2'):
+                    ui.button('Set secret', on_click=lambda: protect(set_secret)).props('outline').mark('set-secret')
+                    ui.button('Delete secret', on_click=lambda: protect(delete_secret), color='negative').props('flat').mark('delete-secret')
+            with panels['MCP']:
+                keys_panel(ctx)
+            if gpu_recovery:
+                with panels['GPU'], ui.expansion('GPU operation recovery', icon='restore').classes('w-full'):
                     operation = ui.select([], label='GPU operation reference').classes('w-full')
 
                     async def load_operations():
@@ -337,7 +392,6 @@ def setup_admin_dialogs(ctx):
                     ui.button('Load GPU operations', on_click=lambda: protect(load_operations)).props('outline')
                     ui.button('Reconcile GPU operation', on_click=lambda: protect(lambda: recover('reconcile'))).props('outline')
                     ui.button('Resume saved pre-dispatch GPU plan', on_click=lambda: protect(lambda: recover('resume'))).props('outline')
-                ui.separator()
 
             async def save():
                 save_button.disable()
@@ -347,17 +401,31 @@ def setup_admin_dialogs(ctx):
                         return
                     if (type(request_limit.value) not in {int, float} or not math.isfinite(request_limit.value)
                             or request_limit.value < 1 or int(request_limit.value) != request_limit.value):
+                        tabs.set_value('General')
                         raise ValueError('Open escalation requests per agent must be a positive whole number')
-                    await service.save_owner_ssh_key(actor_identity, owner_key.value or '')
-                    if dialog.is_deleted:
-                        return
-                    service.save_escalation_request_limit(actor_identity, int(request_limit.value))
-                    service.save_dashboard_url(actor_identity, url.value or '')
-                    service.save_agent_shell_host(actor_identity, shell_host.value or '')
+                    if type(slots.value) not in {int, float} or slots.value not in range(RUN_SLOTS[0], RUN_SLOTS[1] + 1):
+                        tabs.set_value('General')
+                        raise ValueError(f'Runs at the same time must be a whole number from {RUN_SLOTS[0]} to {RUN_SLOTS[1]}')
                     if (type(home_gib.value) not in {int, float} or not math.isfinite(home_gib.value)
                             or int(home_gib.value) != home_gib.value):
+                        tabs.set_value('Shells')
                         raise ValueError('Agent shell home size must be a whole number of GiB')
-                    service.save_agent_shell_storage(actor_identity, bool(share_logins.value), int(home_gib.value))
+                    try:
+                        await service.save_owner_ssh_key(actor_identity, owner_key.value or '')
+                        if dialog.is_deleted:
+                            return
+                        service.save_escalation_request_limit(actor_identity, int(request_limit.value))
+                        service.save_run_slots(actor_identity, int(slots.value))
+                        service.save_dashboard_url(actor_identity, url.value or '')
+                    except ValueError:
+                        tabs.set_value('General')
+                        raise
+                    try:
+                        service.save_agent_shell_host(actor_identity, shell_host.value or '')
+                        service.save_agent_shell_storage(actor_identity, bool(share_logins.value), int(home_gib.value))
+                    except ValueError:
+                        tabs.set_value('Shells')
+                        raise
                     await ctx.refresh_shell_toggle()
                     value = service.dashboard_url(actor_identity)
                     for link in ctx.dashboard_links:
@@ -369,7 +437,7 @@ def setup_admin_dialogs(ctx):
                 finally:
                     if not dialog.is_deleted:
                         save_button.enable()
-            with ui.row():
+            with ui.row().classes('w-full justify-end shrink-0'):
                 ui.button('Cancel', on_click=dialog.close).props('flat')
                 save_button = ui.button('Save', on_click=lambda: protect(save))
         dialog.on('hide', lambda: safe_delete(dialog))
@@ -518,11 +586,31 @@ def setup_admin_dialogs(ctx):
                         for button in action_buttons:
                             button.enable()
 
+            async def delete():
+                provider_id = existing.value
+                if not provider_id:
+                    raise ValueError('Select a provider first')
+                references = await service.provider_references(await actor(), provider_id)
+                if not await confirm_delete('model provider', providers[provider_id]['name'], references,
+                                            'Choose another model or compaction provider for these agents first.'):
+                    return
+                await service.delete_provider(await actor(), provider_id)
+                if dialog.is_deleted:
+                    return
+                providers.pop(provider_id, None)
+                existing.set_options({'': 'New provider', **{k: p['name'] for k, p in providers.items()}}, value='')
+                summary_provider.set_options(
+                    {'': 'Disabled', **{k: p['name'] for k, p in providers.items()}},
+                    value='' if summary_provider.value == provider_id else summary_provider.value)
+                ui.notify('Model provider deleted.', type='positive')
+
             existing.on_value_change(lambda e: protect(lambda: selected(e)))
             with ui.row().classes('w-full gap-2 flex-wrap'):
                 save_button = ui.button('Save', on_click=lambda: protect(lambda: run_action(save)))
                 discover_button = ui.button('Discover models', on_click=lambda: protect(lambda: run_action(discover))).props('outline')
                 test_button = ui.button('Test tool calling', on_click=lambda: protect(lambda: run_action(test))).props('outline')
+                ui.button('Delete provider', icon='delete', on_click=lambda: protect(delete), color='negative').props(
+                    'flat').bind_visibility_from(existing, 'value', backward=bool).mark('delete-provider')
             action_buttons = (save_button, discover_button, test_button)
             ui.separator().classes('my-1')
             ui.label('Summary model').classes('text-lg font-semibold')

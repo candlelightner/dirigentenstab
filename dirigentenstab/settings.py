@@ -29,7 +29,6 @@ class Settings:
     origin: str
     database: str = '/data/dirigentenstab.db'
     key_file: str = '/run/secrets/master_key'
-    cmk: str = '/usr/local/bin/cmk'
     workspace: str = '/data/transfers'
     session_seconds: int = 3600
     max_output: int = 65536
@@ -57,7 +56,6 @@ class Settings:
         return cls(endpoint(os.environ['CLOUDSTACK_URL']), origin,
                    database=os.getenv('DATABASE', '/data/dirigentenstab.db'),
                    key_file=os.getenv('MASTER_KEY_FILE', '/run/secrets/master_key'),
-                   cmk=os.getenv('CMK_BINARY', '/usr/local/bin/cmk'),
                    workspace=os.getenv('TRANSFER_WORKSPACE', '/data/transfers'),
                    session_seconds=int(os.getenv('SESSION_SECONDS', '3600')),
                    ssh_networks=os.getenv('SSH_NETWORKS', '10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'),

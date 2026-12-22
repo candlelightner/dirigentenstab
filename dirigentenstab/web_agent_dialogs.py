@@ -1,6 +1,7 @@
 import json
 import math
 import time
+from contextlib import contextmanager
 
 import httpx
 from nicegui import ui
@@ -9,9 +10,292 @@ from . import shell_image
 from .diagnostics import diagnose
 from .gpu import FLAG_LABELS, FLAGS, describe_plan
 from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT
+from .web_admin_dialogs import confirm_delete, settings_card, tabbed
 from .web_resources import ago
 from .web_sidebar import agent_label
 from .web_mcp_export import keys_panel
+
+
+def settings_tab(message):
+    """The Configure tab that fixes a failed run, from the failure shown in the chat."""
+    if 'API credentials' in message:
+        return 'Access'
+    return 'Advanced' if 'automatic compaction' in message else 'Model'
+
+
+def _error_tab(message, instructions):
+    """The tab holding the field a refused save complains about."""
+    if 'ompaction' in message or 'Context window' in message:
+        return 'Advanced'
+    if 'MCP' in message:
+        return 'Tools'
+    if any(word in message for word in ('Provider selections', 'Enabled providers', 'ecret', 'scalation', 'SSH')):
+        return 'Access'
+    return 'Prompt' if len(instructions) > 32000 else 'Model'
+
+
+@contextmanager
+def _on_tab(tabs, name):
+    try:
+        yield
+    except (ValueError, PermissionError):
+        tabs.set_value(name)
+        raise
+
+
+async def _access_fields(service, current, agent, options):
+    """Allowances; returns the function that collects the ones this dialog may change."""
+    key_access = await service.owner_ssh_key_access(agent)
+    owner_key_enabled = ui.checkbox('Access owner SSH public key', value=key_access['selected'] and key_access['allowed'])
+    if not key_access['allowed']:
+        owner_key_enabled.disable()
+        ui.label('Disabled by an ancestor. The saved selection is retained.').classes('text-sm text-stone-600')
+    escalation_access = await service.escalation_access(agent)
+    escalation_enabled = ui.checkbox('Request permission escalation', value=escalation_access['selected'] and escalation_access['allowed'])
+    if not escalation_access['allowed']:
+        escalation_enabled.disable()
+        ui.label('Escalation requests disabled by an ancestor. The saved selection is retained.').classes('text-sm text-stone-600')
+    provider_access = await service.provider_configuration(current, agent['id'])
+    enabled_providers = ui.select(options, label='Enabled providers', multiple=True,
+        value=provider_access['selected']).classes('w-full')
+    if provider_access['allowed'] is not None:
+        ui.label('Ancestor access limits currently available providers. Saved selections are retained.').classes('text-sm text-stone-600')
+    secret_access = await service.secret_configuration(current, agent)
+    enabled_secrets = ui.select(secret_access['names'], label='Granted secrets', multiple=True,
+        value=secret_access['selected']).classes('w-full').mark('enabled-secrets')
+    ui.label('Agents see granted secret names only. Ancestor access limits what can be granted.').classes('text-sm text-stone-600')
+
+    def collect():
+        chosen = {'enabled_providers': enabled_providers.value, 'enabled_secrets': enabled_secrets.value}
+        if escalation_access['allowed']:
+            chosen['escalation_requests_enabled'] = escalation_enabled.value
+        if key_access['allowed']:
+            chosen['owner_ssh_key_enabled'] = owner_key_enabled.value
+        return chosen
+
+    return collect
+
+
+async def _shell_image_fields(service, agent):
+    """Shell image editor; returns the function that validates it and, given an identity, saves it."""
+    view = await service.shell_image_view(agent)
+    texts = shell_image.to_text(view['spec'])
+    with ui.expansion('Shell image', icon='terminal').classes('w-full').mark('shell-image'):
+        ui.label({'own': 'Set on this agent.', 'default': 'Default image (nothing added).'}.get(
+            view['source'], f"Inherited from {(view['from'] or {}).get('name')}.")).classes('text-sm').mark('shell-image-source')
+        shell_harnesses = ui.select(list(shell_image.HARNESSES), label='Extra harnesses', multiple=True,
+                                    value=view['spec'].get('harnesses', [])).classes('w-full')
+        shell_fields = {field: ui.textarea(label, value=texts[field]).classes('w-full').props('autogrow').mark('shell-' + field) for field, label in (
+            ('apt', 'apt packages (Ubuntu, one per line)'), ('apt_repos', 'apt repositories: name uri suite comp1,comp2 key_url'),
+            ('npm', 'npm global packages'), ('pip', 'pip packages (installed with pipx)'), ('urls', 'downloads: name https-url sha256 (to /opt/extra)'))}
+        ui.label('Owner edits apply without approval. Clear every field to inherit again. The image rebuilds on the next terminal open.').classes('text-sm text-stone-600')
+        for pending in view['pending']:
+            ui.label('Awaiting approval: ' + pending['description']).classes('text-sm break-words')
+
+    def shell_save(actor_identity=None):
+        spec = shell_image.from_text(shell_harnesses.value, {f: e.value for f, e in shell_fields.items()})
+        if actor_identity and spec != view['spec']:
+            service.save_shell_image(actor_identity, agent['id'], spec)
+
+    return shell_save
+
+
+def _whole_number(value, minimum, label):
+    if type(value) not in {int, float} or not math.isfinite(value) or value < minimum or int(value) != value:
+        raise ValueError(f'{label} must be a whole number ({minimum} or greater)')
+    return int(value)
+
+
+def _gpu_fields(ctx, agent, dialog):
+    """GPU section, filled after the dialog opens; returns its state: still loading, and the save function."""
+    actor, protect, service = ctx.actor, ctx.protect, ctx.service
+
+    def safe_delete(element):
+        if not element.is_deleted:
+            element.delete()
+
+    state = {'loading': True, 'save': None}
+    gpu_box = ui.column().classes('w-full')
+    with gpu_box:
+        ui.label('Loading GPU settings…').classes('text-sm text-stone-600')
+
+    async def load_gpu():
+        try:
+            gpu = await service.gpu_agent_settings(await actor(), agent['id'])
+        except Exception as exc:
+            gpu = None
+            if dialog.is_deleted:
+                return
+            gpu_box.clear()
+            with gpu_box:
+                ui.label(str(diagnose(exc, agent_id=agent['id'], tool='gpu_agent_settings'))).classes('text-sm')
+        state['loading'] = False
+        if not gpu or dialog.is_deleted:
+            return
+        gpu_box.clear()
+        with gpu_box:
+            policy = gpu['policy']
+            gpu_profiles = ui.select(gpu['profiles'], multiple=True, with_input=True, value=policy['profiles'],
+                                     label='Allowed vGPU profiles').props('use-chips').classes('w-full')
+            gpu_max = ui.number('Max vGPUs (-1 = unlimited)', value=policy['max_allocations'], min=-1, precision=0).classes('w-full')
+            labels = {**FLAG_LABELS, 'subgroup_requests': 'Subagents may request GPU capacity' if agent['id'] in {APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT}
+                      else 'This agent and its subagents may request GPU capacity'}
+            gpu_flags = {flag: ui.checkbox(labels[flag], value=policy[flag]) for flag in FLAGS}
+            if gpu['parent']:
+                ui.label(f"Allowed by {gpu['parent']['name']}: {', '.join(gpu['parent']['profiles']) or 'no profiles'}"
+                         f" · max {gpu['parent']['max_allocations']}").classes('text-sm text-stone-600 break-words')
+            ui.label('GPUs owned by this agent').classes('font-semibold')
+            owned_list = ui.column().classes('w-full min-w-0 gap-0')
+            free_device = ui.select(gpu['free'], label='Free GPU').classes('w-full')
+            ui.label('An owned GPU is usable by this agent and its parents, not by its subagents.').classes('text-sm text-stone-600')
+
+            def render_owned():
+                owned_list.clear()
+                with owned_list:
+                    for pool in gpu['owned']:
+                        with ui.row().classes('w-full items-center gap-2 no-wrap'):
+                            ui.label(f"{gpu['profiles'].get(pool['profile'], pool['profile'])} · {pool['uuid']}").classes('text-sm break-all grow')
+                            btn = ui.button('Release').props('flat dense no-caps')
+                            btn.on_click(lambda _, uuid=pool['uuid'], btn=btn: protect(lambda: release(uuid, btn)))
+                    if not gpu['owned']:
+                        ui.label('None').classes('text-sm')
+
+            async def release(uuid, btn):
+                btn.disable()
+                try:
+                    await service.gpu_admin(await actor(), 'release', uuid=uuid)
+                    if dialog.is_deleted or btn.is_deleted:
+                        return
+                    gpu.update(await service.gpu_agent_settings(await actor(), agent['id']))
+                    if dialog.is_deleted or btn.is_deleted:
+                        return
+                    free_device.set_options(gpu['free'], value=None)
+                    render_owned()
+                    ui.notify('GPU released; it is now free and unassigned.', type='positive')
+                finally:
+                    if not btn.is_deleted:
+                        btn.enable()
+            render_owned()
+
+            async def claim():
+                if not free_device.value:
+                    raise ValueError('Select a free GPU')
+                claim_button.disable()
+                try:
+                    await service.gpu_admin(await actor(), 'claim', domain_id=agent['domain_id'], uuid=free_device.value)
+                    if dialog.is_deleted:
+                        return
+                    gpu.update(await service.gpu_agent_settings(await actor(), agent['id']))
+                    if dialog.is_deleted:
+                        return
+                    free_device.set_options(gpu['free'], value=None)
+                    render_owned()
+                    ui.notify('GPU assigned to this agent.', type='positive')
+                finally:
+                    if not dialog.is_deleted:
+                        claim_button.enable()
+            claim_button = ui.button('Assign free GPU to this agent', on_click=lambda: protect(claim)).props('outline')
+            with ui.expansion('Prepare authorized GPU offering', icon='memory').classes('w-full'):
+                offering_profile = ui.select(gpu['profiles'], label='GPU offering profile').classes('w-full')
+                offering_cpus = ui.number('Offering vCPUs', value=1, min=1, precision=0)
+                offering_memory = ui.number('Offering RAM MiB', value=1024, min=512, precision=0)
+                offering_disk = ui.number('Offering root disk GiB', value=20, min=8, precision=0)
+
+                async def offering():
+                    if not offering_profile.value:
+                        raise ValueError('Select a profile first')
+                    cpus = _whole_number(offering_cpus.value, 1, 'Offering vCPUs')
+                    memory = _whole_number(offering_memory.value, 512, 'Offering RAM MiB')
+                    root_disk = _whole_number(offering_disk.value, 8, 'Offering root disk GiB')
+                    offering_button.disable()
+                    try:
+                        result = await service.gpu_admin(await actor(), 'offering', domain_id=agent['domain_id'],
+                                                         profile=offering_profile.value, cpus=cpus,
+                                                         memory=memory, root_disk=root_disk)
+                        if not dialog.is_deleted:
+                            ui.notify('Authorized native GPU offering: ' + result['offering_id'], type='positive')
+                    finally:
+                        if not dialog.is_deleted:
+                            offering_button.enable()
+                offering_button = ui.button('Prepare authorized GPU offering', on_click=lambda: protect(offering)).props('outline')
+
+            async def save_gpu():
+                new = {'profiles': gpu_profiles.value or [], 'max_allocations': _whole_number(gpu_max.value, -1, 'Max vGPUs'),
+                       **{flag: gpu_flags[flag].value for flag in FLAGS}}
+                if new == policy:
+                    return True
+                plan = await service.gpu_policy_plan(await actor(), agent['id'], new)
+                if dialog.is_deleted:
+                    return False
+                if plan['changes']:
+                    with ui.dialog() as confirm_dialog, ui.card().classes('w-full max-w-xl min-w-0'):
+                        ui.label('Widen ancestor GPU policies?').classes('text-lg font-semibold')
+                        for text in describe_plan(plan):
+                            ui.label(text).classes('text-sm break-words')
+                        with ui.row():
+                            ui.button('Widen and save', on_click=lambda: confirm_dialog.submit(True))
+                            ui.button('Cancel', on_click=lambda: confirm_dialog.submit(False)).props('flat')
+                    confirmed = await confirm_dialog
+                    safe_delete(confirm_dialog)
+                    if not confirmed or dialog.is_deleted:
+                        return False
+                await service.gpu_apply_policy(await actor(), plan)
+                return True
+        state['save'] = save_gpu
+
+    ui.timer(0.01, lambda: protect(load_gpu), once=True)
+    return state
+
+
+def _credential_actions(ctx, agent, dialog):
+    actor, protect, service, state = ctx.actor, ctx.protect, ctx.service, ctx.state
+
+    def safe_delete(element):
+        if not element.is_deleted:
+            element.delete()
+
+    async def rotate():
+        await service.rotate_credentials(await actor(), agent['id'])
+        ui.notify('Agent credentials replaced and previous keys revoked.', type='positive')
+
+    async def revoke():
+        with ui.dialog() as confirm_dialog, ui.card():
+            ui.label(f'Revoke access for {agent["name"]}? This disables the agent.')
+            with ui.row():
+                ui.button('Revoke access', on_click=lambda: confirm_dialog.submit(True), color='negative')
+                ui.button('Cancel', on_click=lambda: confirm_dialog.submit(False)).props('flat')
+        confirmed = await confirm_dialog
+        safe_delete(confirm_dialog)
+        if not confirmed:
+            return
+        await service.revoke_agent(await actor(), agent['id'])
+        if not dialog.is_deleted:
+            dialog.close()
+        if state.get('terminal_agent'):
+            ctx.leave_agent_terminal()
+        state.update(agent=None, conversation=None, readonly=False, busy=False, active_operation=None, imported=False)
+        ctx.details_menu.close()
+        ctx.agent_heading.set_text('Select an agent')
+        ctx.agent_heading.disable()
+        ctx.status_label.set_text('Agent access revoked')
+        ctx.sync_run_details()
+        ctx.queue_column.clear()
+        ctx.queue_column.shown = None
+        ctx.queue_column.set_visibility(False)
+        ctx.view_toggle.set_visibility(False)
+        ctx.history_select.set_options({}, value=None)
+        ctx.sync_composer()
+        ctx.sync_url()
+        ctx.transcript.clear()
+        ctx.details.clear()
+        await ctx.refresh()
+
+    ui.label('CloudStack credential access').classes('font-semibold')
+    ui.label('Rotation replaces the API key pair. Revocation disables this agent.').classes(
+        'text-sm text-stone-600')
+    with ui.row().classes('w-full gap-2'):
+        ui.button('Rotate credentials', icon='key', on_click=lambda: protect(rotate)).props('outline')
+        ui.button('Revoke access', icon='block', on_click=lambda: protect(revoke), color='negative').props('flat')
 
 
 def setup_agent_dialogs(ctx):
@@ -368,9 +652,27 @@ def setup_agent_dialogs(ctx):
                     if not dialog.is_deleted and ready == selected.value:
                         assignment_button.enable()
 
+            async def delete_server():
+                server_id = selected.value
+                if not server_id:
+                    raise ValueError('Select an MCP server first')
+                references = await integration.server_references(await actor(), server_id)
+                if not await confirm_delete('MCP server', servers[server_id]['name'], references,
+                                            'Disable the server or clear its tools for these agents first.'):
+                    return
+                await integration.delete_server(await actor(), server_id)
+                if dialog.is_deleted:
+                    return
+                servers.pop(server_id, None)
+                choices.pop(server_id, None)
+                selected.set_options({'': 'New server', **{key: row['name'] for key, row in servers.items()}}, value='')
+                ui.notify('MCP server deleted.', type='positive')
+
             selected.on_value_change(lambda: protect(selection_changed))
             if manage:
                 save_server_button = ui.button('Save server settings', on_click=lambda: protect(save_server)).props('outline')
+                ui.button('Delete server', icon='delete', on_click=lambda: protect(delete_server), color='negative').props(
+                    'flat').bind_visibility_from(selected, 'value', backward=bool).mark('delete-mcp-server')
             refresh_tools = ui.button('Refresh tools', icon='refresh', on_click=lambda: protect(discover)).props('outline')
             assignment_button = ui.button('Save assigned tools', on_click=lambda: protect(save_assignment))
             assignment_button.disable()
@@ -380,7 +682,7 @@ def setup_agent_dialogs(ctx):
         dialog.open()
         await discover()
 
-    async def configure_agent():
+    async def configure_agent(tab='Model'):
         ctx.details_menu.close()
         current = await actor()
         agent = await service.authorize(current, state['agent'])
@@ -389,110 +691,110 @@ def setup_agent_dialogs(ctx):
             return
         options = {p['id']: p['name'] for p in provider_rows}
         default_models = {p['id']: p.get('default_model') for p in provider_rows}
-        with ui.dialog() as dialog, ui.card().classes('w-full max-w-xl gap-4'):
-            ui.label('Configure ' + agent['name']).classes('text-xl font-semibold')
-            key_access = await service.owner_ssh_key_access(agent)
-            owner_key_enabled = ui.checkbox('Access owner SSH public key', value=key_access['selected'] and key_access['allowed'])
-            if not key_access['allowed']:
-                owner_key_enabled.disable()
-                ui.label('Disabled by an ancestor. The saved selection is retained.').classes('text-sm text-stone-600')
-            escalation_access = await service.escalation_access(agent)
-            escalation_enabled = ui.checkbox('Request permission escalation', value=escalation_access['selected'] and escalation_access['allowed'])
-            if not escalation_access['allowed']:
-                escalation_enabled.disable()
-                ui.label('Escalation requests disabled by an ancestor. The saved selection is retained.').classes('text-sm text-stone-600')
-            provider_access = await service.provider_configuration(current, agent['id'])
-            enabled_providers = ui.select(options, label='Enabled providers', multiple=True,
-                value=provider_access['selected']).classes('w-full')
-            if provider_access['allowed'] is not None:
-                ui.label('Ancestor access limits currently available providers. Saved selections are retained.').classes('text-sm text-stone-600')
-            secret_access = await service.secret_configuration(current, agent)
-            enabled_secrets = ui.select(secret_access['names'], label='Granted secrets', multiple=True,
-                value=secret_access['selected']).classes('w-full').mark('enabled-secrets')
-            ui.label('Agents see granted secret names only. Ancestor access limits what can be granted.').classes('text-sm text-stone-600')
-            provider = ui.select(options, label='Model provider', value=agent.get('provider_id')).classes('w-full')
-            original_model = agent.get('model', '')
-            model = ui.select([original_model] if original_model else [], label='Model ID', value=original_model or None,
-                              with_input=True, new_value_mode='add-unique').classes('w-full')
-            model_status = ui.label('').classes('text-sm').props('role=status')
-            thinking_choice = agent.get('thinking', 'default')
-            thinking_generation = 0
-            thinking_options = {'default': 'Model default'}
-            if thinking_choice != 'default':
-                thinking_options[thinking_choice] = f'Saved level: {thinking_choice} (checking support)'
-            thinking = ui.select(thinking_options, value=thinking_choice, label='Thinking level').classes('w-full')
-            thinking.disable()
-            thinking_source = ui.label('Checking model support…').classes('text-sm').props('role=status')
-            ui.label('Active conversations pause while settings change, then resume with the new settings.').classes('text-sm text-stone-600')
-
-            def thinking_changed(event):
-                nonlocal thinking_choice
-                thinking_choice = event.value or 'default'
-
-            async def load_thinking():
-                nonlocal thinking_generation, thinking_choice
-                thinking_generation += 1
-                generation = thinking_generation
-                selected_provider, selected_model = provider.value, (model.value or '').strip()
+        root_owner = current.get('type') == 1 and not current.get('_agent_id')
+        show_gpu = bool(current.get('type') == 1 and service.settings.gpu_helper_socket)
+        with ui.dialog() as dialog, settings_card():
+            ui.label('Configure ' + agent['name']).classes('text-xl font-semibold shrink-0')
+            names = ['Model', 'Prompt', 'Tools', 'Access', *(['GPU'] if show_gpu else []), 'Advanced']
+            tabs, panels = tabbed(names, tab)
+            with panels['Access']:
+                access = await _access_fields(service, current, agent, options)
+                ui.separator()
+                _credential_actions(ctx, agent, dialog)
+            with panels['Tools']:
+                ui.button('MCP tools', icon='extension',
+                          on_click=lambda: protect(lambda: mcp_dialog(agent['id']))).props('outline')
+                keys_panel(ctx, agent['id'])
+            gpu = None
+            if show_gpu:
+                with panels['GPU']:
+                    gpu = _gpu_fields(ctx, agent, dialog)
+            with panels['Model']:
+                provider = ui.select(options, label='Model provider', value=agent.get('provider_id')).classes('w-full')
+                original_model = agent.get('model', '')
+                model = ui.select([original_model] if original_model else [], label='Model ID', value=original_model or None,
+                                  with_input=True, new_value_mode='add-unique').classes('w-full')
+                model_status = ui.label('').classes('text-sm').props('role=status')
+                thinking_choice = agent.get('thinking', 'default')
+                thinking_generation = 0
+                thinking_options = {'default': 'Model default'}
+                if thinking_choice != 'default':
+                    thinking_options[thinking_choice] = f'Saved level: {thinking_choice} (checking support)'
+                thinking = ui.select(thinking_options, value=thinking_choice, label='Thinking level').classes('w-full')
                 thinking.disable()
-                thinking.props('loading')
-                save_button.disable()
-                thinking_source.set_text('Checking model support…')
-                try:
-                    current = await actor()
-                    capabilities = (await runtime.thinking_capabilities(current, selected_provider, selected_model)
-                                    if selected_provider else {'options': {'default': 'Model default'},
-                                                              'source': 'Select a provider and model to discover thinking support.'})
-                    if (dialog.is_deleted or generation != thinking_generation or provider.value != selected_provider
-                            or (model.value or '').strip() != selected_model):
-                        return
-                    options = capabilities['options']
-                    chosen = thinking_choice if thinking_choice in options else 'default'
-                    source = capabilities['source']
-                    if chosen != thinking_choice:
-                        source += ' The previous thinking level is unavailable for this model; using Model default.'
-                    thinking_choice = chosen
-                    thinking.set_options(options, value=chosen)
-                    thinking_source.set_text(source)
-                except Exception as exc:
-                    if not dialog.is_deleted and generation == thinking_generation and provider.value == selected_provider and (model.value or '').strip() == selected_model:
-                        thinking_choice = 'default'
-                        thinking.set_options({'default': 'Model default'}, value='default')
-                        error = diagnose(exc, agent_id=agent['id'], tool='thinking_capabilities')
-                        thinking_source.set_text(str(error) + ' Thinking support could not be verified; only Model default is available.')
-                finally:
-                    if not dialog.is_deleted and generation == thinking_generation and provider.value == selected_provider and (model.value or '').strip() == selected_model:
-                        thinking.props(remove='loading')
-                        thinking.enable()
-                        save_button.enable()
+                thinking_source = ui.label('Checking model support…').classes('text-sm').props('role=status')
+                ui.label('Active conversations pause while settings change, then resume with the new settings.').classes('text-sm text-stone-600')
 
-            suppress_model_change = False
-            thinking.on_value_change(thinking_changed)
-            model.on_value_change(lambda: None if suppress_model_change else protect(load_thinking))
-            response_limit = ui.number('Response limit (tokens, optional)', value=agent.get('max_output_tokens'),
-                                       min=1, precision=0).props('clearable').classes('w-full')
-            ui.label('Longest single answer, including reasoning. Empty uses the model’s own limit.').classes('text-sm text-stone-600')
+                def thinking_changed(event):
+                    nonlocal thinking_choice
+                    thinking_choice = event.value or 'default'
+
+                async def load_thinking():
+                    nonlocal thinking_generation, thinking_choice
+                    thinking_generation += 1
+                    generation = thinking_generation
+                    selected_provider, selected_model = provider.value, (model.value or '').strip()
+                    thinking.disable()
+                    thinking.props('loading')
+                    save_button.disable()
+                    thinking_source.set_text('Checking model support…')
+                    try:
+                        current = await actor()
+                        capabilities = (await runtime.thinking_capabilities(current, selected_provider, selected_model)
+                                        if selected_provider else {'options': {'default': 'Model default'},
+                                                                  'source': 'Select a provider and model to discover thinking support.'})
+                        if (dialog.is_deleted or generation != thinking_generation or provider.value != selected_provider
+                                or (model.value or '').strip() != selected_model):
+                            return
+                        options = capabilities['options']
+                        chosen = thinking_choice if thinking_choice in options else 'default'
+                        source = capabilities['source']
+                        if chosen != thinking_choice:
+                            source += ' The previous thinking level is unavailable for this model; using Model default.'
+                        thinking_choice = chosen
+                        thinking.set_options(options, value=chosen)
+                        thinking_source.set_text(source)
+                    except Exception as exc:
+                        if not dialog.is_deleted and generation == thinking_generation and provider.value == selected_provider and (model.value or '').strip() == selected_model:
+                            thinking_choice = 'default'
+                            thinking.set_options({'default': 'Model default'}, value='default')
+                            error = diagnose(exc, agent_id=agent['id'], tool='thinking_capabilities')
+                            thinking_source.set_text(str(error) + ' Thinking support could not be verified; only Model default is available.')
+                    finally:
+                        if not dialog.is_deleted and generation == thinking_generation and provider.value == selected_provider and (model.value or '').strip() == selected_model:
+                            thinking.props(remove='loading')
+                            thinking.enable()
+                            save_button.enable()
+
+                suppress_model_change = False
+                thinking.on_value_change(thinking_changed)
+                model.on_value_change(lambda: None if suppress_model_change else protect(load_thinking))
+                response_limit = ui.number('Response limit (tokens, optional)', value=agent.get('max_output_tokens'),
+                                           min=1, precision=0).props('clearable').classes('w-full')
+                ui.label('Longest single answer, including reasoning. Empty uses the model’s own limit.').classes('text-sm text-stone-600')
             context_generation = 0
             context_info = {'usable_tokens': None}
-            with ui.expansion('Context compaction', value=agent.get('auto_compact_percent') is not None).classes('w-full'):
-                automatic = ui.checkbox('Automatically compact context', value=agent.get('auto_compact_percent') is not None)
-                auto_percent = ui.number('Compact at % of usable context', value=agent.get('auto_compact_percent') or 75,
-                                         min=1, max=99, precision=0).classes('w-full')
-                auto_percent.bind_enabled_from(automatic, 'value')
-                compaction_provider = ui.select({'': 'Same as conversation', **options},
-                    value=agent.get('compaction_provider_id') or '', label='Compaction provider').classes('w-full')
-                saved_compaction_model = agent.get('compaction_model', '')
-                compaction_model = ui.select([saved_compaction_model] if saved_compaction_model else [],
-                    value=saved_compaction_model or None, label='Compaction model', with_input=True,
-                    new_value_mode='add-unique').classes('w-full')
-                compaction_model.bind_visibility_from(compaction_provider, 'value', backward=bool)
-                compaction_model.bind_enabled_from(compaction_provider, 'value', backward=bool)
-                compaction_model_status = ui.label('').classes('text-sm').props('role=status')
-                window_override = ui.number('Context window override (tokens, optional)', value=agent.get('context_window'),
-                                            min=2, precision=0).props('clearable').classes('w-full')
-                ui.label('The conversation model API supplies its context limit unless overridden. '
-                         'Usage is estimated; the usable window excludes the response reserve.').classes('text-sm')
-                context_source = ui.label('').classes('text-sm').props('role=status')
+            with panels['Advanced']:
+                with ui.expansion('Context compaction', value=agent.get('auto_compact_percent') is not None).classes('w-full'):
+                    automatic = ui.checkbox('Automatically compact context', value=agent.get('auto_compact_percent') is not None)
+                    auto_percent = ui.number('Compact at % of usable context', value=agent.get('auto_compact_percent') or 75,
+                                             min=1, max=99, precision=0).classes('w-full')
+                    auto_percent.bind_enabled_from(automatic, 'value')
+                    compaction_provider = ui.select({'': 'Same as conversation', **options},
+                        value=agent.get('compaction_provider_id') or '', label='Compaction provider').classes('w-full')
+                    saved_compaction_model = agent.get('compaction_model', '')
+                    compaction_model = ui.select([saved_compaction_model] if saved_compaction_model else [],
+                        value=saved_compaction_model or None, label='Compaction model', with_input=True,
+                        new_value_mode='add-unique').classes('w-full')
+                    compaction_model.bind_visibility_from(compaction_provider, 'value', backward=bool)
+                    compaction_model.bind_enabled_from(compaction_provider, 'value', backward=bool)
+                    compaction_model_status = ui.label('').classes('text-sm').props('role=status')
+                    window_override = ui.number('Context window override (tokens, optional)', value=agent.get('context_window'),
+                                                min=2, precision=0).props('clearable').classes('w-full')
+                    ui.label('The conversation model API supplies its context limit unless overridden. '
+                             'Usage is estimated; the usable window excludes the response reserve.').classes('text-sm')
+                    context_source = ui.label('').classes('text-sm').props('role=status')
+                shell_save = await _shell_image_fields(service, agent) if root_owner else None
 
             async def load_context():
                 nonlocal context_generation, context_info
@@ -597,214 +899,61 @@ def setup_agent_dialogs(ctx):
 
             provider.on_value_change(lambda: protect(provider_changed))
             ui.timer(0.01, lambda: protect(provider_changed), once=True)
-            instructions = ui.textarea('System prompt', value=agent.get('instructions', '')).props('maxlength=32000').classes('w-full')
-            ui.label('Custom instructions for this agent, applied on its next model call.').classes('text-sm text-stone-600')
-            ui.button('MCP tools', icon='extension',
-                      on_click=lambda: protect(lambda: mcp_dialog(agent['id']))).props('outline')
-
-            shell_save = None
-            if current.get('type') == 1 and not current.get('_agent_id'):
-                view = await service.shell_image_view(agent)
-                texts = shell_image.to_text(view['spec'])
-                with ui.expansion('Shell image', icon='terminal').classes('w-full').mark('shell-image'):
-                    ui.label({'own': 'Set on this agent.', 'default': 'Default image (nothing added).'}.get(
-                        view['source'], f"Inherited from {(view['from'] or {}).get('name')}.")).classes('text-sm').mark('shell-image-source')
-                    shell_harnesses = ui.select(list(shell_image.HARNESSES), label='Extra harnesses', multiple=True,
-                                                value=view['spec'].get('harnesses', [])).classes('w-full')
-                    shell_fields = {field: ui.textarea(label, value=texts[field]).classes('w-full').props('autogrow').mark('shell-' + field) for field, label in (
-                        ('apt', 'apt packages (Ubuntu, one per line)'), ('apt_repos', 'apt repositories: name uri suite comp1,comp2 key_url'),
-                        ('npm', 'npm global packages'), ('pip', 'pip packages (installed with pipx)'), ('urls', 'downloads: name https-url sha256 (to /opt/extra)'))}
-                    ui.label('Owner edits apply without approval. Clear every field to inherit again. The image rebuilds on the next terminal open.').classes('text-sm text-stone-600')
-                    for pending in view['pending']:
-                        ui.label('Awaiting approval: ' + pending['description']).classes('text-sm break-words')
-
-                def shell_save(actor_identity=None):
-                    spec = shell_image.from_text(shell_harnesses.value, {f: e.value for f, e in shell_fields.items()})
-                    if actor_identity and spec != view['spec']:
-                        service.save_shell_image(actor_identity, agent['id'], spec)
-            gpu_save = None
-            gpu_loading = bool(current.get('type') == 1 and service.settings.gpu_helper_socket)
-            if gpu_loading:
-                ui.separator()
-                ui.label('GPU').classes('font-semibold')
-                gpu_box = ui.column().classes('w-full')
-                with gpu_box:
-                    ui.label('Loading GPU settings…').classes('text-sm text-stone-600')
-
-            async def load_gpu():
-                nonlocal gpu_save, gpu_loading
-                try:
-                    gpu = await service.gpu_agent_settings(await actor(), agent['id'])
-                except Exception as exc:
-                    gpu = None
-                    if dialog.is_deleted:
-                        return
-                    gpu_box.clear()
-                    with gpu_box:
-                        ui.label(str(diagnose(exc, agent_id=agent['id'], tool='gpu_agent_settings'))).classes('text-sm')
-                gpu_loading = False
-                if not gpu or dialog.is_deleted:
-                    return
-                gpu_box.clear()
-                with gpu_box:
-                    policy = gpu['policy']
-                    gpu_profiles = ui.select(gpu['profiles'], multiple=True, with_input=True, value=policy['profiles'],
-                                             label='Allowed vGPU profiles').props('use-chips').classes('w-full')
-                    gpu_max = ui.number('Max vGPUs (-1 = unlimited)', value=policy['max_allocations'], min=-1, precision=0).classes('w-full')
-                    labels = {**FLAG_LABELS, 'subgroup_requests': 'Subagents may request GPU capacity' if agent['id'] in {APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT}
-                              else 'This agent and its subagents may request GPU capacity'}
-                    gpu_flags = {flag: ui.checkbox(labels[flag], value=policy[flag]) for flag in FLAGS}
-                    if gpu['parent']:
-                        ui.label(f"Allowed by {gpu['parent']['name']}: {', '.join(gpu['parent']['profiles']) or 'no profiles'}"
-                                 f" · max {gpu['parent']['max_allocations']}").classes('text-sm text-stone-600 break-words')
-                    ui.label('GPUs owned by this agent').classes('font-semibold')
-                    owned_list = ui.column().classes('w-full min-w-0 gap-0')
-                    free_device = ui.select(gpu['free'], label='Free GPU').classes('w-full')
-                    ui.label('An owned GPU is usable by this agent and its parents, not by its subagents.').classes('text-sm text-stone-600')
-
-                    def whole_number(value, minimum, label):
-                        if type(value) not in {int, float} or not math.isfinite(value) or value < minimum or int(value) != value:
-                            raise ValueError(f'{label} must be a whole number ({minimum} or greater)')
-                        return int(value)
-
-                    def render_owned():
-                        owned_list.clear()
-                        with owned_list:
-                            for pool in gpu['owned']:
-                                with ui.row().classes('w-full items-center gap-2 no-wrap'):
-                                    ui.label(f"{gpu['profiles'].get(pool['profile'], pool['profile'])} · {pool['uuid']}").classes('text-sm break-all grow')
-                                    btn = ui.button('Release').props('flat dense no-caps')
-                                    btn.on_click(lambda _, uuid=pool['uuid'], btn=btn: protect(lambda: release(uuid, btn)))
-                            if not gpu['owned']:
-                                ui.label('None').classes('text-sm')
-
-                    async def release(uuid, btn):
-                        btn.disable()
-                        try:
-                            await service.gpu_admin(await actor(), 'release', uuid=uuid)
-                            if dialog.is_deleted or btn.is_deleted:
-                                return
-                            gpu.update(await service.gpu_agent_settings(await actor(), agent['id']))
-                            if dialog.is_deleted or btn.is_deleted:
-                                return
-                            free_device.set_options(gpu['free'], value=None)
-                            render_owned()
-                            ui.notify('GPU released; it is now free and unassigned.', type='positive')
-                        finally:
-                            if not btn.is_deleted:
-                                btn.enable()
-                    render_owned()
-
-                    async def claim():
-                        if not free_device.value:
-                            raise ValueError('Select a free GPU')
-                        claim_button.disable()
-                        try:
-                            await service.gpu_admin(await actor(), 'claim', domain_id=agent['domain_id'], uuid=free_device.value)
-                            if dialog.is_deleted:
-                                return
-                            gpu.update(await service.gpu_agent_settings(await actor(), agent['id']))
-                            if dialog.is_deleted:
-                                return
-                            free_device.set_options(gpu['free'], value=None)
-                            render_owned()
-                            ui.notify('GPU assigned to this agent.', type='positive')
-                        finally:
-                            if not dialog.is_deleted:
-                                claim_button.enable()
-                    claim_button = ui.button('Assign free GPU to this agent', on_click=lambda: protect(claim)).props('outline')
-                    with ui.expansion('Prepare authorized GPU offering', icon='memory').classes('w-full'):
-                        offering_profile = ui.select(gpu['profiles'], label='GPU offering profile').classes('w-full')
-                        offering_cpus = ui.number('Offering vCPUs', value=1, min=1, precision=0)
-                        offering_memory = ui.number('Offering RAM MiB', value=1024, min=512, precision=0)
-                        offering_disk = ui.number('Offering root disk GiB', value=20, min=8, precision=0)
-
-                        async def offering():
-                            if not offering_profile.value:
-                                raise ValueError('Select a profile first')
-                            cpus = whole_number(offering_cpus.value, 1, 'Offering vCPUs')
-                            memory = whole_number(offering_memory.value, 512, 'Offering RAM MiB')
-                            root_disk = whole_number(offering_disk.value, 8, 'Offering root disk GiB')
-                            offering_button.disable()
-                            try:
-                                result = await service.gpu_admin(await actor(), 'offering', domain_id=agent['domain_id'],
-                                                                 profile=offering_profile.value, cpus=cpus,
-                                                                 memory=memory, root_disk=root_disk)
-                                if not dialog.is_deleted:
-                                    ui.notify('Authorized native GPU offering: ' + result['offering_id'], type='positive')
-                            finally:
-                                if not dialog.is_deleted:
-                                    offering_button.enable()
-                        offering_button = ui.button('Prepare authorized GPU offering', on_click=lambda: protect(offering)).props('outline')
-
-                    async def save_gpu():
-                        new = {'profiles': gpu_profiles.value or [], 'max_allocations': whole_number(gpu_max.value, -1, 'Max vGPUs'),
-                               **{flag: gpu_flags[flag].value for flag in FLAGS}}
-                        if new == policy:
-                            return True
-                        plan = await service.gpu_policy_plan(await actor(), agent['id'], new)
-                        if dialog.is_deleted:
-                            return False
-                        if plan['changes']:
-                            with ui.dialog() as confirm_dialog, ui.card().classes('w-full max-w-xl min-w-0'):
-                                ui.label('Widen ancestor GPU policies?').classes('text-lg font-semibold')
-                                for text in describe_plan(plan):
-                                    ui.label(text).classes('text-sm break-words')
-                                with ui.row():
-                                    ui.button('Widen and save', on_click=lambda: confirm_dialog.submit(True))
-                                    ui.button('Cancel', on_click=lambda: confirm_dialog.submit(False)).props('flat')
-                            confirmed = await confirm_dialog
-                            safe_delete(confirm_dialog)
-                            if not confirmed or dialog.is_deleted:
-                                return False
-                        await service.gpu_apply_policy(await actor(), plan)
-                        return True
-                gpu_save = save_gpu
-
-            if gpu_loading:
-                ui.timer(0.01, lambda: protect(load_gpu), once=True)
+            with panels['Prompt']:
+                instructions = ui.textarea('System prompt', value=agent.get('instructions', '')).props(
+                    'maxlength=32000 rows=8').classes('w-full')
+                ui.label('Custom instructions for this agent, applied on its next model call.').classes('text-sm text-stone-600')
 
             async def save():
                 save_button.disable()
                 try:
-                    options = {'enabled_providers': enabled_providers.value, 'enabled_secrets': enabled_secrets.value}
-                    if escalation_access['allowed']:
-                        options['escalation_requests_enabled'] = escalation_enabled.value
-                    if key_access['allowed']:
-                        options['owner_ssh_key_enabled'] = owner_key_enabled.value
+                    options = access()
                     if automatic.value and (type(auto_percent.value) not in {int, float} or not math.isfinite(auto_percent.value)
                                             or not 1 <= auto_percent.value <= 99 or int(auto_percent.value) != auto_percent.value):
+                        tabs.set_value('Advanced')
                         raise ValueError('Automatic compaction must be a whole percentage from 1 to 99, or disabled')
                     if window_override.value is not None and (type(window_override.value) not in {int, float}
                             or not math.isfinite(window_override.value)
                             or not 2 <= window_override.value <= 2147483647 or int(window_override.value) != window_override.value):
+                        tabs.set_value('Advanced')
                         raise ValueError('Context window must be a whole token count from 2 to 2147483647')
                     if automatic.value and not context_info.get('usable_tokens'):
+                        tabs.set_value('Advanced')
                         raise ValueError('Set a known context window before enabling automatic compaction')
                     if response_limit.value is not None and (type(response_limit.value) not in {int, float}
                             or not math.isfinite(response_limit.value)
                             or not 1 <= response_limit.value <= 2147483647 or int(response_limit.value) != response_limit.value):
+                        tabs.set_value('Model')
                         raise ValueError('Response limit must be a whole token count from 1 to 2147483647')
                     options.update(max_output_tokens=int(response_limit.value) if response_limit.value is not None else None)
                     options.update(compaction_provider_id=compaction_provider.value or None,
                                    compaction_model=(compaction_model.value or '').strip() if compaction_provider.value else '',
                                    auto_compact_percent=int(auto_percent.value) if automatic.value else None,
                                    context_window=int(window_override.value) if window_override.value is not None else None)
-                    if gpu_loading:
+                    if gpu and gpu['loading']:
+                        tabs.set_value('GPU')
                         raise ValueError('GPU settings are still loading')
                     if shell_save:
-                        shell_save()
-                    if gpu_save and not await gpu_save():
-                        return
+                        with _on_tab(tabs, 'Advanced'):
+                            shell_save()
+                    if gpu and gpu['save']:
+                        with _on_tab(tabs, 'GPU'):
+                            if not await gpu['save']():
+                                return
                     if dialog.is_deleted:
                         return
                     save_actor = await actor()
                     if dialog.is_deleted:
                         return
                     if shell_save:
-                        shell_save(save_actor)
-                    await service.update_agent(save_actor, agent['id'], provider.value,
-                                               (model.value or '').strip(), instructions.value or '', thinking=thinking.value, **options)
+                        with _on_tab(tabs, 'Advanced'):
+                            shell_save(save_actor)
+                    try:
+                        await service.update_agent(save_actor, agent['id'], provider.value, (model.value or '').strip(),
+                                                   instructions.value or '', thinking=thinking.value, **options)
+                    except (ValueError, PermissionError) as exc:
+                        tabs.set_value(_error_tab(str(exc), instructions.value or ''))
+                        raise
                     await ctx.refresh()
                     selected_conversation = state['conversation']
                     selected_draft = ctx.prompt.value or ''
@@ -818,51 +967,7 @@ def setup_agent_dialogs(ctx):
                     if not dialog.is_deleted and thinking.enabled:
                         save_button.enable()
 
-            async def rotate():
-                await service.rotate_credentials(await actor(), agent['id'])
-                ui.notify('Agent credentials replaced and previous keys revoked.', type='positive')
-
-            async def revoke():
-                with ui.dialog() as confirm_dialog, ui.card():
-                    ui.label(f'Revoke access for {agent["name"]}? This disables the agent.')
-                    with ui.row():
-                        ui.button('Revoke access', on_click=lambda: confirm_dialog.submit(True), color='negative')
-                        ui.button('Cancel', on_click=lambda: confirm_dialog.submit(False)).props('flat')
-                confirmed = await confirm_dialog
-                safe_delete(confirm_dialog)
-                if not confirmed:
-                    return
-                await service.revoke_agent(await actor(), agent['id'])
-                if not dialog.is_deleted:
-                    dialog.close()
-                if state.get('terminal_agent'):
-                    ctx.leave_agent_terminal()
-                state.update(agent=None, conversation=None, readonly=False, busy=False, active_operation=None, imported=False)
-                ctx.details_menu.close()
-                ctx.agent_heading.set_text('Select an agent')
-                ctx.agent_heading.disable()
-                ctx.status_label.set_text('Agent access revoked')
-                ctx.sync_run_details()
-                ctx.queue_column.clear()
-                ctx.queue_column.shown = None
-                ctx.queue_column.set_visibility(False)
-                ctx.view_toggle.set_visibility(False)
-                ctx.history_select.set_options({}, value=None)
-                ctx.sync_composer()
-                ctx.sync_url()
-                ctx.transcript.clear()
-                ctx.details.clear()
-                await ctx.refresh()
-
-            keys_panel(ctx, agent['id'])
-            ui.separator()
-            ui.label('CloudStack credential access').classes('font-semibold')
-            ui.label('Rotation replaces the API key pair. Revocation disables this agent.').classes(
-                'text-sm text-stone-600')
-            with ui.row().classes('w-full gap-2'):
-                ui.button('Rotate credentials', icon='key', on_click=lambda: protect(rotate)).props('outline')
-                ui.button('Revoke access', icon='block', on_click=lambda: protect(revoke), color='negative').props('flat')
-            with ui.row().classes('w-full justify-end'):
+            with ui.row().classes('w-full justify-end shrink-0'):
                 ui.button('Cancel', on_click=dialog.close).props('flat')
                 save_button = ui.button('Save', on_click=lambda: protect(save))
                 save_button.disable()

@@ -1,0 +1,31 @@
+// The lasting terminal of an agent shell (zellij 0.46.1). zellij only keeps the session alive: it takes no keys
+// from the programs inside, draws no frames or bars, and keeps nothing to resurrect once the session ends.
+default_mode "locked"
+keybinds clear-defaults=true {
+}
+// A layout is found by name in layout_dir only; a path here is silently ignored.
+layout_dir "/etc/dirigentenstab"
+default_layout "zellij-layout"
+pane_frames false
+session_serialization false
+on_force_close "detach"
+scroll_buffer_size 10000
+// The mouse wheel scrolls zellij's scrollback (the browser terminal has none while zellij is attached), and programs
+// that ask for the mouse get it. Releasing a selection copies it (OSC 52, passed to the browser's clipboard).
+mouse_mode true
+copy_on_select true
+scroll_mode_sync false
+mouse_hover_effects false
+mouse_hover_tips false
+advanced_mouse_actions false
+mouse_scroll_resize false
+context_menu_enabled false
+visual_bell false
+// The browser terminal draws no images. (support_kitty_keyboard_protocol stays on: switched off, zellij 0.46.1 drops
+// Insert, Delete and Page keys held with Shift, Alt or Ctrl.)
+support_kitty_graphics_protocol false
+nested_session_handling "never"
+show_startup_tips false
+show_release_notes false
+show_setup_screen false
+web_sharing "disabled"

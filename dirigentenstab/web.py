@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 from types import SimpleNamespace
 import os
@@ -8,6 +9,7 @@ from fastapi import Request
 from fastapi.responses import HTMLResponse
 from nicegui import app, ui
 
+from . import push
 from .auth import transient
 from .cloud import CloudError
 from .console import ConsoleProxy
@@ -30,7 +32,10 @@ __all__ = ['TerminalSession', 'XtermSSHSession', 'build_ui', 'conversation_activ
            'history_parts', 'main']
 
 
-SIGNET = Path(__file__).parent / 'static' / 'signet.svg'
+STATIC = Path(__file__).parent / 'static'
+SIGNET = STATIC / 'signet.svg'
+# Installable on the home screen, which iPhones and iPads require before they offer push notifications.
+MANIFEST_HEAD = '<link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/icon.png">'
 
 # Applies the saved theme (System/Light/Dark) to <body> before first paint; Quasar's Dark plugin takes over after load.
 THEME_HEAD = """<script>(() => { let t; try { t = localStorage.getItem('dirigentenstab.theme') } catch (_) {}
@@ -82,6 +87,8 @@ def build_ui(service, auth, runtime=None):
     exports.install(app)
     app.on_shutdown(exports.stop)
     app.add_static_file(local_file=SIGNET, url_path='/signet.svg')
+    for name in ('sw.js', 'manifest.webmanifest', 'icon.png'):
+        app.add_static_file(local_file=STATIC / name, url_path='/' + name)
 
     @app.get('/login', response_class=HTMLResponse)
     async def login_page(request: Request):
@@ -90,10 +97,11 @@ def build_ui(service, auth, runtime=None):
                    'limit': 'Too many sign-in attempts. Wait 15 minutes and try again.'}.get(
                        reason, 'Sign-in failed. Check your account details and try again.')
         error = f'<p role="alert">{message}</p>' if reason else ''
+        approval = html.escape(request.query_params.get('approval', ''), quote=True)
         return HTMLResponse('''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · Dirigentenstab</title>
 <link rel="icon" href="/signet.svg" type="image/svg+xml">
-''' + THEME_HEAD + '''<style>body{font:16px system-ui,sans-serif;background:#f5f5f4;color:#292524;margin:0;display:grid;
+''' + MANIFEST_HEAD + THEME_HEAD + '''<style>body{font:16px system-ui,sans-serif;background:#f5f5f4;color:#292524;margin:0;display:grid;
 min-height:100vh;place-items:center}main{background:white;border:1px solid #e7e5e4;border-radius:12px;
 padding:2rem;max-width:26rem;margin:1rem}h1{font-size:1.8rem;margin-top:0}form,label{display:flex;
 flex-direction:column;gap:.5rem}form{gap:1.2rem}input,button{font:inherit;padding:.8rem;border:1px solid
@@ -103,7 +111,7 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
 .body--dark input{background:#1c1d19;color:#e7e5e4;border-color:#78716c}.body--dark button{background:#8DB5A0;color:#1c1d19}
 .body--dark small{color:#b5b0aa}.body--dark [role=alert]{color:#f87171}</style></head><body><main>
 <h1><img src="/signet.svg" alt="" style="height:1.2em;vertical-align:-.25em;margin-right:.4rem">Dirigentenstab</h1><p>Sign in with your CloudStack account.</p>''' + error + '''
-<form action="/auth/login" method="post">
+<form action="/auth/login" method="post"><input type="hidden" name="approval" value="''' + approval + '''">
 <label>Username<input name="username" autocomplete="username" autofocus required maxlength="255"></label>
 <label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="1024"></label>
 <label>CloudStack domain<input name="domain" value="/" required maxlength="1024"></label>
@@ -130,7 +138,7 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
             ui.navigate.to('/login')
             return
 
-        ui.add_head_html(THEME_HEAD)
+        ui.add_head_html(MANIFEST_HEAD + THEME_HEAD)
         ui.colors(primary='#324B3F', secondary='#BB7D65', accent='#324B3F')
 
         async def actor(renew=True):
@@ -340,7 +348,7 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
         query = request.query_params
         requested = query.get('agent')
 
-        if requested in agents:
+        if requested in agents or any(row['id'] == requested for row in data.get('revoked', [])):
             try:
                 await ctx.show_agent(requested, close_navigation=False)
             except Exception:
@@ -351,7 +359,7 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
 
         if state['agent'] == requested and query.get('view') == 'terminal' and ctx.view_toggle.visible:
             ctx.view_toggle.set_value('terminal')  # restores the toggle; the open itself runs below
-            await ctx.show_agent_terminal(requested)
+            await ctx.show_agent_terminal(requested, restored=True)
 
         vm_id, skill_id = query.get('vm'), query.get('skill')
 
@@ -362,6 +370,8 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
                 await ctx.open_skill(skill_id)
             except Exception:
                 pass
+        elif 'approval' in query and identity.get('type') == 1:  # a tapped push notification
+            await protect(lambda: ctx.open_escalations(query['approval']))
 
     return runtime
 
@@ -387,6 +397,7 @@ def main():
     health.attach(app, service.store, settings, os.getenv('METRICS_TOKEN', ''))
     app.on_startup(build_ui(service, auth).start)
     app.on_startup(lambda: setattr(service, 'reconciler', asyncio.create_task(service.reconcile_periodically())))
+    app.on_startup(lambda: setattr(service, 'pusher', asyncio.create_task(push.deliver_periodically(service))))
 
     async def start_shell_tunnel():
         await service.shell_tunnel.start(app)
@@ -395,7 +406,8 @@ def main():
     app.on_startup(lambda: setattr(auth, 'keepalive_task', asyncio.create_task(auth.keepalive_periodically())))
 
     async def shutdown():
-        tasks = [t for t in (getattr(service, 'reconciler', None), getattr(auth, 'keepalive_task', None)) if t]
+        tasks = [t for t in (getattr(service, 'reconciler', None), getattr(service, 'pusher', None),
+                              getattr(auth, 'keepalive_task', None)) if t]
         for task in tasks:
             if not task.done():
                 task.cancel()

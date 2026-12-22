@@ -191,6 +191,11 @@ async def wait_ready(page):
             && !document.querySelector('.sidebar-view-select.q-field--disabled')""")
 
 
+async def open_tab(page, name):
+    """Switch the open settings dialog to a tab."""
+    await page.get_by_role('dialog').get_by_role('tab', name=name, exact=True).click()
+
+
 async def login(page, url):
     await page.goto(url + '/login')
     await page.get_by_label('Username', exact=True).fill('alice')
@@ -664,6 +669,9 @@ async def test_cloudstack_dashboard_header_mobile_and_platform_configuration(bro
         limit = page.get_by_label('Open escalation requests per agent', exact=True)
         await playwright.expect(limit).to_have_value('3')
         await limit.fill('2')
+        slots = page.get_by_label('Runs at the same time', exact=True)
+        await playwright.expect(slots).to_have_value('4')
+        await slots.fill('6')
         await page.get_by_label('CloudStack Dashboard URL', exact=True).fill('https://another.tailnet.invalid/client')
         await page.get_by_role('button', name='Save', exact=True).click()
         await page.get_by_role('dialog').wait_for(state='hidden')
@@ -676,6 +684,7 @@ async def test_cloudstack_dashboard_header_mobile_and_platform_configuration(bro
         await page.get_by_role('button', name='Settings', exact=True).click()
         await page.get_by_role('button', name='Platform settings', exact=True).click()
         await playwright.expect(limit).to_have_value('2')
+        await playwright.expect(slots).to_have_value('6')
         await browser.close()
 
 
@@ -688,6 +697,7 @@ async def test_owner_sets_and_deletes_write_only_secret_on_mobile(browser_app):
         await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
         await page.get_by_role('button', name='Settings', exact=True).click()
         await page.get_by_role('button', name='Platform settings', exact=True).click()
+        await open_tab(page, 'Secrets')
         name = page.get_by_label('Secret name', exact=True)
         await name.fill('GH_TOKEN')
         await name.press('Enter')
@@ -718,6 +728,7 @@ async def test_configure_gpu_section_widens_ancestors_on_save_and_has_no_overflo
         assert await page.get_by_role('button', name='GPU policies', exact=True).count() == 0
         await page.keyboard.press('Escape')
         await open_configuration(page)
+        await open_tab(page, 'GPU')
         await page.get_by_text('GPUs owned by this agent', exact=True).wait_for()
         assert await page.get_by_text('Loading GPU settings…').count() == 0
         await page.get_by_text('GPUs owned by this agent', exact=True).scroll_into_view_if_needed()
@@ -754,6 +765,7 @@ async def test_configure_gpu_section_releases_a_free_owned_gpu(browser_app):
         page = await browser.new_page(ignore_https_errors=True, viewport={'width': 390, 'height': 844})
         await login(page, url)
         await open_configuration(page)
+        await open_tab(page, 'GPU')
         await page.get_by_text('GPUs owned by this agent', exact=True).wait_for()
         await page.get_by_text('00000000-0000-0000-0000-0000000000a1').first.wait_for()
         assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
@@ -778,15 +790,20 @@ async def test_browser_agent_system_prompt_and_mcp_settings_persist(browser_app)
         page.on('pageerror', lambda error: errors.append(str(error)))
         await login(page, url)
         await open_configuration(page)
+        await open_tab(page, 'Access')
         owner_access = page.get_by_role('checkbox', name='Access owner SSH public key', exact=True)
         await playwright.expect(owner_access).to_be_checked()
         await owner_access.click()
+        await open_tab(page, 'Prompt')
         await page.get_by_label('System prompt', exact=True).fill(prompt)
         await page.get_by_role('button', name='Save', exact=True).click()
         await page.get_by_role('dialog').wait_for(state='hidden')
         await open_configuration(page)
+        await open_tab(page, 'Prompt')
         await playwright.expect(page.get_by_label('System prompt', exact=True)).to_have_value(prompt)
+        await open_tab(page, 'Access')
         await playwright.expect(owner_access).not_to_be_checked()
+        await open_tab(page, 'Tools')
         await page.get_by_role('button', name='MCP tools', exact=True).click()
         await page.get_by_label('Server name', exact=True).fill('Tavily web search')
         await page.get_by_label('HTTPS Streamable HTTP endpoint', exact=True).fill('https://mcp.tavily.com/mcp')
@@ -818,8 +835,11 @@ async def test_browser_agent_system_prompt_and_mcp_settings_persist(browser_app)
         await page.reload()
         await wait_ready(page)
         await open_configuration(page)
+        await open_tab(page, 'Prompt')
         await playwright.expect(page.get_by_label('System prompt', exact=True)).to_have_value(prompt)
+        await open_tab(page, 'Access')
         await playwright.expect(owner_access).not_to_be_checked()
+        await open_tab(page, 'Tools')
         await page.get_by_role('button', name='MCP tools', exact=True).click()
         await page.get_by_role('checkbox', name='tavily_search', exact=True, checked=True).wait_for()
         assert await extract_tool.get_attribute('aria-checked') == 'false'
@@ -836,11 +856,17 @@ async def test_browser_agent_system_prompt_and_mcp_settings_persist(browser_app)
         await page.get_by_text('2 tools available.', exact=False).wait_for()
         assert store.open(store.one('SELECT token FROM mcp_servers')['token']) == ''
         await page.screenshot(path=str(state / 'mcp-settings.png'), full_page=True)
+        await page.get_by_role('button', name='Delete server', exact=True).click()
+        await page.get_by_text('Tavily web search is still in use', exact=True).wait_for()
+        await page.get_by_text('Used by: Main Agent.', exact=False).wait_for()
+        await page.get_by_role('dialog').last.get_by_role('button', name='Close', exact=True).click()
+        await page.get_by_text('Tavily web search is still in use', exact=True).wait_for(state='hidden')
         await page.get_by_role('button', name='Close MCP tools', exact=True).click()
         await page.get_by_role('button', name='Cancel', exact=True).click()
         await page.get_by_role('dialog').wait_for(state='hidden')
         await select_agent(page, 'Research Admin')
         await open_configuration(page)
+        await open_tab(page, 'Access')
         await playwright.expect(owner_access).to_be_disabled()
         await playwright.expect(owner_access).not_to_be_checked()
         await page.get_by_text('Disabled by an ancestor. The saved selection is retained.', exact=True).wait_for()
@@ -930,6 +956,7 @@ async def test_browser_header_agent_details_and_sidebar_selection_on_desktop_and
             await details.get_by_role('button', name='Close agent details', exact=True).click()
             await details.wait_for(state='hidden')
             await open_configuration(page)
+            await open_tab(page, 'Prompt')
             await page.get_by_label('System prompt', exact=True).wait_for()
             await details.wait_for(state='hidden')
             await page.get_by_role('button', name='Cancel', exact=True).click()
@@ -983,6 +1010,7 @@ async def test_browser_global_admin_separate_entry_and_configuration(browser_app
             await page.get_by_role('button', name='Agent details', exact=True).click()
             await page.locator('.agent-details').get_by_text('Root administrator', exact=True).wait_for()
             await page.locator('.agent-details').get_by_role('button', name='Configure', exact=True).click()
+            await open_tab(page, 'Prompt')
             await page.get_by_label('System prompt', exact=True).wait_for()
             await page.get_by_role('button', name='Cancel', exact=True).click()
             await page.get_by_role('dialog').wait_for(state='hidden')
@@ -1107,6 +1135,7 @@ async def test_browser_compaction_configuration_and_context_meter_persist(browse
         await login(page, url)
         await select_agent(page, 'Research Admin')
         await open_configuration(page)
+        await open_tab(page, 'Advanced')
         await page.get_by_text('Context compaction', exact=True).click()
         await page.get_by_text('Provider model API (context_window).', exact=False).wait_for()
         automatic = page.get_by_role('checkbox', name='Automatically compact context', exact=True)
@@ -1134,6 +1163,7 @@ async def test_browser_compaction_configuration_and_context_meter_persist(browse
         await wait_ready(page)
         await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
         await open_configuration(page)
+        await open_tab(page, 'Advanced')
         await page.get_by_text('Manual context-window override.', exact=False).wait_for()
         assert await model.input_value() == 'second-model'
         assert await override.input_value() == '65536'
@@ -1467,6 +1497,7 @@ async def test_escalation_requests_review_approve_dismiss_and_inheritance(browse
         assert not declined['delivery_run_id']
         store.execute('UPDATE agents SET escalation_requests_enabled=0 WHERE id=?', (APP_ROOT_AGENT,))
         await open_configuration(page)
+        await open_tab(page, 'Access')
         toggle = page.get_by_role('checkbox', name='Request permission escalation', exact=True)
         await playwright.expect(toggle).to_be_disabled()
         await playwright.expect(toggle).not_to_be_checked()
@@ -2418,6 +2449,7 @@ async def test_browser_agent_mcp_export_key_is_shown_once_with_snippets_and_revo
         page = await browser.new_page(ignore_https_errors=True, viewport={'width': 390, 'height': 844})
         await login(page, url)
         await open_configuration(page)
+        await open_tab(page, 'Tools')
         await page.get_by_text('MCP export', exact=True).click()
         await page.get_by_label('Key label', exact=True).fill('laptop')
         await page.get_by_role('button', name='Create key', exact=True).click()
@@ -2478,6 +2510,7 @@ async def open_platform_settings(page):
 
 async def choose_shell_host(page):
     await open_platform_settings(page)
+    await open_tab(page, 'Shells')
     await click_settled(page.get_by_label('Agent shell host', exact=True))
     await click_settled(page.get_by_role('option', name='agent-shell-host', exact=True))
     await page.get_by_role('button', name='Save', exact=True).click()
@@ -2495,6 +2528,7 @@ async def test_agent_shell_setup_button_becomes_rerun_with_host_and_starts_conve
         await login(page, url)
         await playwright.expect(page.get_by_label('Agent view', exact=True)).to_be_hidden()
         await open_platform_settings(page)
+        await open_tab(page, 'Shells')
         button = page.get_by_role('button', name='Set up with Main Agent', exact=True)
         await button.click()
         await page.get_by_text(re.compile(r'set up the agent shell host .* agent-shell-host skill')).first.wait_for()
@@ -2502,6 +2536,7 @@ async def test_agent_shell_setup_button_becomes_rerun_with_host_and_starts_conve
         await choose_shell_host(page)
         await open_platform_settings(page)
         await playwright.expect(button).to_be_hidden()
+        await open_tab(page, 'Shells')
         rerun = page.get_by_role('button', name='Re-run setup with Main Agent', exact=True)
         await rerun.click()
         await page.get_by_text(re.compile(r're-run the agent-shell-host skill')).first.wait_for()
@@ -2515,6 +2550,7 @@ async def test_platform_settings_save_shell_logins_and_home_size(browser_app):
         page = await browser.new_page(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
         await login(page, url)
         await open_platform_settings(page)
+        await open_tab(page, 'Shells')
         share, size = page.get_by_role('switch', name='Share harness logins across agents'), page.get_by_label('Agent shell home size (GiB)')
         await playwright.expect(share).to_be_checked()
         await playwright.expect(size).to_have_value('5')
@@ -2523,11 +2559,43 @@ async def test_platform_settings_save_shell_logins_and_home_size(browser_app):
         await page.get_by_role('button', name='Save', exact=True).click()
         await page.get_by_role('dialog').wait_for(state='hidden')
         await open_platform_settings(page)
+        await open_tab(page, 'Shells')
         await playwright.expect(share).not_to_be_checked()
         await playwright.expect(size).to_have_value('8')
         await size.fill('99')
         await page.get_by_role('button', name='Save', exact=True).click()
         await page.get_by_text('from 1 to 50').wait_for()
+        await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_platform_settings_run_limit_is_saved_and_a_refused_one_opens_the_general_tab(browser_app, width, height):
+    from dirigentenstab.store import Store
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': width, 'height': height})
+        await login(page, url)
+        await open_platform_settings(page)
+        dialog = page.get_by_role('dialog')
+        slots = dialog.get_by_label('Runs at the same time', exact=True)
+        await playwright.expect(slots).to_have_value('4')
+        await slots.scroll_into_view_if_needed()
+        await page.screenshot(path=str(state / f'platform-general-{width}.png'), animations='disabled')
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await slots.fill('')  # a number past the limits is corrected in the field itself
+        await open_tab(page, 'Secrets')
+        await dialog.get_by_role('button', name='Save', exact=True).click()
+        await page.get_by_text('must be a whole number from 1 to 32').first.wait_for()
+        await playwright.expect(dialog.get_by_role('tab', name='General', exact=True)).to_have_attribute('aria-selected', 'true')
+        await slots.wait_for()
+        assert not store.one("SELECT 1 FROM platform_settings WHERE name='run_slots'")
+        await slots.fill('7')
+        await dialog.get_by_role('button', name='Save', exact=True).click()
+        await dialog.wait_for(state='hidden')
+        assert store.one("SELECT value FROM platform_settings WHERE name='run_slots'")['value'] == '7'
         await browser.close()
 
 
@@ -2588,6 +2656,156 @@ async def test_agent_shell_toggle_switches_chat_and_terminal_with_key_bar(browse
         await browser.close()
 
 
+async def open_agent_terminal(page):
+    await page.get_by_label('Agent view', exact=True).get_by_text('Terminal', exact=True).click()
+    pane = page.locator('.terminal-pane')
+    await pane.get_by_text('Connected: Main Agent', exact=True).wait_for()
+    await page.locator('.terminal-container .xterm-rows').get_by_text('agent-shell-ready').wait_for()
+    return pane
+
+
+async def type_in_terminal(page, text):
+    await page.locator('.terminal-container .xterm-helper-textarea').focus()
+    await page.keyboard.type(text)
+
+
+TERMINAL_FONT = """() => getElement(Number(document.querySelector('.terminal-container .xterm').parentElement.id.slice(1)))
+    .terminal.options.fontSize"""
+
+
+async def test_agent_terminal_is_taken_over_by_the_newest_view_and_reconnects_after_a_lost_connection(browser_app):
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        first = await context.new_page()
+        await login(first, url)
+        await choose_shell_host(first)
+        old = await open_agent_terminal(first)
+        rows = '.terminal-container .xterm-rows'
+
+        second = await context.new_page()
+        await second.goto(first.url)  # following a link to the terminal takes it over, like the toggle does
+        await wait_ready(second)
+        new = second.locator('.terminal-pane')
+        await new.get_by_text('Connected: Main Agent', exact=True).wait_for()
+        await old.get_by_text('This terminal was opened elsewhere.', exact=True).wait_for()
+        await old.get_by_text('Opened elsewhere', exact=True).wait_for()
+        assert 'view=terminal' not in first.url  # a later reload of the old tab does not steal the terminal back
+        # The old tab never takes it back by itself, not even when its own connection to the hub comes back.
+        await first.evaluate('window.socket.io.engine.close()')
+        await first.wait_for_timeout(2500)
+        await playwright.expect(new.get_by_text('Connected: Main Agent', exact=True)).to_be_visible()
+        await playwright.expect(new.get_by_text('This terminal was opened elsewhere.', exact=True)).to_be_hidden()
+
+        # A reload is not the user asking for it (a sleeping phone reloads when it wakes): the session stays where it is.
+        await first.evaluate("history.replaceState(history.state, '', location.href + '&view=terminal')")
+        await first.reload()
+        await wait_ready(first)
+        await old.get_by_text('This terminal was opened elsewhere.', exact=True).wait_for()
+        await playwright.expect(new.get_by_text('Connected: Main Agent', exact=True)).to_be_visible()
+
+        await old.get_by_text('Reconnect', exact=True).click()
+        await old.get_by_text('Connected: Main Agent', exact=True).wait_for()
+        await new.get_by_text('This terminal was opened elsewhere.', exact=True).wait_for()
+        await playwright.expect(old.get_by_text('This terminal was opened elsewhere.', exact=True)).to_be_hidden()
+        assert 'view=terminal' in first.url
+        await second.close()
+
+        # A lost connection to the shell host reconnects by itself.
+        await type_in_terminal(first, 'fixture:drop')
+        await old.get_by_text('Connection lost · reconnecting in 1 s', exact=True).wait_for()
+        await old.get_by_text('Connected: Main Agent', exact=True).wait_for()
+        await first.locator(rows).get_by_text('agent-shell-ready').wait_for()
+        # So does a lost browser connection.
+        await first.evaluate('window.socket.io.engine.close()')
+        await old.get_by_text('Connection lost · reconnecting in 1 s', exact=True).wait_for()
+        await old.get_by_text('Connected: Main Agent', exact=True).wait_for()
+        await type_in_terminal(first, 'typed-after-reconnect')
+        await first.locator(rows).get_by_text(re.compile('typed-after-reconnect')).wait_for()
+
+        # The program ending is not a lost connection: no automatic new session.
+        await type_in_terminal(first, 'fixture:exit')
+        await old.get_by_text('Disconnected', exact=True).wait_for()
+        await first.wait_for_timeout(2500)
+        await playwright.expect(old.get_by_text('Disconnected', exact=True)).to_be_visible()
+        await old.get_by_role('button', name='Reconnect', exact=True).click()
+        await old.get_by_text('Connected: Main Agent', exact=True).wait_for()
+        await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_terminal_text_size_copy_and_touch_scroll(browser_app, width, height):
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height}, has_touch=True)
+        await context.grant_permissions(['clipboard-read', 'clipboard-write'])
+        page = await context.new_page()
+        await login(page, url)
+        await choose_shell_host(page)
+        pane = await open_agent_terminal(page)
+        rows = page.locator('.terminal-container .xterm-rows')
+        assert await page.evaluate(TERMINAL_FONT) == 15
+        await pane.get_by_role('button', name='Terminal text size', exact=True).click()
+        await page.get_by_role('button', name='Larger terminal text', exact=True).click()
+        await page.get_by_role('button', name='Larger terminal text', exact=True).click()
+        assert await page.evaluate(TERMINAL_FONT) == 17
+        await page.keyboard.press('Escape')
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await page.reload()  # the size is this browser's preference
+        await wait_ready(page)
+        await pane.get_by_text('Connected: Main Agent', exact=True).wait_for()
+        await rows.get_by_text('agent-shell-ready').wait_for()
+        await page.wait_for_function(f'({TERMINAL_FONT})() === 17')
+
+        await type_in_terminal(page, 'fixture:copy')
+        for _ in range(50):
+            if await page.evaluate('navigator.clipboard.readText()') == 'copied-by-zellij ü':
+                break
+            await page.wait_for_timeout(100)
+        assert await page.evaluate('navigator.clipboard.readText()') == 'copied-by-zellij ü'
+
+        await type_in_terminal(page, 'fixture:mouse')
+        await rows.get_by_text('mouse-on').wait_for()
+        await page.wait_for_function("""() => document.querySelector('.terminal-container .xterm')
+            .classList.contains('enable-mouse-events')""")
+        box = await page.locator('.terminal-container').bounding_box()
+        x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+        cdp = await context.new_cdp_session(page)
+        await cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]})
+        for step in range(1, 9):
+            await cdp.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': [{'x': x, 'y': y + step * 15}]})
+        await cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+        await rows.get_by_text(re.compile(r'\[<64;')).first.wait_for()  # a swipe down reaches zellij as wheel up
+        await browser.close()
+
+
+async def test_vm_terminal_stays_a_plain_shell_in_every_tab(browser_app):
+    """The lasting agent session must not change VM terminals: no command, no takeover, no agent-only browser handling."""
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        pages = []
+        for _ in range(2):
+            page = await context.new_page()
+            if not pages:
+                await login(page, url)
+            await page.goto(url + '/?vm=00000000-0000-0000-0000-000000000004&mode=ssh')
+            await wait_ready(page)
+            await page.locator('.terminal-container .xterm-rows').get_by_text('vm-shell-ready command=None').wait_for()
+            pages.append(page)
+        for page in pages:
+            pane = page.locator('.terminal-pane')
+            await playwright.expect(pane.get_by_text('Connected: research-vm', exact=True)).to_be_visible()
+            await playwright.expect(pane.get_by_text('This terminal was opened elsewhere.')).to_be_hidden()
+            await playwright.expect(page.locator('.terminal-container[data-ds-agent]')).to_have_count(0)
+            await type_in_terminal(page, 'still-typing')
+            await page.locator('.terminal-container .xterm-rows').get_by_text(re.compile('still-typing')).wait_for()
+        await browser.close()
+
+
 async def test_configure_shows_shell_image_source_and_owner_edit_saves(browser_app):
     url, _ = browser_app
     async with playwright.async_playwright() as p:
@@ -2596,6 +2814,7 @@ async def test_configure_shows_shell_image_source_and_owner_edit_saves(browser_a
         await login(page, url)
         await select_agent(page, 'Research Admin')
         await open_configuration(page)
+        await open_tab(page, 'Advanced')
         await page.get_by_text('Shell image', exact=True).click()
         await page.get_by_text('Default image (nothing added).', exact=True).wait_for()
         await page.get_by_label('Extra harnesses').click()
@@ -2606,6 +2825,7 @@ async def test_configure_shows_shell_image_source_and_owner_edit_saves(browser_a
         await page.get_by_role('button', name='Save', exact=True).click()
         await page.get_by_role('dialog').wait_for(state='hidden')
         await open_configuration(page)
+        await open_tab(page, 'Advanced')
         await page.get_by_text('Shell image', exact=True).click()
         await page.get_by_text('Set on this agent.', exact=True).wait_for()
         await playwright.expect(page.get_by_label('apt packages (Ubuntu, one per line)')).to_have_value('jq\nripgrep')
@@ -2741,6 +2961,137 @@ async def test_browser_desktop_notification_fires_on_run_completion_while_hidden
         await page.wait_for_function('/^\\(1\\) /.test(document.title)')
         await page.wait_for_timeout(2500)
         assert await page.evaluate('window.__notes.length') == 1
+
+@pytest.mark.parametrize('size', [{'width': 1440, 'height': 900}, {'width': 390, 'height': 844}])
+async def test_browser_push_switch_and_tapped_notification(browser_app, size):
+    """The push service is a stub in the page and the fixture never sends; the service worker is the real one."""
+    url, state = browser_app
+    from dirigentenstab.store import Store
+
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch(args=['--ignore-certificate-errors'])  # or no service worker registers
+        context = await browser.new_context(ignore_https_errors=True, viewport=size, permissions=['notifications'])
+        await context.add_init_script('''window.__asked = 0; window.__answer = 'denied'; window.__notes = [];
+            window.Notification = class { constructor(title) { window.__notes.push(title); } close() {}
+              static get permission() { return window.__answer; }
+              static async requestPermission() { window.__asked++; return window.__answer; } };
+            Object.defineProperty(document, 'hidden', {get: () => !!window.__hidden});
+            const subscription = () => localStorage.getItem('stub-push') && ({endpoint: 'https://9.9.9.9/push/browser',
+              toJSON() { return {endpoint: this.endpoint, keys: {
+                p256dh: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4',
+                auth: 'BTBZMqHH6r4Tts7J_aSIgg'}} },
+              async unsubscribe() { localStorage.removeItem('stub-push'); return true }});
+            PushManager.prototype.getSubscription = async () => subscription() || null;
+            PushManager.prototype.subscribe = async options => {
+              if (!options.userVisibleOnly) throw new Error('silent push');
+              localStorage.setItem('stub-push', options.applicationServerKey); return subscription() };''')
+        page = await context.new_page()
+        await login(page, url)
+        switch = page.get_by_role('switch', name='Push notifications on this device', exact=True)
+
+        async def open_settings():
+            await open_sidebar(page)
+            await click_settled(page.get_by_role('button', name='Settings', exact=True))
+            await switch.wait_for()
+
+        store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                      ('push', 'research', '00000000-0000-0000-0000-000000000003', 'Push', 1, store.seal([])))
+        store.execute('INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) VALUES(?,?,?,?,?,?,?)',
+                      ('push', 'push', 'completed', 'research', 1, 1, store.seal([])))
+
+        async def file_request(count):
+            store.execute('INSERT INTO escalation_requests(id,agent_id,conversation_id,run_id,call_id,human_id,command,description,'
+                          "reason,params,status,created,updated) SELECT ?,agent_id,id,id,?,human_id,'x','x','x',?,'pending',?,? "
+                          "FROM conversations WHERE id='push'", (f'push-{count}', str(count), store.seal({}), count, count))
+            await page.get_by_label(f'Escalation requests: {count} pending', exact=True).wait_for(state='attached')
+
+        await open_settings()
+        await playwright.expect(switch).to_have_attribute('aria-checked', 'false')
+        await page.get_by_text(re.compile('iPhone and iPad: first add this page to the Home Screen')).wait_for()
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await page.screenshot(path=str(state / f'push-switch-{size["width"]}.png'), animations='disabled')
+        assert await page.evaluate('window.__asked') == 0  # only a click asks
+        await click_settled(switch)
+        await page.get_by_text(re.compile('Notifications for this page are blocked')).wait_for()
+        await playwright.expect(switch).to_have_attribute('aria-checked', 'false')
+        assert await page.evaluate('window.__asked') == 1
+        assert not store.all('SELECT * FROM push_subscriptions')
+
+        await page.evaluate("window.__answer = 'granted'")
+        await switch.press('Space')  # the keyboard asks as well
+        await page.wait_for_function("!!localStorage.getItem('stub-push')")
+        await playwright.expect(switch).to_have_attribute('aria-checked', 'true')
+        for _ in range(50):
+            if row := store.one('SELECT * FROM push_subscriptions'):
+                break
+            await page.wait_for_timeout(100)
+        assert store.open(row['sealed'])['endpoint'] == 'https://9.9.9.9/push/browser'
+        assert len(await page.evaluate("localStorage.getItem('stub-push')")) == 87  # the hub's public key
+        await click_settled(page.get_by_role('switch', name='Desktop notifications', exact=True))
+        await page.wait_for_function("localStorage.getItem('dirigentenstab.notifications') === '1'")
+        await page.evaluate('window.__hidden = true')
+        await file_request(1)
+        await page.wait_for_timeout(1500)
+        assert await page.evaluate('window.__notes') == []  # push already told this device
+
+        await page.reload()
+        await wait_ready(page)
+        await open_settings()
+        await playwright.expect(switch).to_have_attribute('aria-checked', 'true')
+        assert await page.evaluate('window.__asked') == 0
+        await click_settled(switch)
+        await page.wait_for_function("!localStorage.getItem('stub-push')")
+        await playwright.expect(switch).to_have_attribute('aria-checked', 'false')
+        assert not store.all('SELECT * FROM push_subscriptions')
+        await page.evaluate("window.__answer = 'granted'; window.__hidden = true")
+        await file_request(2)
+        await page.wait_for_function("window.__notes.includes('Escalation request waiting')")  # the page tells again
+        for table, column in (('escalation_requests', 'run_id'), ('chat_runs', 'id'), ('conversations', 'id')):
+            store.execute(f"DELETE FROM {table} WHERE {column}='push'")
+
+        # A delivered message shows the agent only; tapping it opens the hub for that agent's request.
+        worker = context.service_workers[0]
+        shown = await worker.evaluate("""async () => {
+            const opened = [], notes = [];
+            self.clients.openWindow = async target => { opened.push(target) };
+            self.registration.showNotification = async (title, options) => { notes.push([title, options.data, options.tag]) };
+            self.dispatchEvent(new PushEvent('push', {data: JSON.stringify({agent: 'Research Admin'})}));
+            const event = new ExtendableEvent('notificationclick');
+            event.notification = {data: 'Research Admin', close() {}};
+            self.dispatchEvent(event);
+            return {opened, notes}; }""")
+        assert shown == {'opened': ['/?approval=Research%20Admin'],
+                         'notes': [['Research Admin needs your decision', 'Research Admin', 'approval:Research Admin']]}
+        await page.goto(url)
+        await wait_ready(page)
+        await select_agent(page, 'Research Admin')
+        await page.get_by_label('Message', exact=True).fill('escalation fixture')
+        await page.get_by_role('button', name='Send', exact=True).click()
+        await page.get_by_role('button', name='Escalation requests: 1 pending', exact=True).wait_for()
+
+        async def expect_request():
+            dialog = page.get_by_role('dialog').last
+            await dialog.get_by_text(re.compile('^Goal: Rename the research VM')).wait_for()
+            await dialog.get_by_role('button', name='Approve', exact=True).wait_for()
+            assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await page.goto(url + shown['opened'][0])
+        await expect_request()
+        await context.clear_cookies()  # the session ended while the phone was locked
+        await page.goto(url + shown['opened'][0])
+        await page.get_by_label('Username', exact=True).fill('alice')
+        await page.get_by_label('Password', exact=True).fill('wrong')
+        await page.get_by_role('button', name='Sign in', exact=True).click()
+        await page.get_by_role('alert').wait_for()
+        await page.get_by_label('Username', exact=True).fill('alice')
+        await page.get_by_label('Password', exact=True).fill('browser-fixture-password')
+        await page.get_by_role('button', name='Sign in', exact=True).click()
+        await expect_request()
+        manifest = await context.request.get(url + '/manifest.webmanifest', headers={'Cookie': ''})
+        assert manifest.headers['content-type'].startswith('application/manifest+json')
+        assert (await manifest.json())['display'] == 'standalone'
+        await browser.close()
+
 
 @pytest.mark.parametrize('size', [{'width': 1440, 'height': 900}, {'width': 390, 'height': 844}])
 async def test_browser_message_actions_copy_retry_edit_and_code_copy(browser_app, size):
@@ -3224,6 +3575,7 @@ async def test_browser_part_b_qol_accessibility_mobile_wrap_and_dialog_cleanup(b
         # Long unbroken MCP key label wraps without pushing Revoke off-screen, and Configure closes cleanly.
         await open_configuration(page)
         await page.get_by_role('dialog').wait_for()
+        await open_tab(page, 'Tools')
         await page.get_by_text('MCP export', exact=True).click()
         key_input = page.get_by_label('Key label', exact=True)
         await key_input.fill('K' * 64)
@@ -3457,4 +3809,131 @@ async def test_browser_export_global_search_compact_inbox_and_skill_usage(browse
         await reloaded.get_by_text('Usage', exact=True).click()
         await page.wait_for_function("() => localStorage.getItem('dirigentenstab.skill_usage_open') === 'closed'")
         assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_settings_tabs_keep_save_in_view_edits_and_show_the_faulty_field(browser_app, width, height):
+    url, state = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': width, 'height': height})
+        await login(page, url)
+        await open_configuration(page)
+        dialog = page.get_by_role('dialog')
+        save = dialog.get_by_role('button', name='Save', exact=True)
+        await playwright.expect(save).to_be_enabled()
+        for tab in ('Model', 'Prompt', 'Tools', 'Access', 'GPU', 'Advanced'):
+            await open_tab(page, tab)
+            await playwright.expect(save).to_be_in_viewport(ratio=1)
+            assert await page.evaluate("""[document.documentElement, ...document.querySelectorAll(
+                '.q-dialog .q-card, .q-dialog .q-panel')].every(e => e.scrollWidth <= e.clientWidth)""")
+        await open_tab(page, 'Prompt')
+        await page.get_by_label('System prompt', exact=True).fill('Unsaved prompt')
+        await open_tab(page, 'Advanced')
+        await page.get_by_text('Context compaction', exact=True).click()
+        await page.get_by_role('checkbox', name='Automatically compact context', exact=True).click()
+        await page.get_by_label('Compaction provider', exact=True).click()
+        await page.get_by_role('option', name='Empty', exact=True).click()
+        await open_tab(page, 'Prompt')
+        await playwright.expect(page.get_by_label('System prompt', exact=True)).to_have_value('Unsaved prompt')
+        # The phone's virtual keyboard shrinks the visual viewport.
+        await page.set_viewport_size({'width': width, 'height': 500})
+        await playwright.expect(save).to_be_in_viewport(ratio=1)
+        await save.click()
+        await page.get_by_text('Choose a compaction model', exact=False).first.wait_for()
+        await playwright.expect(dialog.get_by_role('tab', name='Advanced', exact=True)).to_have_attribute('aria-selected', 'true')
+        await dialog.get_by_role('button', name='Cancel', exact=True).click()
+        await dialog.wait_for(state='hidden')
+        await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_deletes_provider_and_reads_revoked_conversations(browser_app, width, height):
+    from dirigentenstab.store import Store
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    human = '00000000-0000-0000-0000-000000000003'
+    store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                  ('old', 'research', human, 'Research from before', 1, store.seal(
+                      [{'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'Remember the haystack'}]}])))
+    store.execute("UPDATE agents SET enabled=0 WHERE id='research'")
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height})
+        page = await context.new_page()
+        await login(page, url)
+        await open_sidebar(page)
+        await page.get_by_label('Sidebar view', exact=True).click()
+        await page.get_by_role('option', name='Revoked', exact=True).click()
+        await page.keyboard.press('Escape')
+        await tree_settled(page)
+        await click_settled(page.locator('.q-tree').get_by_text('Research Admin (revoked)', exact=True))
+        await page.get_by_text('Remember the haystack', exact=True).wait_for()
+        await playwright.expect(page.get_by_label('Message', exact=True)).to_be_disabled()
+        await playwright.expect(page.get_by_role('button', name='New conversation', exact=True)).to_be_hidden()
+        await page.get_by_role('button', name='Run details', exact=True).click()
+        menu = page.locator('.run-details-menu')
+        await menu.get_by_role('button', name='Export Markdown').wait_for()
+        for hidden in ('Rename', 'Delete conversation', 'Compact now'):
+            await playwright.expect(menu.get_by_role('button', name=hidden)).to_be_hidden()
+        async with page.expect_download() as download:
+            await menu.get_by_role('button', name='Export Markdown').click()
+        await (await download.value).save_as(state / f'revoked-{width}.md')
+        assert 'Remember the haystack' in (state / f'revoked-{width}.md').read_text()
+        await page.get_by_role('button', name='Run details', exact=True).click()
+        await menu.get_by_role('button', name='Search messages').click()
+        await page.get_by_label('Search messages', exact=True).fill('haystack')
+        await page.get_by_label('Search messages', exact=True).press('Enter')
+        await page.get_by_text('Searched 1 conversations.', exact=True).wait_for()
+        await page.get_by_role('button', name='Close', exact=True).click()
+        await page.get_by_role('dialog').wait_for(state='hidden')
+        await page.screenshot(path=str(state / f'revoked-{width}.png'), animations='disabled')
+        await page.reload()
+        await wait_ready(page)
+        await page.get_by_text('Remember the haystack', exact=True).wait_for()
+
+        # Approvals still arrive while a revoked agent is shown, and a tapped push notification opens its request.
+        main = store.one("SELECT id FROM agents WHERE name='Agents'")['id']
+        store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                      ('ask', main, human, 'Ask', 1, store.seal([])))
+        store.execute('INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) VALUES(?,?,?,?,?,?,?)',
+                      ('ask', 'ask', 'completed', main, 1, 1, store.seal([])))
+        store.execute('INSERT INTO escalation_requests(id,agent_id,conversation_id,run_id,call_id,human_id,command,description,'
+                      'reason,params,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                      ('ask', main, 'ask', 'ask', 'ask', human, 'updateVirtualMachine', 'Rename it', 'Not permitted',
+                       store.seal({}), 'pending', 1, 1))
+        await page.get_by_label('Escalation requests: 1 pending', exact=True).wait_for(state='attached')
+        await playwright.expect(page.get_by_text('Remember the haystack', exact=True)).to_be_visible()
+        tapped = await context.new_page()  # what the service worker opens
+        await tapped.goto(url + '/?approval=Main%20Agent')
+        await tapped.get_by_role('dialog').last.get_by_text(re.compile('^Goal: Rename it')).wait_for()
+        await tapped.close()
+        await page.goto(url + '/?approval=Main%20Agent')  # an installed app reuses its window
+        await page.get_by_role('dialog').last.get_by_text(re.compile('^Goal: Rename it')).wait_for()
+        await page.goto(url)
+        await wait_ready(page)
+
+        await open_sidebar(page)
+        await page.get_by_role('button', name='Settings', exact=True).click()
+        await page.get_by_role('button', name='Model providers', exact=True).click()
+        dialog = page.get_by_role('dialog')
+        delete = dialog.get_by_role('button', name='Delete provider', exact=True)
+        await playwright.expect(delete).to_be_hidden()
+        await dialog.get_by_label('Provider', exact=True).click()
+        await page.get_by_role('option', name='Local fixture', exact=True).click()
+        await delete.click()
+        await page.get_by_text('Local fixture is still in use', exact=True).wait_for()
+        await page.get_by_text(re.compile(r'Used by: Global Admin, Main Agent, ')).wait_for()
+        await page.screenshot(path=str(state / f'delete-refused-{width}.png'), animations='disabled')
+        await page.get_by_role('dialog').last.get_by_role('button', name='Close', exact=True).click()
+        await dialog.get_by_label('Provider', exact=True).click()
+        await page.get_by_role('option', name='Empty', exact=True).click()
+        await delete.click()
+        await page.get_by_text('Delete model provider Empty?', exact=True).wait_for()
+        await page.screenshot(path=str(state / f'delete-confirm-{width}.png'), animations='disabled')
+        await page.get_by_role('button', name='Delete', exact=True).click()
+        await page.get_by_text('Model provider deleted.', exact=True).wait_for()
+        assert not store.one("SELECT 1 FROM providers WHERE id='empty'")
         await browser.close()
