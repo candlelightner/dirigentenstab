@@ -2139,3 +2139,11 @@ async def test_mcp_save_assignment_snapshots_agent_enabled_across_server_switch(
         assign_release.set()
         await asyncio.sleep(0.05)
         assert enabled_calls == [('s1', True)]
+
+
+def test_composer_and_server_share_one_message_limit():
+    import inspect
+    from dirigentenstab import runtime, web_chat
+    assert runtime.MAX_MESSAGE == web_chat.MAX_MESSAGE == 32768
+    source = inspect.getsource(web_chat)
+    assert 'maxlength={MAX_MESSAGE}' in source and '16000' not in source

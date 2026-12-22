@@ -177,6 +177,7 @@ account or registration system; roles come solely from CloudStack.
   is the interrupt-by-sending path: it removes the item, cancels the current execution, preserves its
   progress, and sends that message as the next instruction. With the switch off, every message sent
   to a running conversation interrupts it that way. Interruption never affects any other conversation.
+  A message holds at most 32,768 characters, in the message field as on the server.
   Ctrl+Enter (Cmd+Enter on macOS) in the message field sends, like Send; plain
   Enter inserts a newline.
   The unsent message text is kept in the browser's localStorage per user and conversation (or per

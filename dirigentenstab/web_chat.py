@@ -8,7 +8,7 @@ from nicegui import ui
 
 from .images import ACCEPT, MAX_IMAGE_BYTES, MEDIA_TYPES, data_url, validate_images
 from .diagnostics import diagnose
-from .runtime import deletion_block, export_conversation, iter_history_items
+from .runtime import MAX_MESSAGE, deletion_block, export_conversation, iter_history_items
 from .web_resources import ago
 from .web_sidebar import agent_label
 
@@ -283,7 +283,7 @@ def build_chat_view(ctx):
             ctx.attach_button = ui.button(icon='image').props('flat round aria-label="Attach image"').mark('attach_image')
             ctx.attach_button.on('click', js_handler=f'() => dsImages.pick({ctx.image_upload.id})')
             ctx.prompt = ui.textarea(label='Message', placeholder='Give this agent a task').props(
-                'outlined autogrow rows=1 maxlength=16000 dense').classes('flex-1 min-w-0')
+                f'outlined autogrow rows=1 maxlength={MAX_MESSAGE} dense').classes('flex-1 min-w-0')
             ctx.send_button = ui.button(icon='send').props('aria-label="Send"').mark('Send')
             ctx.stop_button = ui.button(icon='stop', color='negative',
                                     on_click=lambda: protect(ctx.stop_agent)).props('outline aria-label="Stop conversation"').mark('Stop conversation')

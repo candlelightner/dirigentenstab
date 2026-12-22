@@ -67,6 +67,7 @@ from .service import provider_timeout
 
 METADATA_TTL = 300
 INVENTORY_TTL = 10
+MAX_MESSAGE = 32768  # characters; the composer and the server share this limit
 CURRENT_RUN = ContextVar("current_chat_run", default=None)
 
 TOOL_RULES = (
@@ -1533,8 +1534,8 @@ class Runtime:
     async def _accept(self, identity, agent_id, conversation_id, prompt, images):
         """Validate a message for this caller and conversation; return its validated images and the conversation."""
         images = validate_images(images)
-        if not isinstance(prompt, str) or len(prompt) > 32768 or not (prompt.strip() or images):
-            raise ValueError('Message must contain 1–32768 characters')
+        if not isinstance(prompt, str) or len(prompt) > MAX_MESSAGE or not (prompt.strip() or images):
+            raise ValueError(f'Message must contain 1–{MAX_MESSAGE} characters')
         await self.service.authorize(identity, agent_id)
         conversation = await self.restore(identity, conversation_id) if conversation_id else None
         if conversation and conversation['agent_id'] != agent_id:
