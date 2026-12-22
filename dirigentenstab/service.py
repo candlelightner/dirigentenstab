@@ -249,6 +249,22 @@ class Service:
             and (a['id'] != GLOBAL_ADMIN_AGENT or identity['type'] == 1)
         ]
 
+    async def revoked_agents(self, identity, *, domains=None):
+        """Revoked agents whose conversations this human can still read, with the same owner and domain
+        checks as before the revocation. Names only: nothing here touches the agent's credentials."""
+        if identity.get('_agent_id') or identity.get('type') not in {1, 2}:
+            raise PermissionError('A CloudStack administrator account is required')
+        rows = self.store.all('SELECT id,name,domain_id FROM agents WHERE enabled=0 AND EXISTS('
+                              'SELECT 1 FROM conversations WHERE agent_id=agents.id AND human_id=?) ORDER BY name,id',
+                              (identity['userid'],))
+        if not rows:
+            return []
+        if domains is None:
+            domains = (await self.human_call(identity, 'listDomains', {'listall': 'true'})).get('domain', [])
+        visible = {domain['id'] for domain in domains}
+        return [row for row in rows if row['domain_id'] in visible
+                and (row['id'] != GLOBAL_ADMIN_AGENT or identity['type'] == 1)]
+
     async def hierarchy(self, identity):
         if identity['type'] not in {1, 2}:
             raise PermissionError('A CloudStack administrator account is required')
@@ -284,6 +300,7 @@ class Service:
                 'displayname': cs_displays.get(row['id']), 'state': cs_states.get(row['id']), 'workspace': row['id'] in cs_workspaces}
                for row in managed_vms if row['owner_agent'] in visible_agents and (not listed or row['id'] in cs_names)]
         return {'domains': domains, 'agents': agents, 'pending_provisioning': pending,
+                'revoked': await self.revoked_agents(identity, domains=domains),
                 'users': [{k: user.get(k) for k in ('id', 'username', 'domainid', 'account', 'state', 'accounttype')}
                           for user in users if user.get('domainid') in visible],
                 'vms': vms,
@@ -2374,6 +2391,49 @@ class Service:
                 (provider_id, name.strip(), protocol, base_url, encrypted, default_model, extra, timeout_val))
         self.store.audit(identity['userid'], 'configure-provider', provider_id)
         return provider_id
+
+    def agent_names(self, agents):
+        fixed = {APP_ROOT_AGENT: 'Main Agent', GLOBAL_ADMIN_AGENT: 'Global Admin'}
+        return sorted(fixed.get(agent['id'], agent['name']) for agent in agents)
+
+    def _provider_references(self, provider_id):
+        agents = self.store.all('SELECT * FROM agents WHERE enabled=1')
+        using = [a for a in agents if provider_id in (a['provider_id'], a['compaction_provider_id'])]
+        allowed = [a for a in agents if a not in using and a['enabled_providers'] is not None
+                   and provider_id in json.loads(a['enabled_providers'])]
+        return {'using': self.agent_names(using), 'allowed': self.agent_names(allowed),
+                'summary': self.summary_settings()['provider_id'] == provider_id}
+
+    async def provider_references(self, identity, provider_id):
+        """Agents that use a provider directly (they block its deletion) or only have it enabled."""
+        await self.get_provider(identity, provider_id)
+        return self._provider_references(provider_id)
+
+    async def delete_provider(self, identity, provider_id):
+        await self.get_provider(identity, provider_id)
+        async with self._provision_lock:
+            with self.store.connect() as conn:
+                conn.execute('PRAGMA secure_delete=ON')  # the sealed key must not linger in free pages
+                conn.execute('BEGIN IMMEDIATE')
+                references = self._provider_references(provider_id)
+                if references['using']:
+                    raise ValueError('Model provider is still used by: ' + ', '.join(references['using']))
+                # Only revoked agents and provisioning journals can still point here.
+                conn.execute('UPDATE agents SET provider_id=NULL WHERE provider_id=?', (provider_id,))
+                conn.execute("UPDATE agents SET compaction_provider_id=NULL,compaction_model='' "
+                             'WHERE compaction_provider_id=?', (provider_id,))
+                conn.execute('UPDATE provisioning SET provider_id=NULL WHERE provider_id=?', (provider_id,))
+                for row in conn.execute('SELECT id,enabled_providers FROM agents '
+                                        'WHERE enabled_providers IS NOT NULL').fetchall():
+                    conn.execute('UPDATE agents SET enabled_providers=? WHERE id=?', (json.dumps(
+                        [item for item in json.loads(row['enabled_providers']) if item != provider_id]), row['id']))
+                if references['summary']:
+                    conn.execute("UPDATE platform_settings SET value='' "
+                                 "WHERE name IN ('summary_provider_id','summary_model')")
+                conn.execute('DELETE FROM platform_settings WHERE name=?', ('model_catalogue:' + provider_id,))
+                conn.execute('DELETE FROM providers WHERE id=?', (provider_id,))
+            self.store.all('PRAGMA wal_checkpoint(TRUNCATE)')  # nor in the write-ahead log
+        self.store.audit(identity['userid'], 'delete-provider', provider_id)
 
     async def update_agent(self, identity, agent_id, provider_id, model, instructions,
                            *, thinking=None, compaction_provider_id=_UNSET, compaction_model=_UNSET,

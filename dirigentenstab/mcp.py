@@ -132,6 +132,45 @@ class MCP:
         self.store.audit(identity['userid'], 'configure-mcp-server', server_id)
         return server_id
 
+    def _references(self, server_id):
+        """Enabled agents as (directly assigned, only holding an inactive assignment, affected by removal)."""
+        agents = self.store.all('SELECT * FROM agents WHERE enabled=1')
+        assigned = {row['agent_id'] for row in self.store.all(
+            "SELECT agent_id FROM mcp_assignments WHERE server_id=? AND tools<>'[]'", (server_id,))}
+        selected = [a for a in agents if server_id in self.selected_servers(a)]
+        using = [a for a in selected if a['id'] in assigned]
+        return (using, [a for a in agents if a['id'] in assigned and a not in using],
+                [a['id'] for a in selected if self._tools(a['id'], server_id)])
+
+    async def server_references(self, identity, server_id):
+        """Agents that use a server directly (they block its deletion) or only keep tools selected for it."""
+        if not await self._can_manage_servers(identity):
+            raise PermissionError('MCP endpoint configuration requires a platform administrator')
+        if not self.store.one('SELECT id FROM mcp_servers WHERE id=?', (server_id,)):
+            raise ValueError('MCP server is unavailable')
+        using, inactive, _ = self._references(server_id)
+        return {'using': self.service.agent_names(using), 'allowed': self.service.agent_names(inactive)}
+
+    async def delete_server(self, identity, server_id):
+        references = await self.server_references(identity, server_id)
+        if references['using']:
+            raise ValueError('MCP server is still used by: ' + ', '.join(references['using']))
+        # Global Admin's implicit all-tools access is not an assignment, but its runs must drop the server.
+        async with self.service.configuration_change(self._references(server_id)[2]):
+            with self.store.connect() as conn:
+                conn.execute('PRAGMA secure_delete=ON')  # the sealed token must not linger in free pages
+                conn.execute('BEGIN IMMEDIATE')
+                if using := self._references(server_id)[0]:
+                    raise ValueError('MCP server is still used by: ' + ', '.join(self.service.agent_names(using)))
+                conn.execute('DELETE FROM mcp_assignments WHERE server_id=?', (server_id,))
+                for row in conn.execute('SELECT id,enabled_mcp_servers FROM agents '
+                                        'WHERE enabled_mcp_servers IS NOT NULL').fetchall():
+                    conn.execute('UPDATE agents SET enabled_mcp_servers=? WHERE id=?', (json.dumps(
+                        [item for item in json.loads(row['enabled_mcp_servers']) if item != server_id]), row['id']))
+                conn.execute('DELETE FROM mcp_servers WHERE id=?', (server_id,))
+            self.store.all('PRAGMA wal_checkpoint(TRUNCATE)')  # nor in the write-ahead log
+        self.store.audit(identity['userid'], 'delete-mcp-server', server_id)
+
     async def discover(self, identity, agent_id, server_id):
         agent = await self.service.authorize(identity, agent_id)
         server = self.store.one('SELECT * FROM mcp_servers WHERE id=? AND enabled=1', (server_id,))

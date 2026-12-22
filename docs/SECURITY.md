@@ -42,6 +42,8 @@ Managed cloud-init disables password and root SSH and gives the guest's non-root
 
 ## Named secrets
 
+Deleting a model provider or MCP server removes its sealed key, headers or token from the database and its write-ahead log. Backups and pre-upgrade database copies made earlier still contain them; revoke the credential at its issuer if it must stop working. Revoked agents' conversations stay readable only by the human who owns them, under the same CloudStack domain check as before; the agent stays disabled.
+
 The platform administrator sets named secrets (for example `gh` tokens) in Platform settings. They are write-only, Fernet-sealed with the master key, and replaced or deleted but never displayed. Agents see only the names granted to them; grants follow strict ancestor inheritance and an unset selection grants nothing. The hub substitutes `{{secret:NAME}}` at execution time in the `env` of `run_vm_command` and in the content of `write_vm_secret_file` (a mode 600 file on an enrolled VM). The value travels over the guest SSH channel's stdin, never on a command line. Unknown or ungranted names fail closed. Tool results, histories and events are scrubbed of the exact value and its base64 and URL-encoded forms.
 
 Limits: this guards against accidental leaks, not hostile agents. An agent with a shell on the VM can read the value (for example from the environment of its own command or from the written file), and encodings other than those above are not recognized. Values shorter than 8 characters are refused so scrubbing stays reliable.

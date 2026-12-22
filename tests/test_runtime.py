@@ -135,6 +135,9 @@ def service(tmp_path):
                 raise PermissionError('not authorized')
             return store.all("SELECT * FROM agents WHERE enabled=1 AND id != 'other'")
 
+        async def revoked_agents(self, identity):
+            return []
+
         async def execute(self, agent_id, command, params):
             self.executions.append((agent_id, command, params))
             return {'result': 'SUPERSECRET VM ready'}

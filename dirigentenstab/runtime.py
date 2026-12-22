@@ -728,8 +728,15 @@ class Runtime:
         return {'context_window': window, 'response_reserve': reserve,
                 'usable_tokens': window - reserve if window else None, 'source': source}
 
-    async def conversations(self, identity, agent_id):
-        await self.service.authorize(identity, agent_id)
+    async def _authorize_read(self, identity, agent_id, revoked):
+        # A human keeps reading after revocation (same domain check); nothing that acts passes revoked=True.
+        if revoked and not identity.get('_agent_id'):
+            await self.service.authorize(identity, agent_id, include_disabled=True)
+        else:
+            await self.service.authorize(identity, agent_id)
+
+    async def conversations(self, identity, agent_id, *, revoked=False):
+        await self._authorize_read(identity, agent_id, revoked)
         return self.service.store.all(
             "SELECT c.id,c.title,c.created,c.pinned,COALESCE(r.updated,c.created) AS activity,"
             "r.id AS operation_id,r.status,r.updated,s.seen FROM conversations c "
@@ -763,8 +770,12 @@ class Runtime:
 
         Histories decrypt one batch at a time in a thread; `on_progress(found, searched, total)` runs after each
         batch, and cancelling the task stops the search there."""
+        revoked = ([] if identity.get('_agent_id')
+                   else [a['id'] for a in await self.service.revoked_agents(identity)])
         if all_agents:
-            targets = [a['id'] for a in await self.service.visible_agents(identity)]
+            targets = [a['id'] for a in await self.service.visible_agents(identity)] + revoked
+        elif agent_id in revoked:
+            targets = [agent_id]
         else:
             await self.service.authorize(identity, agent_id)
             targets = [agent_id]
@@ -951,12 +962,12 @@ class Runtime:
             self.service.store.audit(identity['userid'], 'delete_conversation', conversation_id)
         self.locks.pop(conversation_id, None)
 
-    async def restore(self, identity, conversation_id):
+    async def restore(self, identity, conversation_id, *, revoked=False):
         conversation = self.service.store.one('SELECT * FROM conversations WHERE id=? AND human_id=?',
                                               (conversation_id, identity['userid']))
         if not conversation:
             raise PermissionError('Conversation is not accessible')
-        await self.service.authorize(identity, conversation['agent_id'])
+        await self._authorize_read(identity, conversation['agent_id'], revoked)
         # Large encrypted histories must not delay Socket.IO heartbeats.
         return await asyncio.to_thread(self._restore, conversation)
 
