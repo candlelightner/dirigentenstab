@@ -41,3 +41,10 @@ Every hub agent run receives three ordered layers:
 - Slow local models (e.g. `llama.cpp` on large prompts or reasoning models) may exceed the 60 s default; raise **Request timeout (seconds)** in **Settings → Model providers** (up to 1800 s).
 - Always run **Test tool calling** after changing provider, protocol (`chat` vs. `responses`), or model ID — it verifies a live nonce round-trip through the `probe` tool.
 - If `context_window` is not advertised by `/v1/models`, enter it manually in **Configure → Context compaction** so automatic compaction and the usage meter work accurately.
+
+## 6. Agent Terminals (lasting sessions)
+
+- **"No lasting session: this shell image is outdated":** the shell host still has an image without zellij, so the tab holds a plain shell. Update the hub first, then **Platform settings → Re-run setup with Main Agent** (or rebuild `dirigentenstab-shell:latest` from `docker/agent-shell/` at the hub's tag). Each agent's container is recreated from the new image on its next terminal open; homes and logins stay, running programs do not.
+- **A running session disappeared:** it ends when the shell exits, when the container is recreated (new image, changed grants, login sharing, home size, shell key or tunnel URL), at once when a secret or shared login is withdrawn (audit `retire-agent-shell`), and when the container, Docker or the shell host restarts. Closing tabs and restarting the hub do not end it.
+- **The session hangs or looks broken:** typing `exit` in the shell ends it. Otherwise, on the shell host, `sudo docker exec -u dev ws-<agent id> pkill zellij` ends the session; the next open starts a new one.
+- **Keys and copying:** zellij takes no key bindings. A lone `Alt+P`, `Alt+_` or `Alt+Esc` arrives after about a second. A lone `Ctrl+\` arrives with the next key (it starts Docker's detach sequence): press it twice to send `SIGQUIT`. Drag copies to the clipboard (needs HTTPS); Shift+drag selects with the browser terminal.

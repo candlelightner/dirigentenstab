@@ -16,7 +16,10 @@ import asyncssh
 import uvicorn
 from starlette.responses import PlainTextResponse
 
+from .shell_image import grants
+
 SHELL_TUNNEL_PORT = 3901
+SWEEP_SECONDS = 30
 GATEWAY = "{{(index .IPAM.Config 0).Gateway}}"
 log = logging.getLogger(__name__)
 
@@ -36,6 +39,41 @@ class Restricted:
         if scope['type'] == 'websocket':
             await receive()
             await send({'type': 'websocket.close', 'code': 1008})
+
+
+async def retire_withdrawn(service, conn):
+    """Remove agent containers that still hold a secret or login that was withdrawn since they were created.
+
+    A container's environment is fixed when it is created and its terminal session lasts for days, so waiting for the
+    next terminal open (which recreates it) would keep a revoked secret in use. Homes are volumes and stay.
+    """
+    from .service import SHELL_AGENT, SHELL_ENV_DIR
+    listed = await conn.run('sudo -n docker ps -a --filter label=dirigentenstab.grants --format "{{.Names}}"', check=False)
+    for name in listed.stdout.split() if not listed.returncode else ():
+        agent_id = name.removeprefix('ws-')
+        if not name.startswith('ws-') or not SHELL_AGENT.fullmatch(agent_id):
+            continue
+        agent = service.store.one('SELECT * FROM agents WHERE id=?', (agent_id,))
+        lock = service._shell_locks.setdefault(agent_id, asyncio.Lock())
+        if not agent or lock.locked():  # not one of this hub's agents, or being (re)created right now
+            continue
+        async with lock:
+            found = await conn.run(f"sudo -n docker inspect -f '{{{{index .Config.Labels \"dirigentenstab.grants\"}}}}' {name}", check=False)
+            held = set(found.stdout.strip().split(',')) - {''} if not found.returncode else set()
+            if not held:
+                continue
+            try:
+                withdrawn = 'logins' in held and not service.shell_share_logins()
+                if not withdrawn and held - {'logins'}:  # asks CloudStack for the agent's ancestry, so only when needed
+                    withdrawn = bool(held - {'logins'} - set(grants((await service.shell_secrets(agent))[2], False)))
+            except Exception as exc:  # unverifiable now: the next sweep tries again
+                log.warning('Shell grant check for %s failed: %s', agent_id, type(exc).__name__)
+                continue
+            if withdrawn:
+                service.close_agent_terminal_sessions(agent_id, 'withdrawn')
+                service.store.audit('hub', 'retire-agent-shell', agent_id)
+                await conn.run(f'sudo -n docker rm -f {name}', check=False)
+                await conn.run(f'sudo -n rm -f {SHELL_ENV_DIR}/{agent_id}.env', check=False)
 
 
 class ShellTunnel:
@@ -160,6 +198,7 @@ class ShellTunnel:
         address, _ = await self.service.vm_address(await self.service.agent(record['owner_agent']), host)
         conn = await self.service.ssh_connect(address, record, keepalive_interval=15, keepalive_count_max=3)
         try:
+            await self._sweep(conn)  # before the forward, so it also runs where sshd refuses that
             async with asyncio.timeout(20):
                 found = await conn.run(f"sudo -n docker network inspect -f '{GATEWAY}' {SHELL_NETWORK}", check=False)
             gateway = found.stdout.strip()
@@ -175,6 +214,20 @@ class ShellTunnel:
             if not bound.returncode and f'{gateway}:{SHELL_TUNNEL_PORT}' not in bound.stdout:
                 raise RuntimeError('sshd did not listen on the shell network gateway (GatewayPorts clientspecified missing)')
             self.up, self.error = True, ''
-            await conn.wait_closed()
+            closed = asyncio.ensure_future(conn.wait_closed())
+            try:
+                while not (await asyncio.wait({closed}, timeout=SWEEP_SECONDS))[0]:
+                    await self._sweep(conn)
+            finally:
+                closed.cancel()
         finally:
             conn.close()
+
+    async def _sweep(self, conn):
+        try:
+            async with asyncio.timeout(60):
+                await retire_withdrawn(self.service, conn)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # never takes the tunnel down
+            log.warning('Shell grant sweep failed: %s', type(exc).__name__)

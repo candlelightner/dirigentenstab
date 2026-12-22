@@ -1,25 +1,28 @@
 import hashlib
 import json
 import os
+import re
+import shlex
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from cryptography.fernet import Fernet
 
-from dirigentenstab import mcp_export
+from dirigentenstab import mcp_export, shell_image, shell_tunnel
 from dirigentenstab.limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT
 from dirigentenstab.service import SHELL_TAG, Service
 from dirigentenstab.store import Store
-from dirigentenstab.web_vm import Mods, arrow, modified
+from dirigentenstab.web_vm import Mods, TerminalSession, XtermSSHSession, arrow, modified
 
 OWNER = {'userid': 'owner', 'type': 1}
 AGENT = 'a' * 32
 URL = f'http://172.30.0.1:3901/mcp/{"a" * 32}'
-CONFIG = hashlib.sha256(json.dumps([[], True, 5, URL]).encode()).hexdigest()[:32]  # no secrets, sharing on, 5 GiB, tunnel URL
+CONFIG = hashlib.sha256(json.dumps([[], True, 5, URL, '--init']).encode()).hexdigest()[:32]  # no secrets, sharing on, 5 GiB, tunnel URL, run options
 
 
 @pytest.fixture
@@ -162,7 +165,7 @@ async def test_ensure_creates_container_with_env_file_over_stdin_only(svc):
     install = next(c for c in conn.commands if 'install -D' in c)
     assert install == f'sudo -n install -D -m 600 /dev/stdin /var/lib/dirigentenstab-shells/{AGENT}.env'
     run = next(c for c in conn.commands if c.startswith('sudo -n docker run'))
-    assert run.startswith('sudo -n docker run -d --name ws-' + AGENT)
+    assert run.startswith('sudo -n docker run -d --init --name ws-' + AGENT)  # an init reaps ended sessions
     for part in ('--hostname team-alpha', '--restart unless-stopped', '--network dirigentenstab-shells',
                  '--label dirigentenstab.key=key1', f'-v ws-home-{AGENT}:/home/dev',
                  'dirigentenstab-shell:latest'):
@@ -187,6 +190,15 @@ async def test_ensure_starts_stopped_reuses_running_recreates_on_new_key_and_req
     assert any(c.startswith('sudo -n docker run') for c in rotated.commands)
     with pytest.raises(RuntimeError, match='run the agent-shell-host skill'):
         await svc.ensure_agent_shell(FakeConn(ready=False), agent, 'key1', 't')
+
+
+async def test_a_container_created_without_the_run_options_is_recreated(svc):
+    agent = await svc.agent(AGENT)
+    before = hashlib.sha256(json.dumps([[], True, 5, URL]).encode()).hexdigest()[:32]  # the label without '--init'
+    conn = FakeConn('true key1 sha256:base ' + before)
+    await svc.ensure_agent_shell(conn, agent, 'key1', 't')
+    assert any(c.startswith('sudo -n docker rm -f') for c in conn.commands)
+    assert any(c.startswith('sudo -n docker run -d --init ') for c in conn.commands)
 
 
 def test_shell_key_is_minted_once_reused_and_reminted_after_revocation(svc):
@@ -682,7 +694,8 @@ async def test_concurrent_open_agent_shell_mints_only_one_shell_key(svc, monkeyp
     async def vm_address(owner_agent, host):
         return '10.50.0.2', {}
 
-    async def ssh_connect(address, record):
+    async def ssh_connect(address, record, **options):
+        assert options['keepalive_interval']  # a dead link to the shell host must be noticed
         return FakeConn()
 
     monkeypatch.setattr(svc, 'authorize', authorize)
@@ -690,5 +703,216 @@ async def test_concurrent_open_agent_shell_mints_only_one_shell_key(svc, monkeyp
     monkeypatch.setattr(svc, 'ssh_connect', ssh_connect)
     monkeypatch.setattr(svc.shell_tunnel, 'follow', lambda host: asyncio.sleep(0))
     monkeypatch.setattr(svc.shell_tunnel, 'wait_ready', lambda: asyncio.sleep(0, result=''))
-    await asyncio.gather(svc.open_agent_shell(OWNER, AGENT), svc.open_agent_shell(OWNER, AGENT))
+    (_, command), _ = await asyncio.gather(svc.open_agent_shell(OWNER, AGENT), svc.open_agent_shell(OWNER, AGENT))
+    # One fixed command: nothing but the validated agent id varies.
+    assert command == (f"sudo -n docker exec -it --detach-keys 'ctrl-\\,ctrl-@,ctrl-^' -u dev -w /home/dev ws-{AGENT} "
+                       f'bash -lc {shlex.quote(shell_image.ATTACH)}')
     assert svc.store.one("SELECT COUNT(*) AS n FROM mcp_export_keys WHERE agent_id=? AND label='shell'", (AGENT,))['n'] == 1
+
+
+IMAGE_DIR = Path(__file__).parent.parent / 'docker' / 'agent-shell'
+
+
+def view(svc, vm_id, agent):
+    ended = []
+    session = TerminalSession('owner', vm_id, None, None, None, agent=agent, on_end=ended.append)
+    svc.register_terminal_session(session)
+    return session, ended
+
+
+def test_takeover_ends_only_the_other_views_of_that_agent_and_never_a_vm_terminal(svc):
+    old, old_ended = view(svc, AGENT, True)
+    other, other_ended = view(svc, APP_ROOT_AGENT, True)
+    vm, vm_ended = view(svc, AGENT, False)  # even a VM terminal whose id matched
+    new, new_ended = view(svc, AGENT, True)
+    svc.close_agent_terminal_sessions(AGENT, 'elsewhere', keep=new)
+    assert old.closed and old_ended == ['elsewhere']
+    assert not any(s.closed for s in (other, vm, new)) and other_ended == vm_ended == new_ended == []
+    assert sorted(map(id, svc._terminal_sessions.values())) == sorted(map(id, (other, vm, new)))
+
+
+async def test_vm_terminal_path_has_no_lasting_session_options(svc, monkeypatch):
+    """VM terminals stay a plain SSH shell: no command, no keepalive, no takeover."""
+    seen = []
+
+    async def target_vm(identity, vm_id):
+        return '10.50.0.2', {'username': 'dirigent'}, {'id': vm_id}
+
+    async def ssh_connect(*args, **options):
+        seen.append((len(args), options))
+        return 'conn'
+
+    monkeypatch.setattr(svc, 'target_vm', target_vm)
+    monkeypatch.setattr(svc, 'ssh_connect', ssh_connect)
+    assert await svc.open_vm_terminal_connection(OWNER, 'vm-main') == ('conn', {'id': 'vm-main'})
+    assert seen == [(2, {})]
+
+
+def test_channel_loss_is_told_apart_from_the_program_ending():
+    lost = XtermSSHSession(None, lambda error: None)
+    ended = XtermSSHSession(None, lambda error: None)
+    ended.exit_status_received(0)
+    assert not lost.exited and ended.exited
+
+
+async def test_grants_label_marks_secret_versions_and_shared_logins_without_names_or_values(svc, agent):
+    svc.save_secret(OWNER, 'GH_TOKEN', 'ghp_abcdefgh')
+    grant(svc, ['GH_TOKEN'])
+    conn = FakeConn()
+    await svc.ensure_agent_shell(conn, agent, 'key1', 't')
+    run = run_cmd(conn, 'sudo -n docker run')
+    marks = run.split('dirigentenstab.grants=')[1].split()[0].split(',')
+    assert marks == shell_image.grants((await svc.shell_secrets(agent))[2], True)
+    assert len(marks) == 2 and marks[1] == 'logins' and 'GH_TOKEN' not in marks[0] and 'ghp_' not in run
+
+
+async def test_recreating_a_running_container_says_the_session_is_new(svc, agent):
+    seen = []
+    await svc.ensure_agent_shell(FakeConn('true oldkey sha256:base ' + CONFIG), agent, 'key1', 't', progress=seen.append)
+    assert 'New session: the shell image or its settings changed' in seen
+    seen.clear()
+    await svc.ensure_agent_shell(FakeConn(), agent, 'key1', 't', progress=seen.append)
+    assert not any(text.startswith('New session') for text in seen)
+
+
+class SweepConn:
+    """A shell host with containers as {name: grants label}."""
+
+    def __init__(self, containers):
+        self.containers, self.commands = containers, []
+
+    async def run(self, command, check=True):
+        self.commands.append(command)
+        out = SimpleNamespace(returncode=0, stdout='', stderr='')
+        if ' ps ' in command:
+            out.stdout = '\n'.join(self.containers) + '\n'
+        elif ' inspect ' in command:
+            out.stdout = self.containers[command.split()[-1]] + '\n'
+        return out
+
+    def removed(self):
+        return [c.split()[-1] for c in self.commands if 'docker rm -f' in c]
+
+
+async def test_withdrawn_secret_or_login_removes_the_container_and_ends_its_views(svc):
+    svc.save_secret(OWNER, 'GH_TOKEN', 'ghp_abcdefgh')
+    svc.save_secret(OWNER, 'OTHER', 'other-value-1')
+    grant(svc, ['GH_TOKEN'])
+    agent = await svc.agent(AGENT)
+    label = ','.join(shell_image.grants((await svc.shell_secrets(agent))[2], True))
+    name = 'ws-' + AGENT
+
+    async def swept(label=label, name=name):
+        conn = SweepConn({name: label})
+        session, ended = view(svc, AGENT, True)
+        await shell_tunnel.retire_withdrawn(svc, conn)
+        assert ended == (['withdrawn'] if conn.removed() else [])
+        svc.unregister_terminal_session(session)
+        return conn
+
+    assert not (await swept()).removed()
+    grant(svc, ['GH_TOKEN', 'OTHER'])  # a new grant waits for the next open
+    assert not (await swept()).removed()
+    grant(svc, [])  # revoked
+    conn = await swept()
+    assert conn.removed() == [name] and f'sudo -n rm -f /var/lib/dirigentenstab-shells/{AGENT}.env' in conn.commands
+    grant(svc, ['GH_TOKEN'])
+    svc.store.execute("UPDATE secrets SET updated=updated+1 WHERE name='GH_TOKEN'")  # rotated: the old value is withdrawn
+    assert (await swept()).removed() == [name]
+    svc.delete_secret(OWNER, 'GH_TOKEN')
+    assert (await swept()).removed() == [name]
+    assert not (await swept('logins')).removed()
+    svc.save_agent_shell_storage(OWNER, False, 5)  # sharing off withdraws every other agent's logins
+    assert (await swept('logins')).removed() == [name]
+    for label_, name_ in (('', name), ('logins', 'ws-unknown-agent'), ('logins', 'other-container')):
+        assert not (await swept(label_, name_)).removed()
+
+
+async def test_grant_sweep_leaves_the_container_when_the_grants_cannot_be_verified(svc):
+    async def unreachable(agent):
+        raise ConnectionError('CloudStack unreachable')
+
+    svc.shell_secrets = unreachable
+    conn = SweepConn({'ws-' + AGENT: 'abc,logins'})
+    await shell_tunnel.retire_withdrawn(svc, conn)
+    assert not conn.removed()
+
+
+def run_attach(tmp_path, stubs, stdin=''):
+    """The hub's fixed command in a container stand-in: stub programs first on PATH, an empty home."""
+    for name, body in stubs.items():
+        (tmp_path / name).write_text('#!/bin/sh\n' + body + '\n')
+        (tmp_path / name).chmod(0o755)
+    return subprocess.run(['bash', '-c', shell_image.ATTACH], input=stdin, capture_output=True, text=True, timeout=30,
+                          env={'PATH': f'{tmp_path}:/usr/bin:/bin', 'HOME': str(tmp_path)})
+
+
+@pytest.mark.skipif(shutil.which('dirigentenstab-terminal') is not None, reason='running inside an agent shell')
+def test_attach_falls_back_to_a_plain_shell_with_a_hint_on_an_older_image(tmp_path):
+    old = run_attach(tmp_path, {}, 'echo plain-shell-runs\n')
+    assert 'shell image is outdated' in old.stdout and old.stdout.count('\n') >= 2 and 'plain-shell-runs' in old.stdout
+    new = run_attach(tmp_path, {'dirigentenstab-terminal': 'echo attached'})
+    assert new.stdout.strip() == 'attached'
+
+
+def test_attach_script_detaches_earlier_clients_before_it_attaches_the_one_session(tmp_path):
+    log = tmp_path / 'calls'
+    for name in ('pkill', 'pgrep', 'zellij'):
+        (tmp_path / name).write_text(f'#!/bin/sh\necho "{name} $*" >> {log}\n' + ('exit 1\n' if name == 'pgrep' else ''))
+        (tmp_path / name).chmod(0o755)
+    subprocess.run(['sh', str(terminal_script(tmp_path))], check=True, timeout=30, env={'PATH': f'{tmp_path}:/usr/bin:/bin'})
+    calls = log.read_text().splitlines()
+    client = '^zellij --config /etc/dirigentenstab/zellij.kdl attach '
+    assert calls[0] == f'pkill -HUP -f {client}' and calls[1] == f'pgrep -f {client}'
+    assert calls[-1] == 'zellij --config /etc/dirigentenstab/zellij.kdl attach --create dirigentenstab'
+
+
+def terminal_script(tmp_path):
+    """The attach script with its lock and pid file in the test's own directory."""
+    script = tmp_path / 'dirigentenstab-terminal'
+    text = (IMAGE_DIR / 'dirigentenstab-terminal').read_text()
+    script.write_text(text.replace('run=/tmp/dirigentenstab-terminal ', f'run={tmp_path}/run '))
+    return script
+
+
+def test_attaches_take_turns_and_end_the_one_that_has_not_become_zellij_yet(tmp_path):
+    # pgrep and pkill find nothing: only the lock and the recorded pid can end the earlier attach. (No exec in the
+    # zellij stub: its command line must keep naming zellij.kdl, as zellij's does.)
+    for name, body in (('pkill', 'exit 1'), ('pgrep', 'exit 1'), ('zellij', 'sleep 10')):
+        (tmp_path / name).write_text(f'#!/bin/sh\n{body}\n')
+        (tmp_path / name).chmod(0o755)
+    script = terminal_script(tmp_path)
+    env = {'PATH': f'{tmp_path}:/usr/bin:/bin'}
+    attaches = [subprocess.Popen(['sh', str(script)], env=env) for _ in range(8)]
+    try:
+        deadline = time.monotonic() + 20
+        while sum(p.poll() is None for p in attaches) > 1 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        time.sleep(0.5)
+        running = [p for p in attaches if p.poll() is None]
+        assert [p.pid for p in running] == [int((tmp_path / 'run.pid').read_text())]
+    finally:
+        for p in attaches:
+            p.kill()
+            p.wait()
+    # The lock went with its holders: the next attach does not wait for it.
+    assert subprocess.run(['flock', '-n', str(tmp_path / 'run.lock'), 'true']).returncode == 0
+
+
+def test_image_pins_verified_zellij_and_its_config_takes_nothing_from_the_programs_inside():
+    dockerfile = (IMAGE_DIR / 'Dockerfile').read_text()
+    assert 'releases/download/v0.46.1/zellij-no-web-$arch-unknown-linux-musl.tar.gz' in dockerfile
+    assert 'sha256sum -c -' in dockerfile and 'tmux' not in dockerfile and 'procps' in dockerfile
+    for arch in ('x86_64', 'aarch64'):
+        assert re.search(arch + r'\) sum=[0-9a-f]{64} ;;', dockerfile)
+    config = (IMAGE_DIR / 'zellij.kdl').read_text()
+    for line in ('default_mode "locked"', 'keybinds clear-defaults=true {\n}', 'session_serialization false',
+                 'on_force_close "detach"', 'scroll_mode_sync false', 'show_startup_tips false', 'show_release_notes false',
+                 'default_layout "zellij-layout"', 'layout_dir "/etc/dirigentenstab"'):
+        assert line in config
+    layout = (IMAGE_DIR / 'zellij-layout.kdl').read_text()
+    assert 'plugin' not in layout and 'close_on_exit=true' in layout and 'action write 0' in layout
+    assert 'LANG=C.UTF-8' in dockerfile
+    skill = (Path(__file__).parent.parent / 'dirigentenstab' / 'skills' / 'agent-shell-host.md').read_text()
+    for name in ('dirigentenstab-terminal', 'zellij.kdl', 'zellij-layout.kdl'):
+        assert name in skill  # the setup downloads the build context file by file

@@ -1,0 +1,8 @@
+// One login shell and nothing else; leaving it ends the session.
+// zellij 0.46.1 can miss that end while background jobs still hold the terminal, until something writes to the pane: so
+// if the server ($PPID) is still there a second after the shell left, send it a NUL byte. The jobs are left alone.
+layout {
+    pane command="sh" borderless=true close_on_exit=true {
+        args "-c" "bash -l; setsid -f sh -c \"sleep 1; kill -0 $PPID && exec zellij --session dirigentenstab action write 0\" </dev/null >/dev/null 2>&1"
+    }
+}

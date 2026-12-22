@@ -1799,6 +1799,13 @@ class Service:
                     pass
                 self._terminal_sessions.pop(sid, None)
 
+    def close_agent_terminal_sessions(self, agent_id, reason, keep=None):
+        """End the other hub views of an agent's lasting session (never a VM terminal) and tell each why."""
+        for sid, session in list(self._terminal_sessions.items()):
+            if session is not keep and getattr(session, 'agent', False) and session.vm_id == agent_id:
+                self._terminal_sessions.pop(sid, None)
+                session.end(reason)
+
     def close_all_terminal_sessions(self):
         for sid, session in list(self._terminal_sessions.items()):
             try:
@@ -2040,7 +2047,7 @@ class Service:
             raise ValueError('No agent shell host is configured')
         self.store.audit(identity['userid'], 'open-agent-shell', agent_id)
         address, _ = await self.vm_address(await self.agent(record['owner_agent']), host)
-        conn = await self.ssh_connect(address, record)
+        conn = await self.ssh_connect(address, record, keepalive_interval=15, keepalive_count_max=3)  # notice a dead link
         try:
             await self.ensure_agent_shell(conn, agent, progress=progress, created_by=identity['userid'])
             await self.shell_tunnel.follow(host)
@@ -2049,7 +2056,8 @@ class Service:
         except BaseException:
             conn.close()
             raise
-        return conn, f'sudo -n docker exec -it -u dev -w /home/dev ws-{agent_id} bash -l'
+        return conn, (f'sudo -n docker exec -it --detach-keys {shlex.quote(shell_image.DETACH_KEYS)} -u dev -w /home/dev ws-{agent_id} '
+                      f'bash -lc {shlex.quote(shell_image.ATTACH)}')
 
     async def ensure_agent_shell(self, conn, agent, key_id=None, token=None, progress=None, *, created_by=None):
         """Idempotently build the agent's image, create or start its container; the token travels only over SSH stdin.
@@ -2098,7 +2106,8 @@ class Service:
         name, env_file = 'ws-' + agent['id'], f"{SHELL_ENV_DIR}/{agent['id']}.env"
         share, gib = self.shell_share_logins(), self.shell_home_gib()
         secrets, skipped, marks = await self.shell_secrets(agent)
-        config = hashlib.sha256(json.dumps([marks, share, gib, url]).encode()).hexdigest()[:32]  # names and timestamps only
+        # names and timestamps only; '--init' stands for the run options, so containers created without it are recreated
+        config = hashlib.sha256(json.dumps([marks, share, gib, url, '--init']).encode()).hexdigest()[:32]
         inspect_format = '{{.State.Running}} {{index .Config.Labels "dirigentenstab.key"}} {{.Image}} {{index .Config.Labels "dirigentenstab.config"}}'
         found = await docker('inspect', '-f', inspect_format, name)
         state = found.stdout.split() if not found.returncode else None
@@ -2115,6 +2124,8 @@ class Service:
                 await self._prune_shell_images(docker, agent['id'], image)
             return
         if state:
+            if state[0] == 'true':
+                progress('New session: the shell image or its settings changed')
             await docker('rm', '-f', name)
         progress('Preparing home…')
         await self._ensure_shell_home(docker, agent['id'], gib, progress)
@@ -2123,8 +2134,9 @@ class Service:
                                      + ''.join(f'{key}={value}\n' for key, value in secrets.items()))
         slug = re.sub(r'[^a-z0-9]+', '-', agent['name'].lower()).strip('-')[:32] or 'agent'
         created = written if written.returncode else await docker(
-            'run', '-d', '--name', name, '--hostname', slug, '--restart', 'unless-stopped', '--network', SHELL_NETWORK,
+            'run', '-d', '--init', '--name', name, '--hostname', slug, '--restart', 'unless-stopped', '--network', SHELL_NETWORK,
             '--label', 'dirigentenstab.key=' + key_id, '--label', 'dirigentenstab.config=' + config, '--env-file', env_file,
+            '--label', 'dirigentenstab.grants=' + ','.join(shell_image.grants(marks, share)),
             '-v', f"ws-home-{agent['id']}:/home/dev",
             *(['-v', f'{SHELL_LOGINS_VOLUME}:/home/dev/.logins', '-e', 'DIRIGENTENSTAB_SHARED_LOGINS=1'] if share else []),
             image)
