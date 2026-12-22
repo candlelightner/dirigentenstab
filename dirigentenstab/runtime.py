@@ -757,8 +757,12 @@ class Runtime:
         await self._owned(identity, conversation_id)
         self.service.store.execute('UPDATE conversations SET pinned=? WHERE id=?', (int(bool(pinned)), conversation_id))
 
-    async def search_messages(self, identity, agent_id, query, scan=200, limit=20, *, all_agents=False):
-        """Substring search over the caller's newest conversations; histories decrypt one row at a time."""
+    async def search_messages(self, identity, agent_id, query, limit=20, *, all_agents=False, on_progress=None,
+                              batch=100):
+        """Substring search over all of the caller's conversations, newest first.
+
+        Histories decrypt one batch at a time in a thread; `on_progress(found, searched, total)` runs after each
+        batch, and cancelling the task stops the search there."""
         if all_agents:
             targets = [a['id'] for a in await self.service.visible_agents(identity)]
         else:
@@ -768,15 +772,18 @@ class Runtime:
         if not needle or not targets:
             return []
         placeholders = ','.join('?' for _ in targets)
-        rows = self.service.store.all(
-            f'SELECT id,agent_id,title,messages FROM conversations WHERE human_id=? AND agent_id IN ({placeholders}) '
-            'ORDER BY created DESC LIMIT ?',
-            (identity['userid'], *targets, scan),
-        )
+        ids = [row['id'] for row in self.service.store.all(
+            f'SELECT id FROM conversations WHERE human_id=? AND agent_id IN ({placeholders}) ORDER BY created DESC',
+            (identity['userid'], *targets))]
+        found = []
 
-        def search():
-            found = []
-            for row in rows:
+        def search(chunk):
+            rows = {row['id']: row for row in self.service.store.all(
+                f'SELECT id,agent_id,title,messages FROM conversations WHERE id IN ({",".join("?" for _ in chunk)})',
+                chunk)}
+            searched = 0
+            for row in (rows[key] for key in chunk if key in rows):
+                searched += 1
                 title = self.service.redact(row['title'])
                 texts = [title]
                 for message in self.service.store.open(row['messages']):
@@ -797,8 +804,16 @@ class Runtime:
                         break
                 if len(found) >= limit:
                     break
-            return found
-        return await asyncio.to_thread(search)
+            return searched
+
+        done = 0
+        for start in range(0, len(ids), batch):
+            done += await asyncio.to_thread(search, ids[start:start + batch])
+            if on_progress:
+                on_progress(list(found), done, len(ids))
+            if len(found) >= limit:
+                break
+        return found
 
     async def _summary_model_spec(self, exec_identity, record, *, require_primary=True):
         allowed = await self.service.providers(exec_identity)

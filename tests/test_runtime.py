@@ -3245,3 +3245,26 @@ async def test_unreachable_model_list_uses_the_last_known_one(service, monkeypat
 
 async def _done(messages, info):
     yield 'Done'
+
+
+async def test_search_reaches_old_conversations_in_batches_and_can_be_cancelled(service):
+    manager = runtime.Runtime(service)
+    owner = {'userid': 'human'}
+    empty = service.store.seal([])
+    with service.store.connect() as conn:
+        conn.executemany('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                         [(f'c{n}', 'parent', 'human', 'needle' if n == 0 else 'other', n, empty) for n in range(450)])
+    progress = []
+    found = await manager.search_messages(owner, 'parent', 'needle', on_progress=lambda *step: progress.append(step))
+    assert [row['id'] for row in found] == ['c0']
+    assert [step[1:] for step in progress] == [(100, 450), (200, 450), (300, 450), (400, 450), (450, 450)]
+    progress.clear()
+
+    def stop(*step):
+        progress.append(step)
+        task.cancel()
+
+    task = asyncio.create_task(manager.search_messages(owner, 'parent', 'needle', on_progress=stop))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(progress) == 1

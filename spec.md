@@ -234,8 +234,9 @@ account or registration system; roles come solely from CloudStack.
   viewer when a summary exists, and "Search messages", a server-side
   case-insensitive substring search over the signed-in human's own conversations
   with this agent or across all visible agents when "All visible agents" is
-  checked (titles and message text, decrypted one conversation at a time, newest
-  200 scanned, at most 20 results); choosing a result opens that conversation (and
+  checked (titles and message text, all conversations, decrypted in batches without blocking the
+  hub, matches shown as they arrive with the number of conversations searched, stopped at 20
+  results or when the query changes or the dialog closes); choosing a result opens that conversation (and
   switches agents when needed). An empty new conversation lists the agent's five
   most recent conversations as quick links; it never suggests prompts.
 - The Run details menu also shows a compact trace built from the run's recorded events: the latest

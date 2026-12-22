@@ -1012,52 +1012,85 @@ def setup_chat(ctx):
             all_switch = ui.checkbox('All visible agents', value=bool(all_agents or not agent_id)).props('dense').mark('search_all_agents')
             if not agent_id:
                 all_switch.disable()
+            progress = ui.label('').classes('text-sm text-stone-600').props('role=status').mark('search_progress')
             results = ui.list().props('dense').classes('w-full min-w-0 max-h-96 overflow-y-auto overflow-x-hidden').mark('search_results')
-            search_state = {'running': False, 'again': False}
+            search_state = {'task': None, 'shown': 0}
+
+            def add_result(row, use_all):
+                with ui.item(on_click=lambda row=row: dialog.submit((row['agent_id'], row['id']))).props('clickable').classes('min-w-0').mark('search_result'):
+                    with ui.item_section().classes('min-w-0'):
+                        with ui.row().classes('w-full min-w-0 items-center gap-2 no-wrap'):
+                            ui.item_label(row['title']).classes('min-w-0 flex-1 truncate')
+                            if use_all:
+                                agent = agents.get(row['agent_id'])
+                                ui.item_label(agent_label(agent) if agent else row['agent_id']).props('caption').classes('min-w-0 max-w-[45%] truncate')
+                        ui.item_label(row['snippet']).props('caption').classes('ellipsis')
+
+            def cancel():
+                if task := search_state['task']:
+                    search_state['task'] = None
+                    task.cancel()
+
+            def changed():
+                cancel()
+                results.clear()
+                progress.set_text('')
 
             async def run():
-                if search_state['running']:
-                    search_state['again'] = True
+                changed()
+                query, use_all = field.value or '', bool(all_switch.value or not agent_id)
+                if not query.strip():
                     return
-                search_state['running'] = True
-                search_btn.disable()
-                try:
-                    while True:
-                        search_state['again'] = False
-                        use_all = bool(all_switch.value or not agent_id)
-                        found = await runtime.search_messages(
-                            await actor(), agent_id, field.value or '', all_agents=use_all,
-                        )
-                        if dialog.is_deleted:
-                            return
-                        if search_state['again']:
-                            continue
-                        results.clear()
+                current = await actor()
+                search_state['shown'] = 0
+
+                def show(found, searched, total):
+                    if dialog.is_deleted or search_state['task'] is not task:
+                        return
+                    with results:
+                        for row in found[search_state['shown']:]:
+                            add_result(row, use_all)
+                    search_state['shown'] = len(found)
+                    progress.set_text(f'Searching… {searched} of {total} conversations')
+
+                async def search():
+                    searched = [0, 0]
+
+                    def step(found, done, total):
+                        searched[:] = done, total
+                        show(found, done, total)
+
+                    found = await runtime.search_messages(current, agent_id, query, all_agents=use_all, on_progress=step)
+                    if dialog.is_deleted or search_state['task'] is not task:
+                        return
+                    done, total = searched
+                    progress.set_text(f'Searched {total} conversations.' if done >= total else
+                                      f'Showing the first {len(found)} matches from {done} of {total} conversations; '
+                                      'narrow the query to search further.')
+                    if not found:
                         with results:
-                            for row in found:
-                                with ui.item(on_click=lambda row=row: dialog.submit((row['agent_id'], row['id']))).props('clickable').classes('min-w-0').mark('search_result'):
-                                    with ui.item_section().classes('min-w-0'):
-                                        with ui.row().classes('w-full min-w-0 items-center gap-2 no-wrap'):
-                                            ui.item_label(row['title']).classes('min-w-0 flex-1 truncate')
-                                            if use_all:
-                                                agent = agents.get(row['agent_id'])
-                                                ui.item_label(agent_label(agent) if agent else row['agent_id']).props('caption').classes('min-w-0 max-w-[45%] truncate')
-                                        ui.item_label(row['snippet']).props('caption').classes('ellipsis')
-                            if not found and (field.value or '').strip():
-                                ui.label('No matches.').classes('text-sm text-stone-600')
-                        break
-                finally:
-                    search_state['running'] = False
-                    if not dialog.is_deleted:
-                        search_btn.enable()
+                            ui.label('No matches.').classes('text-sm text-stone-600')
+
+                cancel()  # another run may have started while the session was checked
+                progress.set_text('Searching…')
+                task = search_state['task'] = asyncio.create_task(search())
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    if not task.cancelled() or asyncio.current_task().cancelling():
+                        raise
+
+            field.on_value_change(changed)
             field.on('keydown.enter', lambda: protect(run))
-            all_switch.on_value_change(lambda: protect(run) if (field.value or '').strip() else None)
+            all_switch.on_value_change(lambda: protect(run))
             with ui.row().classes('w-full justify-end'):
                 ui.button('Close', on_click=lambda: dialog.submit(None)).props('flat')
-                search_btn = ui.button('Search', on_click=lambda: protect(run)).mark('run_search')
+                ui.button('Search', on_click=lambda: protect(run)).mark('run_search')
+        dialog.on('hide', cancel)
         if (initial_query or '').strip():
             ui.timer(0.01, lambda: protect(run), once=True)
         picked = await dialog
+        cancel()
         if not dialog.is_deleted:
             dialog.delete()
         if picked:
