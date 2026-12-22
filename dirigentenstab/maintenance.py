@@ -522,9 +522,11 @@ def next_runs(calendar, after, count):
     if output is None:
         raise Problem(f'systemd does not understand {calendar!r}. Use a time such as 01:00, or a calendar expression '
                       'such as "*-*-* 00/6:00:00"; `systemd-analyze calendar` explains them.')
-    # On a host whose local time is UTC the extra line is left out.
-    found = (re.findall(r'\(in UTC\): \w+ (\S+ \S+) UTC', output)
-             or re.findall(r'(?:Next elapse|Iteration #\d+): \w+ (\S+ \S+) \w+', output))
+    # "Original form" and "Normalized form" may have a date of their own. The labels of the runs differ between systemd
+    # versions, and the "(in UTC)" lines are left out on a host whose local time is UTC.
+    lines = [line for line in output.splitlines() if 'form:' not in line]
+    lines = [line for line in lines if '(in UTC):' in line] or lines
+    found = re.findall(r': \w+ (\d{4}-\d\d-\d\d [\d:.]+) ', '\n'.join(lines))
     return [datetime.fromisoformat(f'{moment}+00:00').timestamp() for moment in found]
 
 

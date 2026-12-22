@@ -983,6 +983,21 @@ def test_a_backup_is_overdue_after_two_missed_runs(host, calendar, hours):
     assert maintenance.overdue_after(calendar, good) == good + hours * 3600
 
 
+@pytest.mark.parametrize('again', ['       Iter. #2:', '   Iteration #2:'])
+@pytest.mark.parametrize('local', [True, False])
+def test_next_runs_from_recorded_outputs(monkeypatch, again, local):
+    """As printed by systemd 255, and with the label from the source of 252; the expression's own date is no run."""
+    lines = ['  Original form: Fri 2027-1-1 0/12:0 UTC', 'Normalized form: Fri 2027-01-01 00/12:00:00 UTC']
+    for label, here, utc in (('    Next elapse:', 'Fri 2027-01-01 01:00:00 CET', 'Fri 2027-01-01 00:00:00 UTC'),
+                             (again, 'Fri 2027-01-01 13:00:00 CET', 'Fri 2027-01-01 12:00:00 UTC')):
+        lines += [f'{label} {here}', f'       (in UTC): {utc}'] if local else [f'{label} {utc}']
+        lines.append('       From now: 1 week 2 days left')
+    monkeypatch.setattr(maintenance, 'run', lambda *args, **options: '\n'.join(lines))
+    assert maintenance.next_runs('Fri 2027-1-1 0/12:0 UTC', 0, 2) == [1798761600, 1798804800]
+    lines[1:] = ['Normalized form: Fri 2027-01-01 00:00:00 UTC', '    Next elapse: never']
+    assert maintenance.next_runs('Fri 2027-1-1 UTC', 0, 2) == []
+
+
 @pytest.mark.skipif(not shutil.which('systemd-analyze'), reason='needs systemd')
 @pytest.mark.parametrize('zone, first', [('UTC', 1798765200), ('Europe/Berlin', 1798761600),
                                          ('Europe/London', 1798765200), ('Atlantic/Reykjavik', 1798765200)])
@@ -990,6 +1005,7 @@ def test_next_runs_are_read_from_systemd(monkeypatch, zone, first):
     monkeypatch.setenv('TZ', zone)
     assert maintenance.next_runs('01:00', 1798750000, 2) == [first, first + 86400]
     assert maintenance.next_runs('2020-01-01', 1798750000, 2) == []
+    assert maintenance.next_runs('Fri 2027-01-01 00:00:00 UTC', 1798750000, 2) == [1798761600]
     with pytest.raises(maintenance.Problem, match='does not understand'):
         maintenance.next_runs('nonsense', 0, 1)
 
