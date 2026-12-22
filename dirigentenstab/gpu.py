@@ -3,6 +3,7 @@ import asyncio
 from contextvars import ContextVar
 import hashlib
 import json
+import re
 import socket
 import struct
 from .diagnostics import OperationError
@@ -12,6 +13,7 @@ GPU_CONTEXT = ContextVar('gpu_context', default=None)
 GPU_COMMANDS = frozenset({'deployVirtualMachine', 'startVirtualMachine', 'stopVirtualMachine',
                          'rebootVirtualMachine', 'destroyVirtualMachine', 'recoverVirtualMachine',
                          'restoreVirtualMachine', 'scaleVirtualMachine', 'changeServiceForVirtualMachine'})
+UNFINISHED = ('preparing', 'dispatching', 'reconciliation')  # Each blocks new GPU work and `dirigentenstab update`.
 FLAGS = ('release_on_stop', 'reconfigure_unused', 'subgroup_requests')
 FLAG_LABELS = {'release_on_stop': 'Release GPU when its VM stops', 'reconfigure_unused': 'May switch unused GPU sizes',
                'subgroup_requests': 'GPU capacity requests'}
@@ -67,6 +69,53 @@ def describe_plan(plan):
         return f"{item['name']}: " + '; '.join(parts)
     return ([line(item) for item in plan['changes']]
             + ['Also becomes more effective for ' + line(item) for item in plan['activated']])
+
+
+def overview(data, vms, agents, owners):
+    """The Resources card from a helper status. `vms` (id: name) and `agents` hold only what the viewer may see:
+    any other holder stays unnamed. `owners` maps a VM to its agent. An older helper sends no `gpus`."""
+    devices = {d['busaddress']: d for d in data['devices']}
+    pools = {p['uuid']: p['domain_id'] for p in data['pools']}
+    by_domain = {a['domain_id']: a['name'] for a in agents.values()}
+    sizes = {p['name']: p.get('memory') for p in data['profiles']}
+
+    def agent_name(agent_id):
+        return agents[agent_id]['name'] if agent_id in agents else None
+
+    def entry(identifier, profile, memory):
+        device = devices.get(identifier, {})
+        vm = device.get('virtualmachineid')
+        if vm or device.get('state') == 'Allocated':
+            state, agent = 'in use', agent_name(owners.get(vm))
+        elif device.get('state') == 'Free' and device.get('managedstate') in {None, 'Managed'}:
+            state, agent = 'free', by_domain.get(pools.get(identifier))
+        else:
+            state, agent = 'reserved', None
+        return {'profile': profile, 'memory': memory, 'state': state, 'vm': vms.get(vm), 'agent': agent}
+
+    def block(name, address, managed, memory, slices):
+        short = re.search(r'\[(.+)\]', name or '')  # 'NVIDIA Corporation GP102GL [Tesla P40]'
+        return {'name': short[1] if short else name or 'GPU', 'address': address, 'managed': managed, 'memory': memory, 'slices': slices,
+                'used': sum(s['memory'] or 0 for s in slices if s['state'] == 'in use')}
+
+    gpus = [block(g.get('name'), g['address'].removeprefix('0000:'), g['managed'], g['memory'],
+                  [entry(s['uuid'], s['profile'], s['memory']) for s in sorted(g['slices'], key=lambda s: s['uuid'])])
+            for g in data.get('gpus', [])]
+    placed = {s['uuid'] for g in data.get('gpus', []) for s in g['slices']}
+    rest = {}  # An older helper, or slices CloudStack lists that no GPU of the host has.
+    for identifier, device in sorted(devices.items()):
+        if identifier not in placed:
+            key = str(device.get('parentgpudeviceid') or device.get('gpucardid') or '')
+            rest.setdefault(key, []).append((identifier, device))
+    for _, items in sorted(rest.items()):
+        slices = [entry(i, d.get('vgpuprofilename') or 'GPU slice', sizes.get(d.get('vgpuprofilename'))) for i, d in items]
+        if 'gpus' in data:  # The host was read and does not have them, so they cannot be used.
+            slices = [s if s['state'] == 'in use' else s | {'state': 'missing on the host', 'agent': None} for s in slices]
+        gpus.append(block(items[0][1].get('gpucardname'), None, True, None, slices))
+    operations = [{'id': o['id'], 'phase': o['phase'], 'updated': o['updated'], 'command': o.get('command'),
+                   'vm': vms.get(o.get('vm_id')) or (o.get('vm_name') if o.get('agent_id') in agents else None),
+                   'agent': agent_name(o.get('agent_id'))} for o in data['operations'] if o['phase'] in UNFINISHED]
+    return {'gpus': gpus, 'operations': operations, 'outdated': 'gpus' not in data}
 
 
 async def helper_call(settings, action, **payload):

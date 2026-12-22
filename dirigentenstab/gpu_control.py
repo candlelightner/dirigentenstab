@@ -13,7 +13,7 @@ import uuid
 import xml.etree.ElementTree as ET
 
 from .cloud import CloudError, JOB_HOOK, validate
-from .gpu import GPU_COMMANDS, effective_policy, narrows, operation_id, validate_policy
+from .gpu import GPU_COMMANDS, UNFINISHED, effective_policy, narrows, operation_id, validate_policy
 from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, gpu_count
 
 JOB_WAIT, JOB_POLL = 30, 2  # Seconds a pool change waits for unrelated CloudStack jobs to finish.
@@ -103,6 +103,26 @@ class NativeHost:
     def devices(self):
         return {p.name: {'uuid': p.name, 'profile': p.parent.parent.name}
                 for p in (self.path / 'mdev_supported_types').glob('*/devices/*') if p.is_dir()}
+
+    def gpus(self):
+        """Every mdev-capable GPU of this host with its slices, for display; only self.parent is managed here."""
+        found = {}
+        for types in sorted(self.path.parent.glob('*/mdev_supported_types')):
+            try:
+                host = NativeHost(types.parent.name)
+                host.path = types.parent
+                profiles, devices = host.profiles(), host.devices()
+            except (OSError, ValueError, KeyError):
+                continue  # An unreadable GPU must not hide the others.
+            card = host.path / 'physfn'  # Virtual functions belong to one physical card.
+            address = card.resolve().name if card.exists() else host.parent
+            gpu = found.setdefault(address, {'address': address, 'managed': False, 'memory': 0, 'slices': []})
+            gpu['managed'] |= host.parent == self.parent
+            gpu['memory'] = max(gpu['memory'], *(p['memory'] * p['maximum'] for p in profiles.values()))
+            gpu['slices'] += [{'uuid': d['uuid'], 'profile': profiles[d['profile']]['name'],
+                               'memory': profiles[d['profile']]['memory']}
+                              for d in devices.values() if d['profile'] in profiles]
+        return [found[address] for address in sorted(found)]
 
     async def attachments(self):
         attached = set()
@@ -206,16 +226,39 @@ class Controller:
             raise PermissionError('Only a currently authenticated human platform administrator can change GPU policy')
         return identity
 
+    async def host_devices(self):
+        return (await self.cloud.raw('listGpuDevices', {'hostid': self.host_id})).get('gpudevice', [])
+
     async def inventory(self):
-        values = (await self.cloud.raw('listGpuDevices', {'hostid': self.host_id})).get('gpudevice', [])
-        return {d['busaddress']: d for d in values if d.get('gpudevicetype') == 'MDEV'}
+        return {d['busaddress']: d for d in await self.host_devices() if d.get('gpudevicetype') == 'MDEV'}
+
+    def operations(self):
+        """The latest operations, unfinished ones first however old they are, with what those were meant to do."""
+        rows = self.journal.rows('SELECT id,phase,updated,request FROM operations ORDER BY '
+                                 "phase IN ('preparing','dispatching','reconciliation') DESC, updated DESC LIMIT 30")
+        for row in rows:
+            saved = json.loads(row.pop('request'))
+            if row['phase'] in UNFINISHED:
+                params = saved['params']
+                row.update(command=saved['command'], agent_id=saved['agent_id'], vm_id=params.get('id'),
+                           vm_name=params.get('name') if saved['command'] == 'deployVirtualMachine' else None)
+        return rows
 
     async def status(self, session_hash):
-        await self.human(session_hash)
-        return {'domains': await self.domains(), 'profiles': list(self.host.profiles().values()),
-                'policies': self.journal.policies(), 'pools': list(self.journal.owners().values()),
-                'devices': list((await self.inventory()).values()),
-                'operations': self.journal.rows('SELECT id,phase,updated FROM operations ORDER BY updated DESC LIMIT 30')}
+        """Domain administrators get no policies; the hub hides the names they may not see."""
+        actor = await self.human(session_hash, platform=False)
+        listed = await self.host_devices()
+        gpus = self.host.gpus()
+        for gpu in gpus:
+            slices = {item['uuid'] for item in gpu['slices']}
+            gpu['name'] = next((d['gpucardname'] for d in listed if d.get('gpucardname') and d.get('busaddress')
+                                and (d['busaddress'] in slices or gpu['address'].endswith(d['busaddress']))), None)
+        result = {'gpus': gpus, 'profiles': list(self.host.profiles().values()),
+                  'pools': list(self.journal.owners().values()),
+                  'devices': [d for d in listed if d.get('gpudevicetype') == 'MDEV'], 'operations': self.operations()}
+        if actor['type'] == 1:
+            result.update(domains=await self.domains(), policies=self.journal.policies())
+        return result
 
     async def set_policy(self, request):
         actor = await self.human(request['session'])
@@ -449,6 +492,14 @@ class Controller:
                self.journal.owners()[d['busaddress']]['domain_id'] in permitted for d in final.values()) < count:
             raise RuntimeError('CloudStack rediscovery did not confirm the prepared GPU capacity')
 
+    async def holds_slices(self, cloud, vm):
+        """Whether CloudStack has allocated the VM exactly the GPU slices its compute offering calls for."""
+        values = (await cloud.raw('listServiceOfferings', {'id': vm['serviceofferingid']})).get('serviceoffering', [])
+        offering = next((o for o in values if o['id'] == vm['serviceofferingid']), None)
+        held = [d for d in (await self.inventory()).values() if d.get('virtualmachineid') == vm['id']]
+        return (offering is not None and len(held) == gpu_count(offering)
+                and all(d.get('vgpuprofilename') == offering.get('vgpuprofilename') for d in held))
+
     async def reconcile(self, op):
         request = json.loads(op['request'])
         command, params = request['command'], request['params']
@@ -496,7 +547,8 @@ class Controller:
         destroyed = {'Destroyed', 'Expunging', 'Expunged'}
         done = (
             command == 'deployVirtualMachine' and vm is not None
-            or command == 'startVirtualMachine' and vm is not None and vm.get('state') == 'Running'
+            or command == 'startVirtualMachine' and vm is not None and vm.get('state') == 'Running' and (
+                job_complete or await self.holds_slices(cloud, vm))
             or command == 'stopVirtualMachine' and vm is not None and vm.get('state') == 'Stopped'
             or command in {'changeServiceForVirtualMachine', 'scaleVirtualMachine'} and vm is not None and (
                 job_complete or _scaled_matches(vm, params))
@@ -513,8 +565,11 @@ class Controller:
         return result
 
     async def reconcile_pending(self):
-        """Close sent operations whose outcome reconcile() can prove; all others stay for the owner."""
-        query = "SELECT * FROM operations WHERE phase IN ('dispatching','reconciliation')"
+        """Close operations whose outcome reconcile() can prove; all others stay for the owner."""
+        # A start whose preparation was interrupted after a change is checked too: its VM may run by now. A saved
+        # deployment is not: reconcile() would drop its plan, which only the owner may do.
+        query = ("SELECT * FROM operations WHERE (phase IN ('dispatching','reconciliation') OR phase='preparing' "
+                 "AND json_extract(request,'$.command')='startVirtualMachine')")
         for identifier in [op['id'] for op in self.journal.rows(query)]:
             async with self.lock:
                 rows = self.journal.rows(query + ' AND id=?', (identifier,))
