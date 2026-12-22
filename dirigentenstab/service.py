@@ -17,7 +17,7 @@ from urllib.parse import quote, quote_plus, urlparse
 
 import httpx
 
-from .cloud import Cloud, CloudError, NAME, error_detail, redact, validate, wait_for_job
+from .cloud import Cloud, CloudError, NAME, error_detail, redact, validate, wait_for_job, job_status
 from .headers import APP_VERSION, validate_headers
 from .settings import endpoint, dashboard_endpoint
 from .diagnostics import OperationError
@@ -836,7 +836,7 @@ class Service:
             if result.get('jobid'):
                 deadline = time.monotonic() + 600
                 while time.monotonic() < deadline:
-                    status = await cloud.raw('queryAsyncJobResult', {'jobid': result['jobid']})
+                    status = await job_status(cloud.raw, result['jobid'], deadline)
                     if status.get('jobstatus') == 2:
                         # Failed deployment jobs can retain a Stopped VM and its already-injected SSH identity.
                         self.store.execute("UPDATE vm_deployments SET phase='failed',updated=? "
@@ -904,7 +904,7 @@ class Service:
                                (self.store.seal({'request': request, 'result': result}), op_id))
             if result.get('jobid'):
                 while time.monotonic() < deadline:
-                    job = await cloud.raw('queryAsyncJobResult', {'jobid': result['jobid']})
+                    job = await job_status(cloud.raw, result['jobid'], deadline)
                     if job.get('jobstatus') == 1:
                         break
                     if job.get('jobstatus') == 2:

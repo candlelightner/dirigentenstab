@@ -1091,3 +1091,45 @@ async def test_periodic_cleanup_closes_only_proven_operations(controller, monkey
     assert phases['proven'] == 'completed'
     assert phases['unproven'] == 'reconciliation' and phases['saved-plan'] == 'preparing'
     assert all(command.startswith(('list', 'query')) for command, _ in controller.cloud.calls[native_calls:])
+
+
+async def test_failed_status_checks_are_repeated_but_the_job_is_never_resubmitted(monkeypatch):
+    from dirigentenstab import cloud
+    from dirigentenstab.cloud import wait_for_job
+    pauses, calls, replies = [], [], [CloudError('unreachable'), TimeoutError(), OSError(), {'jobstatus': 0},
+                                      CloudError('unreachable'), {'jobstatus': 1, 'jobresult': {'ok': True}}]
+
+    async def sleep(seconds):
+        pauses.append(seconds)
+
+    async def call(command, params):
+        calls.append(command)
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(cloud.asyncio, 'sleep', sleep)
+    assert await wait_for_job(call, {'jobid': 'job'}, str) == {'ok': True}
+    assert set(calls) == {'queryAsyncJobResult'} and pauses == [2, 4, 8, 2, 2]
+
+    replies[:] = [CloudError('denied', rejected=True)]
+    pauses.clear()
+    with pytest.raises(CloudError, match='status unavailable') as failure:
+        await wait_for_job(call, {'jobid': 'job'}, str)
+    assert failure.value.job_id == 'job' and not pauses
+
+    clock = [0.0]
+
+    async def passing(seconds):
+        pauses.append(seconds)
+        clock[0] += seconds
+
+    async def down(command, params):
+        raise CloudError('unreachable')
+
+    monkeypatch.setattr(cloud.asyncio, 'sleep', passing)
+    monkeypatch.setattr(cloud.time, 'monotonic', lambda: clock[0])
+    with pytest.raises(CloudError, match='status unavailable'):
+        await wait_for_job(down, {'jobid': 'job'}, str)
+    assert max(pauses) == 30 and 500 < clock[0] < 600
