@@ -1,5 +1,70 @@
+import base64
 import faulthandler
+import hashlib
+import hmac
+import json
 import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from types import SimpleNamespace
+from urllib.parse import parse_qsl
+
+import pytest
+
+
+def java_encode(value):
+    """java.net.URLEncoder.encode(value, UTF-8).replaceAll("\\+", "%20"), written independently of the signing code."""
+    keep = b'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-*_'
+    return ''.join(chr(byte) if byte in keep else f'%{byte:02X}' for byte in value.encode())
+
+
+def cloudstack_signature(values, secret):
+    """The signature ApiServer.verifyRequest of CloudStack 4.23 computes for the parameters it received."""
+    unsigned = '&'.join(f'{name}={java_encode(values[name])}' for name in sorted(values) if name.lower() != 'signature')
+    return base64.b64encode(hmac.new(secret.encode(), unsigned.lower().encode(), hashlib.sha1).digest()).decode()
+
+
+@pytest.fixture
+def cloudstack():
+    """A CloudStack API stand-in that verifies signatures; set `answer(values)` to (status, JSON object or bytes)."""
+    fake = SimpleNamespace(requests=[], credentials={'apikey': 'unit-api-key', 'secretkey': 'unit-secret-key'},
+                           answer=lambda values: (200, {values['command'].lower() + 'response': {'success': True}}))
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get('Content-Length', 0))).decode()
+            values = dict(parse_qsl(body, keep_blank_values=True))
+            fake.requests.append(SimpleNamespace(values=values, path=self.path, connection=self.client_address,
+                                                 headers=dict(self.headers)))
+            valid = (values.get('apikey') == fake.credentials['apikey'] and values.get('signatureversion') == '3'
+                     and values.get('signature') == cloudstack_signature(values, fake.credentials['secretkey']))
+            status, payload = fake.answer(values) if valid else (401, {'errorresponse': {
+                'errorcode': 401, 'errortext': 'unable to verify user credentials and/or request signature'}})
+            if status is None:  # the change may have been applied, but the answer is lost
+                self.close_connection = True
+                return
+            data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header('Set-Cookie', 'JSESSIONID=must-not-be-kept; Path=/')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except OSError:
+                pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.daemon_threads = True
+    Thread(target=server.serve_forever, daemon=True).start()
+    fake.settings = SimpleNamespace(cloudstack_url=f'http://127.0.0.1:{server.server_port}/client/api')
+    yield fake
+    server.shutdown()
+    server.server_close()
 
 stderr = None
 

@@ -24,7 +24,7 @@ from .diagnostics import OperationError
 from .hierarchy import validate_child
 from . import shell_image
 from .shell_tunnel import SHELL_TUNNEL_PORT, ShellTunnel
-from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, check_vm_policy, gpu_count
+from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, RUN_SLOTS, check_vm_policy, gpu_count, run_slots
 from .auth import NATIVE_POLL_SECONDS
 from .gpu import FLAGS, GPU_COMMANDS, GPU_CONTEXT, effective_policy, helper_call, policy_gain, validate_policy
 from .gpu_control import Controller
@@ -58,6 +58,10 @@ def provider_timeout(provider):
 
 
 _CONFIGURING = ContextVar('configuring_agents', default=frozenset())
+# Set for agent runs only: people, approvals and the MCP export always ask CloudStack itself.
+SHARE_DOMAIN_READS = ContextVar('share_domain_reads', default=False)
+DOMAIN_READ_SECONDS = 5
+READ_COMMANDS = ('list', 'get')  # not queryAsyncJobResult: it can report that a domain change is done
 DEFAULT_SUMMARY_PROMPT = 'Summarize the user request into a concise 3-6 word conversation title. Return only the title text without quotes or punctuation.'
 DEFAULT_INSTRUCTIONS = '''\
 ## Role & Method
@@ -142,6 +146,7 @@ class Service:
         self._secrets = set()
         self._terminal_sessions = {}
         self._visible_domains = {}
+        self._domain_reads = {}
         self._escalation_lists = {}
         self.gpu_local = False
         self.gpu_deployment_id = None
@@ -201,17 +206,59 @@ class Service:
     async def cloud_client(self, agent):
         return self.client(self.store.open(agent['credentials']))
 
+    async def domain_tree(self, cloud):
+        """Every domain this client's credentials can see, by ID. A run shares one answer for a few seconds.
+
+        CloudStack stays the authority: an answer is only reused for the credentials that asked, errors are never
+        kept, and every change starts with forget_domains(), so its checks see the current tree.
+        """
+        async def read():
+            return {d['id']: d for d in (await cloud.raw('listDomains', {'listall': True})).get('domain', []) if d.get('id')}
+
+        if not SHARE_DOMAIN_READS.get():
+            return await read()
+        now = time.monotonic()
+        # Age counts from the question, not the answer. Service.client keeps one client per credential pair.
+        self._domain_reads = {c: kept for c, kept in self._domain_reads.items() if now - kept[0] < DOMAIN_READ_SECONDS}
+        if cloud not in self._domain_reads:
+            task = asyncio.create_task(read())
+            self._domain_reads[cloud] = kept = (now, task)
+
+            def finished(done):
+                if done.cancelled() or done.exception():
+                    if self._domain_reads.get(cloud) is kept:
+                        del self._domain_reads[cloud]
+            task.add_done_callback(finished)
+        # One run that is stopped must not cancel the answer other runs wait for.
+        return await asyncio.shield(self._domain_reads[cloud][1])
+
+    async def visible_domain(self, cloud, domain_id):
+        """The domain as this client's credentials see it, or None."""
+        if SHARE_DOMAIN_READS.get() and (found := (await self.domain_tree(cloud)).get(domain_id)):
+            return found
+        # Also for a domain missing from the tree: it may be new or beyond CloudStack's page limit.
+        result = await cloud.raw('listDomains', {'id': domain_id, 'listall': True})
+        return next((d for d in result.get('domain', []) if d.get('id') == domain_id), None)
+
+    def forget_domains(self):
+        """Call before the checks of a change and after a change; answers still under way are not reused either."""
+        self._domain_reads = {}
+
     async def human_call(self, identity, command, params=None):
         session = self.store.one('SELECT identity FROM sessions WHERE token_hash=? AND expires>?',
                                  (identity['_session'], time.time()))
         if not session:
             raise PermissionError('Session expired')
         private = self.store.open(session['identity'])
-        async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
-            response = await client.post(self.settings.cloudstack_url,
-                                         data={'command': command, 'response': 'json',
-                                               'sessionkey': private['sessionkey'], **(params or {})},
-                                         cookies=private['cookies'])
+        try:
+            async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+                response = await client.post(self.settings.cloudstack_url,
+                                             data={'command': command, 'response': 'json',
+                                                   'sessionkey': private['sessionkey'], **(params or {})},
+                                             cookies=private['cookies'])
+        finally:
+            if not command.startswith(READ_COMMANDS):
+                self.forget_domains()
         try:
             data = response.json()
             value = next(iter(data.values()))
@@ -350,19 +397,20 @@ class Service:
             raise PermissionError('Global Admin requires a root administrator')
         if identity.get('_agent_id'):
             actor = await self.agent(identity['_agent_id'])
-            result = await (await self.cloud_client(actor)).raw('listDomains', {'id': agent['domain_id'], 'listall': True})
+            visible = await self.visible_domain(await self.cloud_client(actor), agent['domain_id'])
         else:
             if identity['type'] not in {1, 2}:
                 raise PermissionError('A CloudStack administrator account is required')
             result = await self.human_call(identity, 'listDomains', {'id': agent['domain_id'], 'listall': 'true'})
-        if not any(d['id'] == agent['domain_id'] for d in result.get('domain', [])):
+            visible = any(d['id'] == agent['domain_id'] for d in result.get('domain', []))
+        if not visible:
             raise PermissionError('Agent outside your CloudStack domain')
         return agent
 
     async def context(self, agent):
         cloud = await self.cloud_client(agent)
         try:
-            domains = (await cloud.raw('listDomains', {'listall': True})).get('domain', [])
+            domains = list((await self.domain_tree(cloud)).values())
         except CloudError:
             domains = []
         domain = next((d for d in domains if d['id'] == agent['domain_id']), {'id': agent['domain_id']})
@@ -772,6 +820,9 @@ class Service:
             self.store.audit(agent_id, command if isinstance(command, str) and len(command) < 100 else 'invalid-api',
                              status='failed')
             raise
+        finally:
+            if not isinstance(command, str) or not command.startswith(READ_COMMANDS):
+                self.forget_domains()
 
     def platform_status(self):
         return platform_status.read(getattr(self.settings, 'platform_status', ''))
@@ -1227,6 +1278,7 @@ class Service:
 
     @asynccontextmanager
     async def configuration_change(self, agent_ids):
+        self.forget_domains()
         runtime = getattr(self, 'runtime', None)
         new_ids = set(agent_ids) - _CONFIGURING.get()
         token = None
@@ -1238,6 +1290,7 @@ class Service:
             token = _CONFIGURING.set(_CONFIGURING.get() | new_ids)
             yield
         finally:
+            self.forget_domains()
             # Resumed tasks must inherit the cleared transition context.
             if token is not None:
                 _CONFIGURING.reset(token)
@@ -1290,10 +1343,10 @@ class Service:
         if metadata['can_edit']:
             if identity.get('_agent_id'):
                 actor = await self.agent(identity['_agent_id'])
-                native = await (await self.cloud_client(actor)).raw('listDomains', {'listall': True})
+                domains = await self.domain_tree(await self.cloud_client(actor))
             else:
                 native = await self.human_call(identity, 'listDomains', {'listall': 'true'})
-            domains = {domain['id']: domain for domain in native.get('domain', [])}
+                domains = {domain['id']: domain for domain in native.get('domain', [])}
             agents = self.store.all('SELECT id,name,domain_id FROM agents WHERE enabled=1')
             managed = {agent['domain_id']: agent for agent in agents}
             for target in agents:
@@ -1475,6 +1528,20 @@ class Service:
         self.store.execute("INSERT INTO platform_settings VALUES('escalation_request_limit',?) "
                            'ON CONFLICT(name) DO UPDATE SET value=excluded.value', (str(value),))
         self.store.audit(identity['userid'], 'configure-escalation-request-limit')
+
+    def run_slots(self):
+        return run_slots(self.store)
+
+    def save_run_slots(self, identity, value):
+        if identity.get('_agent_id') or identity.get('type') != 1:
+            raise PermissionError('Platform administrator required')
+        if type(value) is not int or not RUN_SLOTS[0] <= value <= RUN_SLOTS[1]:
+            raise ValueError(f'Runs at the same time must be a whole number from {RUN_SLOTS[0]} to {RUN_SLOTS[1]}')
+        self.store.execute("INSERT INTO platform_settings VALUES('run_slots',?) "
+                           'ON CONFLICT(name) DO UPDATE SET value=excluded.value', (str(value),))
+        if runtime := getattr(self, 'runtime', None):
+            runtime.resize_slots(value)
+        self.store.audit(identity['userid'], 'configure-run-slots')
 
     async def escalation_access(self, agent):
         chain = await self.agent_chain(agent)
@@ -2768,6 +2835,8 @@ class Service:
                                ('Provisioning interrupted; retry using the same parent and name', time.time(), op_id))
             self.store.audit(op['parent_id'] or 'bootstrap', 'create-subgroup', op_id, 'incomplete')
             raise
+        finally:
+            self.forget_domains()
 
     async def bootstrap(self, credentials):
         cloud = self.client(credentials)

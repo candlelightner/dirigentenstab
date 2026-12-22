@@ -2,7 +2,7 @@
 
 # Dirigentenstab
 
-A small, self-hosted hierarchical AI agent manager backed by **Apache CloudStack 4.23.0.0**. MIT licensed. One Python/NiceGUI application, Pydantic AI, SQLite, encrypted credentials, CloudMonkey, and AsyncSSH.
+A small, self-hosted hierarchical AI agent manager backed by **Apache CloudStack 4.23.0.0**. MIT licensed. One Python/NiceGUI application, Pydantic AI, SQLite, encrypted credentials, and AsyncSSH.
 
 CloudStack owns domains, permissions, quotas, KVM, storage, templates, consoles, snapshots and backups. Dirigentenstab owns independent conversations, autonomous background work and model configuration. Only the owner assigns tasks; the hierarchy defines administrative scope. It does not replace CloudStack's infrastructure management.
 
@@ -94,7 +94,7 @@ See [recovery](docs/RECOVERY.md) for what each command does and how to continue 
 
 - Human passwords remain with CloudStack. Application sessions are server-side, expiring and revocable; cookies use HttpOnly, Secure and SameSite Strict.
 - Each managed agent account uses one encrypted CloudStack API key pair. Its native account, domain and role determine every available API; Dirigentenstab adds no API allow/deny list.
-- API search, description and execution use the same agent credentials, including native-authorized service-offering operations. Denials are returned without retrying as a parent or platform administrator. Local shell access and CloudMonkey `@file` expansion remain unavailable.
+- API search, description and execution use the same agent credentials, including native-authorized service-offering operations. Denials are returned without retrying as a parent or platform administrator. Local shell access and `@file` parameter values remain unavailable.
 - Guest SSH uses a dedicated non-root user, a unique per-VM client key and a verified host-key pin. Transfers are confined to the agent's application workspace. No Docker socket or arbitrary host directories are mounted in the application.
 - Infrastructure operations can change or delete resources within the agent's CloudStack permissions. Only configure agents and providers you intend to authorize.
 

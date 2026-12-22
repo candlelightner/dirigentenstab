@@ -42,8 +42,7 @@ class MCP:
             if domain_id in seen:
                 break
             seen.add(domain_id)
-            result = await cloud.raw('listDomains', {'id': domain_id, 'listall': True})
-            domain = next((d for d in result.get('domain', []) if d.get('id') == domain_id), None)
+            domain = await self.service.visible_domain(cloud, domain_id)
             if not domain or type(domain.get('level')) is not int or domain['level'] < 0:
                 break
             if previous_level is not None and domain['level'] != previous_level - 1:

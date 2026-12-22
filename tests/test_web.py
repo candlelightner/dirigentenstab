@@ -49,6 +49,9 @@ class AgentCapabilities:
     def escalation_request_limit(self):
         return 3
 
+    def run_slots(self):
+        return 4
+
     async def agent_shell_host(self, fresh=False):
         return ''
 
@@ -1844,6 +1847,9 @@ async def test_resources_skips_hidden_metrics_renders_cached_first_and_clears_mc
             pass
 
         def save_escalation_request_limit(self, *args):
+            pass
+
+        def save_run_slots(self, *args):
             pass
 
         def save_dashboard_url(self, *args):

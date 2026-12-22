@@ -1,5 +1,3 @@
-import asyncio
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -17,25 +15,17 @@ def test_context_token_metrics_preserve_only_nonnegative_integers(name):
         assert redact({name: value}) == {name: '[redacted]'}
 
 
-@pytest.mark.parametrize('output,returncode', [('json', 1), ('text', 1), ('json', 0), ('wrapped', 0)])
-async def test_native_disk_rejection_reaches_agent_with_redacted_bounded_details(tmp_path, output, returncode):
+@pytest.mark.parametrize('body', ['command', 'wrapped'])
+@pytest.mark.parametrize('status', [200, 431])
+async def test_native_disk_rejection_reaches_agent_with_redacted_bounded_details(cloudstack, body, status):
     reason = 'rootdisksize override (20 GB) is smaller than template size (25 GB)'
-    credentials = {'apikey': 'synthetic-native-key', 'secretkey': 'synthetic-native-secret'}
-    detail = reason + ' ' + ' '.join(credentials.values()) + ' tiny-userdata ' + 'x' * 600
-    failure = {'errorcode': 431, 'errortext': detail}
-    if output == 'text':
-        response = 'Error: (HTTP 431, error code 4350) ' + detail
-    else:
-        response = json.dumps({'deployvirtualmachineresponse': failure} if output == 'json'
-                              else {'errorresponse': failure, 'other': 'metadata'})
-    executable = tmp_path / 'fake-cloudmonkey'
-    executable.write_text('#!/usr/bin/env python3\nimport sys\n'
-                          f'print({response!r})\nsys.exit({returncode})\n')
-    executable.chmod(0o700)
-    cloud = Cloud(SimpleNamespace(cmk=str(executable), cloudstack_url='https://cloudstack.invalid/client/api'),
-                  credentials)
+    credentials = cloudstack.credentials
+    details = {'errorcode': 431, 'cserrorcode': 4350,
+               'errortext': reason + ' ' + ' '.join(credentials.values()) + ' tiny-userdata ' + 'x' * 600}
+    cloudstack.answer = lambda values: (status, {'deployvirtualmachineresponse': details} if body == 'command'
+                                        else {'errorresponse': details, 'other': 'metadata'})
     with pytest.raises(CloudError) as failure:
-        await cloud.raw('deployVirtualMachine', {'userdata': 'tiny-userdata'})
+        await Cloud(cloudstack.settings, credentials).raw('deployVirtualMachine', {'userdata': 'tiny-userdata'})
     assert failure.value.rejected
     assert len(failure.value.public_detail) <= 400
     error = diagnose(failure.value, operation_id='deployment', tool='execute_api')
@@ -180,7 +170,7 @@ async def test_native_cloudstack_decides_path_and_backend_parameters(value):
     assert cloud.calls[-1] == ('createStoragePool', {'id': value})
 
 
-@pytest.mark.parametrize('parameter', ['apikey', 'secretkey', 'signature', 'sessionkey'])
+@pytest.mark.parametrize('parameter', ['apikey', 'secretkey', 'signature', 'sessionkey', 'signatureversion', 'expires'])
 async def test_raw_api_parameters_cannot_switch_the_signing_identity(parameter):
     cloud = Cloud(SimpleNamespace(), {'apikey': 'own-native-key', 'secretkey': 'own-native-secret'})
     with pytest.raises(ValueError):
@@ -188,22 +178,15 @@ async def test_raw_api_parameters_cannot_switch_the_signing_identity(parameter):
 
 
 @pytest.mark.parametrize('prefix', ['@', '"@'])
-async def test_cloudmonkey_file_reference_never_launches_a_process(tmp_path, prefix):
-    marker = tmp_path / 'process-started'
+async def test_file_reference_is_never_sent(cloudstack, tmp_path, prefix):
     private = tmp_path / 'private-input'
     private.write_text('synthetic-private-file-content')
-    executable = tmp_path / 'fake-cloudmonkey'
-    executable.write_text('#!/usr/bin/env python3\nfrom pathlib import Path\n'
-                          + f'Path({str(marker)!r}).write_text("started")\nprint("{{}}")\n')
-    executable.chmod(0o700)
-    cloud = Cloud(SimpleNamespace(cmk=str(executable), cloudstack_url='https://cloudstack.invalid/client/api'),
-                  {'apikey': 'own-native-key', 'secretkey': 'own-native-secret'})
     with pytest.raises(ValueError):
-        await cloud.raw('createStoragePool', {'url': prefix + str(private)})
-    assert not marker.exists()
+        await Cloud(cloudstack.settings, cloudstack.credentials).raw('createStoragePool', {'url': prefix + str(private)})
+    assert not cloudstack.requests
 
 
-async def test_native_authorization_never_interprets_model_command_as_cloudmonkey_shell():
+async def test_native_authorization_never_interprets_model_command_as_shell():
     cloud = Native({'listDomains'})
     with pytest.raises(ValueError):
         await cloud.execute('listDomains;cat /etc/passwd', {})
@@ -256,46 +239,13 @@ async def test_failed_native_job_explains_permission_denial_without_exposing_key
     assert not failure.value.rejected  # A failed async job can still leave resources requiring reconciliation.
 
 
-async def test_subprocess_cleanup_cannot_outlive_its_bounded_transport_budget(monkeypatch):
-    class Stream:
-        async def read(self, size):
-            return b''
-    class Process:
-        stdout, stderr, returncode = Stream(), Stream(), 0
-        async def wait(self):
-            return 0
-        async def communicate(self):
-            await asyncio.Event().wait()
-    async def launch(*args, **kwargs):
-        return Process()
-    original_timeout = asyncio.timeout
-    monkeypatch.setattr(asyncio, 'create_subprocess_exec', launch)
-    monkeypatch.setattr(asyncio, 'timeout', lambda seconds: original_timeout(0.02 if seconds == 5 else seconds))
-    cloud = Cloud(SimpleNamespace(cmk='synthetic'), {'apikey': 'synthetic', 'secretkey': 'synthetic'})
-    assert await asyncio.wait_for(cloud._process('/dev/shm', ['listUserKeys'], 1024), timeout=0.5) == b''
-
-
-@pytest.mark.parametrize('text_error', [False, True])
-async def test_native_account_permission_denial_is_definitively_rejected_and_sanitized(tmp_path, text_error):
-    executable = tmp_path / 'native-denial'
-    executable.write_text('''#!/usr/bin/env python3
-import json,sys
-if sys.argv[1]=='sync':
- print('synced')
-elif ''' + repr(text_error) + ''':
- print('Error: (HTTP 531, error code 4350) Caller does not have permission to operate with provided resource. synthetic-private-key')
- sys.exit(1)
-else:
- print(json.dumps({'errorresponse':{'errorcode':531,'errortext':'Caller does not have permission to operate with provided resource. synthetic-private-key'}}))
- sys.exit(1)
-''')
-    executable.chmod(0o700)
-    cloud = Cloud(SimpleNamespace(cmk=str(executable), cloudstack_url='http://cloudstack.invalid/client/api'),
-                  {'apikey': 'synthetic-private-key', 'secretkey': 'synthetic-secret'})
+async def test_native_account_permission_denial_is_definitively_rejected_and_sanitized(cloudstack):
+    cloudstack.answer = lambda values: (531, {'errorresponse': {
+        'errorcode': 531, 'errortext': 'Caller does not have permission to operate with provided resource. unit-secret-key'}})
     with pytest.raises(CloudError, match='531') as failure:
-        await cloud.raw('destroyVirtualMachine', {'id': 'unrelated-vm'})
+        await Cloud(cloudstack.settings, cloudstack.credentials).raw('destroyVirtualMachine', {'id': 'unrelated-vm'})
     assert failure.value.rejected
-    assert 'synthetic-private-key' not in str(failure.value)
+    assert 'unit-secret-key' not in str(failure.value)
 
 
 NATIVE_CREATION_REQUESTS = [
@@ -347,7 +297,8 @@ async def test_generic_service_creation_preserves_native_request_and_identity(mo
     store = SimpleNamespace(one=lookup, audit=lambda *args, **kwargs: audits.append((args, kwargs)))
     service = SimpleNamespace(agent=agent, cloud_client=cloud_client, store=store,
                               settings=SimpleNamespace(max_output=65536), redact=lambda value: value,
-                              _deploy_managed=forbidden, _create_private_template=forbidden)
+                              _deploy_managed=forbidden, _create_private_template=forbidden,
+                              forget_domains=lambda: None)
     monkeypatch.setattr(service_module, 'helper_call', forbidden, raising=False)
     if denied:
         with pytest.raises(CloudError, match='403') as result:
@@ -386,102 +337,38 @@ async def test_managed_enrollment_requires_explicit_opt_in(command, params):
     service = SimpleNamespace(agent=agent, cloud_client=cloud_client, _deploy_locks={}, gpu_local=True,
                               _deploy_managed=deploy, _create_private_template=template,
                               store=SimpleNamespace(audit=lambda *args, **kwargs: None),
-                              settings=SimpleNamespace(max_output=65536), redact=lambda value: value)
+                              settings=SimpleNamespace(max_output=65536), redact=lambda value: value,
+                              forget_domains=lambda: None)
     expected = 'vm' if command == 'deployVirtualMachine' else 'template'
     assert await Service.execute(service, 'agent', command, params, managed=True) == {'enrolled': expected}
     assert helpers == [('deploy' if expected == 'vm' else 'template', record, cloud, params)]
 
 
-@pytest.mark.parametrize('command', ['help', 'version', 'switch', 'set', 'sync', 'exit', 'sYnC'])
-async def test_cloudmonkey_builtin_commands_never_dispatch(command):
-    cloud = Cloud(SimpleNamespace(), {'apikey': 'own-key', 'secretkey': 'own-secret'})
-    with pytest.raises(ValueError, match='CloudMonkey local commands'):
-        await cloud.raw(command)
-    with pytest.raises(ValueError, match='CloudMonkey local commands'):
-        await cloud.execute(command, {})
-
-
-async def test_cloudmonkey_local_upload_extension_cannot_read_host_files(tmp_path):
+async def test_local_upload_parameter_cannot_read_host_files(cloudstack, tmp_path):
     private = tmp_path / 'private-upload'
     private.write_text('synthetic-private-file')
-    cloud = Cloud(SimpleNamespace(), {'apikey': 'own-key', 'secretkey': 'own-secret'})
-    with pytest.raises(ValueError, match='local file uploads'):
-        await cloud.raw('getUploadParamsForTemplate', {'filepath': str(private)})
+    with pytest.raises(ValueError, match='file uploads'):
+        await Cloud(cloudstack.settings, cloudstack.credentials).raw('getUploadParamsForTemplate', {'filepath': str(private)})
+    assert not cloudstack.requests
 
 
-async def test_real_cloudmonkey_signed_unknown_api_works_when_discovery_is_denied():
-    import base64
-    import hashlib
-    import hmac
-    import os
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from pathlib import Path
-    from threading import Thread
-    from urllib.parse import parse_qs, quote, urlsplit
-
-    candidates = [Path(__file__).parents[1] / '.work/cmk', Path('/usr/local/bin/cmk')]
-    binary = next((path for path in candidates if path.is_file() and os.access(path, os.X_OK)), None)
-    if not binary:
-        pytest.skip('Optional real CloudMonkey binary is unavailable')
-    requests = []
-    credentials = {'apikey': 'synthetic-own-native-key', 'secretkey': 'synthetic-own-native-secret'}
+async def test_signed_unknown_api_works_when_discovery_is_denied(cloudstack):
     denied = False
 
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def do_POST(self):
-            data = self.rfile.read(int(self.headers.get('Content-Length', 0))).decode()
-            values = {key: items[-1] for key, items in parse_qs(data or urlsplit(self.path).query).items()}
-            unsigned = '&'.join(key + '=' + quote(value, safe='*-._~')
-                                for key, value in sorted(values.items()) if key != 'signature').lower()
-            expected = base64.b64encode(hmac.new(credentials['secretkey'].encode(), unsigned.encode(),
-                                                  hashlib.sha1).digest()).decode()
-            valid = (values.get('apiKey') == credentials['apikey']
-                     and hmac.compare_digest(values.get('signature', ''), expected))
-            requests.append((values, valid))
-            if not valid:
-                status, payload = 401, {'errorresponse': {'errorcode': 401, 'cserrorcode': 4350,
-                                                         'errortext': 'Invalid synthetic signature'}}
-            elif values.get('command') == 'listApis' or denied:
-                status, payload = 403, {'errorresponse': {'errorcode': 403, 'cserrorcode': 4350,
-                                                         'errortext': 'Native account denied this API'}}
-            else:
-                status, payload = 200, {'futurenativeoperationresponse': {'success': True, 'name': values['name'],
-                                                                         'path': values['path']}}
-            import json
-            body = json.dumps(payload).encode()
-            self.send_response(status)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        do_GET = do_POST
-
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    original_home = os.environ.get('HOME')
-    cloud = Cloud(SimpleNamespace(cmk=str(binary), cloudstack_url=f'http://127.0.0.1:{server.server_port}/client/api'),
-                  credentials)
+    def answer(values):
+        if values['command'] == 'listApis' or denied:
+            return 403, {'errorresponse': {'errorcode': 403, 'cserrorcode': 4350, 'errortext': 'Native account denied this API'}}
+        return 200, {'futurenativeoperationresponse': {'success': True, 'name': values['name'], 'path': values['path']}}
+    cloudstack.answer = answer
+    cloud = Cloud(cloudstack.settings, cloudstack.credentials)
     params = {'name': 'literal $(echo never-executed); value', 'path': 'host:/native/pool'}
-    try:
-        assert await cloud.execute('futureNativeOperation', params) == {'success': True, **params}
-        assert [values['command'] for values, _ in requests] == ['listApis', 'futureNativeOperation']
-        denied = True
-        with pytest.raises(CloudError, match='403') as failure:
-            await cloud.execute('futureNativeOperation', params)
-        assert failure.value.rejected
-        assert [values['command'] for values, _ in requests] == [
-            'listApis', 'futureNativeOperation', 'listApis', 'futureNativeOperation']
-        assert all(valid for _, valid in requests)
-        assert os.environ.get('HOME') == original_home
-    finally:
-        await asyncio.to_thread(server.shutdown)
-        server.server_close()
-        thread.join(timeout=2)
+    assert await cloud.execute('futureNativeOperation', params) == {'success': True, **params}
+    denied = True
+    with pytest.raises(CloudError, match='403') as failure:
+        await cloud.execute('futureNativeOperation', params)
+    assert failure.value.rejected
+    assert [request.values['command'] for request in cloudstack.requests] == [
+        'listApis', 'futureNativeOperation', 'listApis', 'futureNativeOperation']
 
 
 async def test_agent_context_discovery_is_informational_for_native_execution():

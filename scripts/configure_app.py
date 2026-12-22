@@ -143,7 +143,6 @@ def configure(args):
         raise SystemExit('TLS certificate/key pair is incomplete; restore the missing file before continuing.')
     renew_certificate(cert_path, tls_path)
     settings.database, settings.key_file = str(data / 'dirigentenstab.db'), str(master)
-    settings.cmk = '/usr/local/bin/cmk'
     store = Store(settings.database, settings.key_file)
     match_image(env_path)
     service = Service(store, settings)

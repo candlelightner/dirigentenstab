@@ -411,3 +411,15 @@ def test_zone_sets_host_to_agent_certificate_address_and_restarts_only_on_change
         assert values['host'] == zs.ADDRESS
         assert len(restarts) == expected
     assert calls == ['system.vm.use.local.storage', 'host', 'system.vm.use.local.storage']
+
+
+def test_zone_setup_signs_requests_cloudstack_accepts(cloudstack, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'scripts'))
+    zs = importlib.import_module('zone_setup')
+    monkeypatch.setattr(zs, 'API', cloudstack.settings.cloudstack_url)
+    cloud = zs.Cloud()
+    cloud.credentials = cloudstack.credentials
+    assert cloud.call('listZones', name='a b*~ä', page=1) == {'success': True}
+    cloud.credentials = {**cloudstack.credentials, 'secretkey': 'wrong'}
+    with pytest.raises(RuntimeError, match='HTTP 401'):
+        cloud.call('listZones')

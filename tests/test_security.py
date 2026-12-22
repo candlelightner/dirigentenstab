@@ -63,7 +63,7 @@ async def test_socket_client_id_cannot_cross_sessions_or_unbound_sockets(store, 
 
 
 @pytest.mark.parametrize('value', ['@/run/secrets/master_key', '"@/etc/shadow"', '""@/etc/passwd'])
-async def test_cloudmonkey_file_expansion_is_rejected_before_subprocess(value):
+async def test_file_references_are_rejected_before_sending(value):
     metadata = {'params': [{'name': 'name', 'type': 'string'}]}
     with pytest.raises(ValueError, match='File references'):
         validate(metadata, {'name': value})
@@ -139,14 +139,12 @@ async def test_agent_cloud_client_uses_only_its_single_recorded_pair(store, monk
     assert observed == [pair]
 
 
-async def test_cloud_blocks_api_local_command_indexed_auth_params_and_redacts_longest_first():
+async def test_cloud_blocks_indexed_auth_params_and_redacts_longest_first():
     from dirigentenstab.cloud import redact
 
     assert redact('prefix supersecret-suffix', ['supersecret', 'supersecret-suffix']) == 'prefix [redacted]'
     assert redact(('parent', 'deployVirtualMachine', {'password': 'pw', 'userdata': 'ud', 'name': 'vm'})) == (
         'parent', 'deployVirtualMachine', {'password': '[redacted]', 'userdata': '[redacted]', 'name': 'vm'})
     cloud = Cloud(SimpleNamespace(), {'apikey': 'key', 'secretkey': 'secret'})
-    with pytest.raises(ValueError, match='local commands'):
-        await cloud.raw('api')
     with pytest.raises(ValueError, match='authentication is selected'):
         await cloud.raw('listVirtualMachines', {'apikey[0].value': 'evil'})

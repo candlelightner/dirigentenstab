@@ -160,6 +160,13 @@ account or registration system; roles come solely from CloudStack.
   tasks. A valid human login authorizes submitting instructions; background work
   runs under the agent's own credentials and current native permissions, without
   requiring a live human session. This does not bypass revoked agent authority.
+  Within runs, one answer of CloudStack about the domain tree is reused for up to
+  5 seconds, only for the credentials that asked. It serves the checks before a
+  model step and read-only tools. Every action that can change something, and the
+  checks inside it, asks CloudStack again first, and every change the hub makes
+  discards the answers. Failed answers are never kept. People, approvals and the MCP
+  export always ask directly. The agents' own settings are never reused, so a
+  disabled provider, server or tool still stops the next dispatch.
 - Unfinished work survives an application restart and resumes without requiring
   the owner to press Continue. Explicitly stopped or agent-paused work must not
   be mistaken for work interrupted by a restart.
@@ -287,7 +294,14 @@ account or registration system; roles come solely from CloudStack.
   conversation in the selector carries a compact running, queued, blocked/paused,
   or unread-output marker, and the sidebar tree dots agents with unread or
   blocked/paused conversations. Opening a conversation marks it seen (tracked per
-  human). A run waiting for one of the 4 global run slots shows as Queued.
+  human). A run waiting for one of the global run slots shows as Queued.
+  The platform setting "Runs at the same time" (1-32, default 4, effective at once)
+  sets how many runs of all agents may use their model together. Slots are given in
+  the order runs asked. A run keeps its slot across short tool calls, gives it back
+  when a tool takes longer than 2 seconds (guest commands, CloudStack jobs) or its
+  provider fails and it waits to retry, and takes one again before its next model
+  step. Stop, Send now and configuration changes work while it waits. Up to four
+  guest commands per slot run at once.
   The page title carries the unread count, e.g. `(2) Dirigentenstab`. An opt-in
   "Desktop notifications" switch in Settings (stored per browser in
   localStorage, asks for Notification permission when turned on) shows a Web

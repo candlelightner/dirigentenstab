@@ -22,7 +22,7 @@ def service(root=None):
     volume = json.loads(subprocess.check_output(['docker', 'volume', 'inspect', 'dirigentenstab_data']))[0]
     return Service(Store(volume['Mountpoint'] + '/dirigentenstab.db',
                          str(root / env.get('MASTER_KEY_PATH', 'secrets/master_key'))),
-                   Settings(env['CLOUDSTACK_URL'], env['PUBLIC_ORIGIN'], cmk='/usr/local/bin/cmk',
+                   Settings(env['CLOUDSTACK_URL'], env['PUBLIC_ORIGIN'],
                             cloudstack_ui_url=env.get('CLOUDSTACK_UI_URL', ''),
                             guest_assets=volume['Mountpoint'] + '/guest-assets'))
 
