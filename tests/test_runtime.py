@@ -101,6 +101,7 @@ def service(tmp_path):
         def __init__(self):
             self.store = store
             self.executions = []
+            self.push_wake = asyncio.Event()
 
         async def agent(self, agent_id):
             return store.one('SELECT * FROM agents WHERE id=?', (agent_id,))

@@ -294,8 +294,30 @@ account or registration system; roles come solely from CloudStack.
   Notification, only while the tab is hidden, when a run completes, fails, or
   pauses, or when the pending escalation count grows. It reuses the 1 s activity
   poll; each event notifies once, also across tabs. Clicking it focuses the tab
-  and opens that conversation or the escalation dialog. No service worker or
-  external push service.
+  and opens that conversation or the escalation dialog. While push notifications
+  are on for the device, it leaves escalations to them.
+- Push notifications: a root administrator can switch on "Push notifications on
+  this device" in Settings, per browser, and off again there; permission is
+  requested only by that click. When an agent files an escalation request, each
+  such device of the human who may decide it shows "<agent> needs your decision",
+  also when locked and with the hub closed. The encrypted message contains the
+  agent's displayed name and nothing else: no goal, reason, command, parameters or
+  conversation title. Tapping it opens the approvals with that agent's newest
+  pending request on top, after signing in if the session ended.
+  - Web Push only (VAPID, RFC 8291), with a web app manifest and a service worker
+    that shows and opens notifications and caches nothing. iPhone and iPad offer it
+    only to the hub opened from the Home Screen; Settings says so.
+  - Before sending, CloudStack is asked through Global Admin's identity whether the
+    human is still an enabled root administrator and sees the agent's domain, so it
+    works while no browser session is alive. Signing out does not switch it off;
+    lost authority removes the human's subscriptions, and so does a push service
+    answering that the subscription is gone (404/410) for that device.
+  - Each request is announced at most once per device, also across restarts, never
+    after it was decided and never for requests older than the switch. A push service
+    that is unreachable, overloaded or failing is retried every minute for a day; an
+    unclear outcome is not repeated. Messages expire after an hour, and a newer one
+    for the same agent replaces the older. Sending never delays or fails a run.
+  - At most 10 devices per human; the oldest gives way.
 - Theme: a System (default) / Light / Dark choice in Settings, stored per browser
   in localStorage and applied before first paint (Quasar dark mode; System
   follows the browser's color scheme). The terminal stays black.
@@ -754,7 +776,7 @@ guest licensing service, or development-workload orchestration to V1.
 - Additional human-user product workflows or a separate authentication system.
 - Duplicate CloudStack permission enforcement or a replacement CloudStack dashboard.
 - Direct VM lifecycle buttons in the hub's informational VM list.
-- External notification integrations.
+- External notification integrations other than Web Push for escalation requests.
 - Full GPU passthrough.
 
 Previous audit suggestions, such as conversation archiving or a broad refactor,

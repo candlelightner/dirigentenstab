@@ -4,7 +4,29 @@ import time
 
 from nicegui import ui
 
+from . import push
 from .web_resources import build_resources
+
+# Safari only asks for permission during the click itself, before the server hears of it.
+PUSH_CLICK_JS = """value => { window.dsPushPermission = value && window.Notification && window.PushManager
+  ? Notification.requestPermission() : null }"""
+PUSH_ON_JS = """if (!window.PushManager || !navigator.serviceWorker) return {problem: 'unsupported'};
+if (await window.dsPushPermission !== 'granted') return {problem: 'blocked'};
+try {
+  await navigator.serviceWorker.register('/sw.js');
+  const manager = (await navigator.serviceWorker.ready).pushManager;
+  await (await manager.getSubscription())?.unsubscribe();  // another account's, or bound to a replaced hub key
+  return (await manager.subscribe({userVisibleOnly: true, applicationServerKey: %s})).toJSON();
+} catch (e) { return {problem: String(e)} }"""
+PUSH_STATE_JS = """try { const worker = await navigator.serviceWorker?.getRegistration();
+  return (await worker?.pushManager?.getSubscription())?.endpoint || null } catch (_) { return null }"""
+PUSH_OFF_JS = """try { const worker = await navigator.serviceWorker?.getRegistration();
+  await (await worker?.pushManager?.getSubscription())?.unsubscribe() } catch (_) {}"""
+PUSH_PROBLEMS = {
+    'unsupported': 'This browser offers no push notifications here. On iPhone and iPad, first add this page to the '
+                   'Home Screen and open it from there.',
+    'blocked': 'Notifications for this page are blocked. Allow them in the browser or system settings.',
+}
 
 
 def agent_label(agent):
@@ -215,6 +237,12 @@ def build_sidebar(ctx):
                             ui.label('Theme')
                             ctx.theme = ui.toggle(['System', 'Light', 'Dark'], value='System').props('dense no-caps').mark('theme_choice')
                         ctx.notifications = ui.switch('Desktop notifications').mark('desktop_notifications')
+                        ctx.push_device = None
+                        if identity.get('type') == 1:
+                            ctx.push = ui.switch('Push notifications on this device').mark('push_notifications').on(
+                                'update:model-value', js_handler=PUSH_CLICK_JS)
+                            ui.label('When an agent needs your decision, even with the hub closed. iPhone and iPad: first '
+                                     'add this page to the Home Screen.').classes('text-xs text-stone-600 max-w-[260px] px-3')
                         if identity.get('type') == 1:
                             ctx.providers_button = ui.button('Model providers', icon='settings').props('flat no-caps align=left').classes('w-full')
                             ctx.platform_button = ui.button('Platform settings', icon='admin_panel_settings').props('flat no-caps align=left').classes('w-full')
@@ -449,6 +477,31 @@ def setup_sidebar(ctx):
         finally:
             ctx.notifications.on_value_change(lambda e: protect(lambda: ctx.set_notifications(e.value)))
 
+    async def set_push(enabled):
+        if not enabled:
+            if ctx.push_device:
+                push.unsubscribe(service, await actor(), ctx.push_device)
+                ctx.push_device = None
+            ui.run_javascript(PUSH_OFF_JS)
+            return
+        try:
+            key = push.b64(push.public_point(push.vapid_key(service.store)))
+            result = await ui.run_javascript(PUSH_ON_JS % json.dumps(key), timeout=120)  # the permission prompt waits
+            if problem := result.get('problem'):
+                raise ValueError(PUSH_PROBLEMS.get(problem, 'The browser could not switch on push notifications: ' + problem))
+            ctx.push_device = await push.subscribe(service, await actor(), result)
+        except Exception:
+            ctx.push.set_value(False)
+            raise
+
+    async def restore_push():
+        try:
+            ctx.push_device = push.subscribed(service, identity, await ui.run_javascript(PUSH_STATE_JS, timeout=10))
+            if ctx.push_device:
+                ctx.push.set_value(True)
+        finally:
+            ctx.push.on_value_change(lambda e: protect(lambda: set_push(e.value)))
+
     async def restore_sidebar():
         try:
             settings = json.loads(await ui.run_javascript(
@@ -492,6 +545,8 @@ def setup_sidebar(ctx):
     ui.timer(0.01, lambda: protect(restore_theme), once=True)
     ui.timer(0.01, lambda: protect(restore_sidebar), once=True)
     ui.timer(0.01, lambda: protect(restore_notifications), once=True)
+    if identity.get('type') == 1:
+        ui.timer(0.01, lambda: protect(restore_push), once=True)
 
     if ctx.providers_button is not None:
         ctx.providers_button.on_click(lambda: protect(lambda: open_dialog(ctx.provider_dialog)))

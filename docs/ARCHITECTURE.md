@@ -20,6 +20,10 @@ There are no task duration, request-count, tool-count or spending budgets. A sem
 
 CloudMonkey runs directly through `asyncio.create_subprocess_exec`, never a host shell. Temporary credential configuration is mode 600 in tmpfs and removed after execution. API names and parameter shapes are validated against the calling account's live catalogue; local file expansion and transport credential overrides are blocked. Async job IDs are polled under the same identity. Responses are bounded and redacted. The audit log records actor, operation, target, time and outcome without plaintext parameters or credentials.
 
+## Push notifications
+
+`push.py` holds the Web Push code. `Service.request_escalation` wakes one background task, which also looks every minute and at startup for pending requests without a `push_deliveries` row for a subscribed device. The row is written before the message is sent and removed only if the push service certainly did not take it, so a crash can lose a message but not repeat it. Subscriptions are sealed in `push_subscriptions`; the hub's signing key is a sealed platform setting created on first use. Losing it (or restoring a database from before it existed) means switching push on again on every device.
+
 ## Named secrets
 
 The `secrets` table holds Fernet-sealed values keyed by name; `agents.enabled_secrets` lists the names granted to each agent. Effective access is the intersection along the ancestor chain, like providers, except an unset selection grants nothing. `Service.expand_secrets` resolves `{{secret:NAME}}` placeholders at execution time for `run_vm_command` (`env`) and `write_vm_secret_file`; `Guest` sends the expanded script or file content over SSH stdin. `Service.redact` also scrubs each value's base64 and URL-encoded forms, so everything passing through the existing tool-result, history and event redaction is covered.

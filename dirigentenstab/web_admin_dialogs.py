@@ -242,10 +242,15 @@ def setup_admin_dialogs(ctx):
             render_escalations()
     ctx.refresh_escalations = refresh_escalations
 
-    async def open_escalations():
+    async def open_escalations(agent_name=None):
+        """The approvals list; a push notification names an agent, whose newest pending request opens on top."""
         await ctx.refresh_escalations(await actor())
         render_escalations()
         escalation_dialog.open()
+        waiting = next((row for row in ctx.escalation_rows if row['status'] == 'pending' and
+                        agent_label(agents.get(row['agent_id'], {'name': row['agent_name']})) == agent_name), None)
+        if waiting:
+            await open_escalation_detail(waiting['id'])
     ctx.open_escalations = open_escalations
 
     async def platform_dialog():

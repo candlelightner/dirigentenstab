@@ -1,0 +1,14 @@
+{
+  "name": "Dirigentenstab",
+  "short_name": "Dirigentenstab",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#324B3F",
+  "icons": [
+    {"src": "/icon.png", "sizes": "512x512", "type": "image/png"},
+    {"src": "/signet.svg", "sizes": "any", "type": "image/svg+xml"}
+  ]
+}

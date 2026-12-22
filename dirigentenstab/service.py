@@ -143,6 +143,7 @@ class Service:
         self._terminal_sessions = {}
         self._visible_domains = {}
         self._escalation_lists = {}
+        self.push_wake = asyncio.Event()
         self.gpu_local = False
         self.gpu_deployment_id = None
         for row in store.all('SELECT credentials FROM agents UNION ALL SELECT credentials FROM legacy_agent_credentials'):
@@ -1555,6 +1556,7 @@ class Service:
                              (request_id, agent_id, conversation_id, run_id, call_id, run['human_id'], command,
                               description, reason, self.store.seal(params), now, now))
                 row = dict(conn.execute('SELECT * FROM escalation_requests WHERE id=?', (request_id,)).fetchone())
+                self.push_wake.set()  # the push task runs once this request is committed
         if (row['command'], row['description'], row['reason'], self.store.open(row['params'])) != (command, description, reason, params):
             raise ValueError('Tool call already requested a different escalation')
         return self._escalation_request(row)
