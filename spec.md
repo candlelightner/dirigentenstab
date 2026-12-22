@@ -204,6 +204,10 @@ account or registration system; roles come solely from CloudStack.
   run error), shown as thumbnails in the transcript that open larger in a dialog, and appear as an
   `[image]` placeholder in compaction input and the token estimate. An image-only conversation is
   titled `Image`.
+- A failed run states its reason in the conversation, also after a reload, with **Retry** and,
+  when a setting is wrong, **Open settings**. The reason is redacted and never quotes provider
+  response bodies or headers. Retry continues the same run without repeating the message or
+  completed actions; a cut-off reply is replaced.
 - Keep an explicit Stop control. It stops only the current conversation and
   preserves completed work. It does not stop the agent's other conversations.
 - The owner can permanently delete a conversation of their own (including a read-only

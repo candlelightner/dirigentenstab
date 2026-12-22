@@ -5,6 +5,7 @@ import pytest
 import httpx
 from cryptography.fernet import Fernet
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 from dirigentenstab import runtime
@@ -3069,3 +3070,38 @@ def test_execution_state_stays_within_the_output_limit_and_keeps_what_recovery_n
     assert any('vm100' in line and 'id=id100' in line for line in full['older_actions'])
     small = runtime.bounded_state({'a': lost}, [], [], 3, 65536)
     assert 'omitted' not in small and 'older_actions' not in small
+
+
+@pytest.mark.parametrize('error,settings,expected,hidden', [
+    (ValueError('Select a model provider first'), 'agent', 'Select a model provider first', None),
+    (ModelHTTPError(401, 'm', {'key': 'raw-provider-body'}), 'provider', 'rejected authentication', 'raw-provider-body'),
+    (ModelHTTPError(400, 'm', 'maximum context length is 10 tokens SUPERSECRET'), 'agent', 'too long for this model',
+     'SUPERSECRET'),
+    (KeyError('raw-provider-body'), None, 'Agent execution failed', 'raw-provider-body'),
+])
+async def test_failed_run_stores_a_safe_reason_and_retry_continues_it(service, monkeypatch, error, settings, expected,
+                                                                       hidden):
+    broken = [True]
+
+    async def model(messages, info):
+        if broken:
+            yield 'Half an ans'
+            raise error
+        assert not any(isinstance(m, ModelResponse) for m in messages), 'cut-off reply was sent again'
+        yield 'Whole answer'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    with pytest.raises(ValueError):
+        await manager.chat({'userid': 'human'}, 'parent', None, 'Ask')
+    conversation = service.store.one('SELECT id FROM conversations')['id']
+    run = (await runtime.Runtime(service).restore({'userid': 'human'}, conversation))['runs'][-1]
+    failure = run['budget']['error']
+    assert failure['settings'] == settings and expected in failure['message']
+    assert not hidden or hidden not in failure['message']
+    broken.clear()
+    accepted = await manager.resume({'userid': 'human'}, run['id'], wait=False)
+    assert (await manager.active[accepted['operation_id']])['output'] == 'Whole answer'
+    restored = await manager.restore({'userid': 'human'}, conversation)
+    assert restored['runs'][-1]['budget']['error'] is None and 'Half an ans' not in str(restored['messages'])
+    assert [p['part_kind'] for m in restored['messages'] for p in m['parts']] == ['user-prompt', 'text']

@@ -61,11 +61,17 @@ def public_text(value, limit=1000):
 
 
 class OperationError(ValueError):
-    def __init__(self, category, description, operation_id, *, reconciliation=False):
+    def __init__(self, category, description, operation_id, *, reconciliation=False, public=None, settings=None):
         self.category = category
         self.operation_id = operation_id
         self.reconciliation = reconciliation
+        # For the conversation: no raw provider or other third-party payload, and which settings could fix it.
+        self.public = public or description
+        self.settings = settings
         super().__init__(f'{description} Reference: {operation_id}')
+
+
+CONTEXT_OVERFLOW = re.compile(r'(?i)context.{0,3}(length|window|size)|maximum context|too many tokens|prompt is too long')
 
 
 SESSION_FAILURE = re.compile(r'session|log in|sign in|role changed', re.I)
@@ -77,6 +83,7 @@ def diagnose(exc, *, operation_id=None, agent_id=None, tool=None, reconciliation
     scrub = redact or (lambda value: value)
     operation_id = operation_id or str(uuid.uuid4())
     detail = scrub(public_text(exc))
+    settings, advice = None, ''
     if isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)):
         category, description = 'timeout', 'The operation timed out.'
     elif isinstance(exc, PermissionError):
@@ -92,7 +99,7 @@ def diagnose(exc, *, operation_id=None, agent_id=None, tool=None, reconciliation
         if exc.rejected and any(word in str(exc).lower() for word in ('quota', 'limit exceeded', 'maximum')):
             description = 'CloudStack rejected the operation because a resource quota or limit was exceeded.'
         elif exc.rejected and any(marker in str(exc) for marker in ('HTTP 401:', 'error 401:')):
-            category = 'authentication'
+            category, settings = 'authentication', 'agent'
             description = 'CloudStack rejected this agent’s API credentials. An administrator must reconcile its keys.'
         elif 'expung' in str(exc).lower() and 'permission' in str(exc).lower():
             category = 'authorization'
@@ -108,8 +115,10 @@ def diagnose(exc, *, operation_id=None, agent_id=None, tool=None, reconciliation
         category = 'model-provider'
         code = exc.status_code
         if code in {401, 403}:
+            settings = 'provider'
             category, description = 'authentication', 'The model provider rejected authentication. Check its API key and account access.'
         elif code == 404:
+            settings = 'provider'
             description = 'The model or provider endpoint was not found. Check the Model ID, base URL and protocol.'
         elif code == 429:
             description = 'The model provider rate limit or account quota was reached. Wait before retrying or check provider billing.'
@@ -117,28 +126,41 @@ def diagnose(exc, *, operation_id=None, agent_id=None, tool=None, reconciliation
             description = f'The model provider is unavailable (HTTP {code}). Retry after the provider recovers.'
         else:
             description = f'The model provider rejected the request (HTTP {code}). Check model and tool compatibility.'
+            if code in {400, 413} and CONTEXT_OVERFLOW.search(detail):
+                settings = 'agent'
+                advice = ' The conversation is too long for this model: enable automatic compaction or start a new conversation.'
     elif isinstance(exc, UsageLimitExceeded):
         category, description = 'budget', 'The bounded execution window is exhausted. Progress has been saved for continuation.'
     elif isinstance(exc, UnexpectedModelBehavior):
         category, description = 'model-provider', 'The model returned an invalid or incomplete response. Check model tool-calling support.'
     elif isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {401, 403}:
+        settings = 'provider'
         category, description = 'authentication', 'The model provider rejected authentication. Check its credentials.'
     elif isinstance(exc, (ModelAPIError, ModelHTTPError, UnexpectedModelBehavior, UsageLimitExceeded, httpx.HTTPError)):
         category, description = 'model-provider', 'The model provider could not complete this reply. Check its configuration.'
+        settings = 'provider'
     elif isinstance(exc, RuntimeError) and str(exc) == (
             'Context compaction failed; the original conversation and previous summary are preserved'):
         category, description, detail = 'compaction', str(exc) + '.', ''
     elif isinstance(exc, ValueError):
         category, description = 'configuration', 'The request or configuration is invalid. Review the selected settings.'
+        settings = 'agent'
     else:
         category = 'tool-execution' if tool else 'unexpected'
         description = 'Agent execution failed. The administrator can investigate using this reference.'
-    description = scrub(description)
+    description = public = scrub(description)
     if detail:
-        description += ' Details: ' + detail + scrub(error_hint(detail))
+        extra = ' Details: ' + detail + scrub(error_hint(detail))
+        description += extra
+        # Only our own messages and CloudStack's are shown in the chat; a subclass of ValueError may quote a payload.
+        if isinstance(exc, CloudError) or type(exc) is ValueError:
+            public += extra
+    public += advice
     if reconciliation:
         category = 'provisioning'
-        description += ' Infrastructure requires reconciliation. Inspect the saved provisioning or VM deployment before continuing; do not create duplicates.'
+        warning = ' Infrastructure requires reconciliation. Inspect the saved provisioning or VM deployment before continuing; do not create duplicates.'
+        description += warning
+        public += warning
     # Exception messages, locals and source lines can contain prompts, HTTP bodies and secrets.
     frames = '\n'.join(f'  {frame.filename}:{frame.lineno} in {frame.name}'
                        for frame in traceback.extract_tb(exc.__traceback__))
@@ -147,4 +169,5 @@ def diagnose(exc, *, operation_id=None, agent_id=None, tool=None, reconciliation
                operation_id, agent_id, tool, category, type(exc).__name__, getattr(exc, 'status_code', None),
                description if category == 'configuration' else description.split(' Details:')[0],
                '' if category == 'configuration' else 'Traceback (payloads omitted):\n' + frames)
-    return OperationError(category, description, operation_id, reconciliation=reconciliation)
+    return OperationError(category, description, operation_id, reconciliation=reconciliation,
+                          public=public, settings=settings)

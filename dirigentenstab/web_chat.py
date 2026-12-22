@@ -440,7 +440,39 @@ def setup_chat(ctx):
         ctx.prompt.set_value(text)
         ui.run_javascript('const t = document.querySelector(".composer textarea"); if (t) { t.focus(); t.dispatchEvent(new Event("input", {bubbles: true})); }')
 
+    async def retry_run(operation_id):
+        current = await actor()
+        conversation_id = state['conversation']
+        await runtime.resume(current, operation_id, wait=False)
+        state['activity_token'] = None
+        if state['conversation'] == conversation_id:
+            await ctx.render_history(await runtime.restore(current, conversation_id))
+            await histories()
+
+    async def open_settings(target):
+        # Provider credentials and addresses are root-only; everyone else can still pick another provider or model.
+        if target == 'provider' and identity.get('type') == 1:
+            await ctx.provider_dialog()
+        else:
+            await ctx.configure_agent()
+
+    def failure(run):
+        with ui.column().classes('w-full min-w-0 gap-1 rounded bg-red-1 text-red-10 p-3').props('role=alert').mark(
+                'run_failure') as card:
+            ui.label('This run failed. ' + run['message']).classes('text-sm whitespace-pre-wrap break-words')
+            with ui.row().classes('items-center gap-2'):
+                if not state.get('readonly') and not state.get('imported'):
+                    ui.button('Retry', icon='refresh', on_click=lambda: protect(lambda: retry_run(run['id']))).props(
+                        'flat dense no-caps').mark('retry_run')
+                if run['settings']:
+                    ui.button('Open settings', icon='tune', on_click=lambda: protect(
+                        lambda: open_settings(run['settings']))).props('flat dense no-caps').mark('open_settings')
+        return card
+
     def message(kind, content, stamp=None):
+        if kind == 'failure':
+            with ctx.transcript:
+                return failure(content)
         with ctx.transcript:
             if kind == 'notice':
                 return ui.label(content).classes('w-full text-center text-sm text-stone-500').props('role=status')
@@ -751,6 +783,11 @@ def setup_chat(ctx):
             elif not key:
                 key, count = (kind, count), count + 1
             keys.append(key)
+        run = restored['runs'][-1] if restored.get('runs') else None
+        if run and run['status'] == 'failed' and (error := (run.get('budget') or {}).get('error')):
+            parts.append(('failure', error | {'id': run['id']}))
+            times.append(None)
+            keys.append(('failure', run['id'], error['message']))
         rendered_keys = [part[0] for part in rendered_parts]
         common = next((i for i, pair in enumerate(zip(rendered_keys, keys, strict=False)) if pair[0] != pair[1]),
                       min(len(keys), len(rendered_keys)))

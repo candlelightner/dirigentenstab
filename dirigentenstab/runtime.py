@@ -215,6 +215,13 @@ def bounded_state(actions, activity, escalations, escalation_limit, limit):
     return result
 
 
+def drop_unfinished_reply(messages):
+    """Remove a cut-off text reply, so a repeated model call neither duplicates it nor takes it as the answer."""
+    while messages and isinstance(messages[-1], ModelResponse) and not messages[-1].tool_calls:
+        messages = messages[:-1]
+    return messages
+
+
 def load_history(value, *, close_pending=True):
     """Recover usage metadata damaged by v0.1.2's token-name secret redaction."""
     for message in value:
@@ -901,7 +908,8 @@ class Runtime:
 
     @staticmethod
     def _progress(checkpoint):
-        return {key: checkpoint.get(key) for key in ('requests', 'tool_calls', 'cache_hits', 'reason', 'pause_reason', 'resumable')} | {
+        return {key: checkpoint.get(key) for key in ('requests', 'tool_calls', 'cache_hits', 'reason', 'pause_reason',
+                                                     'resumable', 'error')} | {
             'context': checkpoint.get('context'), 'compactions': checkpoint.get('compactions', 0)}
 
     async def stop(self, identity, operation_id):
@@ -936,7 +944,7 @@ class Runtime:
             status = fresh['status'] if fresh else self.service.store.one('SELECT status FROM chat_runs WHERE id=?', (operation_id,))['status']
         return {'operation_id': operation_id, 'status': status}
 
-    async def resume(self, identity, operation_id, on_event=None):
+    async def resume(self, identity, operation_id, on_event=None, *, wait=True):
         run = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
         if not run:
             raise PermissionError('Operation is not accessible')
@@ -952,6 +960,8 @@ class Runtime:
                 if fresh['status'] not in {'interrupted', 'reconciliation', 'failed'}:
                     raise ValueError('This operation cannot be continued; reopen its latest conversation')
                 task = self._launch(fresh, on_event)
+        if not wait:
+            return {'conversation_id': run['conversation_id'], 'operation_id': operation_id, 'status': 'running'}
         return await asyncio.shield(task)
 
     @staticmethod
@@ -1881,8 +1891,10 @@ class Runtime:
         state = self.service.store.open(run['checkpoint']) if run['checkpoint'] else {}
         for key, default in {'requests': 0, 'tool_calls': 0, 'cache_hits': 0, 'cache': {}, 'mutations': {}}.items():
             state.setdefault(key, default)
-        state.update(resumable=False, reason=None, pause_reason=None, cache={})
+        state.update(resumable=False, reason=None, pause_reason=None, error=None, cache={})
         history = load_history(self.service.store.open(conversation['messages']))
+        if run['status'] == 'failed':
+            history = drop_unfinished_reply(history)
         messages, captured = history, []
         events_log = self.service.store.open(run['events'])
         budget = {'usage': RunUsage(), 'state': state, 'operation_id': operation_id, 'events': events_log, 'injected': []}
@@ -2036,7 +2048,8 @@ class Runtime:
             pending = any(item['status'] in {'running', 'uncertain'} for item in state['mutations'].values())
             error = diagnose(exc, operation_id=operation_id, agent_id=agent_id, tool=active_tool,
                              reconciliation=pending)
-            state.update(reason='error', resumable=True)
+            state.update(reason='error', resumable=True,
+                         error={'message': self.service.redact(error.public), 'settings': error.settings})
             self.service.store.execute('UPDATE chat_runs SET category=? WHERE id=?', (error.category, operation_id))
             raise error from None
         finally:
