@@ -751,3 +751,27 @@ async def test_domain_admin_in_main_domain_cannot_manage_or_save_mcp_servers(env
             await e.mcp.save_server(domain_admin, 'Hijack', 'https://evil.example/mcp', **kwargs)
     assert e.store.one('SELECT url FROM mcp_servers WHERE id=?', (server,))['url'] == 'https://search.example/mcp/'
     assert len(e.store.all('SELECT id FROM mcp_servers')) == 1
+
+
+async def test_saving_an_unchanged_server_keeps_its_version_and_does_not_interrupt_runs(environment):
+    e = environment
+    server = await configured(e)
+    paused = []
+
+    class Recorder:
+        async def pause_agents(self, ids):
+            paused.append(set(ids))
+
+        async def resume_agents(self, ids):
+            pass
+
+    e.service.runtime = Recorder()
+    before = e.store.one('SELECT * FROM mcp_servers WHERE id=?', (server,))
+    await e.mcp.save_server(e.root, 'Renamed', before['url'], server_id=server)
+    await e.mcp.save_server(e.root, 'Renamed', before['url'], 'private-bearer-token', server_id=server)
+    after = e.store.one('SELECT * FROM mcp_servers WHERE id=?', (server,))
+    assert paused == [] and after['name'] == 'Renamed'
+    assert (after['version'], after['token']) == (before['version'], before['token'])
+    await e.mcp.save_server(e.root, 'Renamed', before['url'], server_id=server, enabled=False)
+    assert len(paused) == 1 and len(paused[0]) == 4
+    assert e.store.one('SELECT version FROM mcp_servers WHERE id=?', (server,))['version'] == before['version'] + 1

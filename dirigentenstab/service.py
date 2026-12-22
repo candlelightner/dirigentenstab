@@ -2322,8 +2322,10 @@ class Service:
         provider_id = provider_id or str(uuid.uuid4())
         base_url = endpoint(base_url)
         self._remember(key)
-        existing = self.store.one('SELECT api_key,extra_headers,timeout_seconds FROM providers WHERE id=?', (provider_id,))
-        encrypted = existing['api_key'] if existing and not key else self.store.seal(key)
+        existing = self.store.one('SELECT protocol,base_url,api_key,default_model,extra_headers,timeout_seconds '
+                                  'FROM providers WHERE id=?', (provider_id,))
+        unchanged_key = existing and (not key or self.store.open(existing['api_key']) == key)
+        encrypted = existing['api_key'] if unchanged_key else self.store.seal(key)
         extra = existing['extra_headers'] if existing else None
         if timeout_seconds is _UNSET:
             timeout_val = existing['timeout_seconds'] if existing else None
@@ -2338,8 +2340,13 @@ class Service:
             # A blank value keeps the saved secret for that header; the editor never receives it back.
             merged = validate_headers({name: value.strip() or saved.get(name, '') if isinstance(value, str) else value
                                        for name, value in (headers or {}).items()})
-            extra = self.store.seal(merged) if merged else None
-        affected = [row['id'] for row in self.store.all(
+            if merged != saved:
+                extra = self.store.seal(merged) if merged else None
+        # Running agents are only interrupted by what their requests use; the name alone does not.
+        unchanged = existing and all(existing[column] == value for column, value in (
+            ('protocol', protocol), ('base_url', base_url), ('api_key', encrypted), ('default_model', default_model),
+            ('extra_headers', extra), ('timeout_seconds', timeout_val)))
+        affected = [] if unchanged else [row['id'] for row in self.store.all(
             'SELECT id FROM agents WHERE provider_id=? OR compaction_provider_id=?', (provider_id, provider_id))]
         async with self.configuration_change(affected):
             self.store.execute(

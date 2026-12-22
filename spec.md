@@ -397,7 +397,10 @@ Each of those is refused for a domain administrator and for every agent identity
   Stop further dispatches during the transition and account for already-submitted
   remote actions. Do not start idle conversations or restart work explicitly
   stopped by the owner. Apply this behavior to agents affected by inherited
-  access changes as well.
+  access changes as well. Saving a model provider or MCP server without changing what
+  running agents use (address, protocol, credential, headers, timeout, default model,
+  enabled state) interrupts nothing, so **Discover models** and **Test tool calling**
+  do not restart runs; a name change alone does not either.
 - Retain existing model-capability discovery and thinking-level configuration;
   no new model-management platform is required.
 
