@@ -933,7 +933,6 @@ async def test_helper_call_maps_malformed_json_and_disconnect_to_runtime_error(m
         async def wait_closed(self):
             pass
 
-    monkeypatch.setattr(gpu.struct, 'unpack', lambda fmt, data: (0, 0, 0))
     monkeypatch.setattr(asyncio, 'open_unix_connection', lambda *a, **kw: asyncio.sleep(0, result=(BadReader(), DummyWriter())))
     with pytest.raises(RuntimeError, match='GPU controller unavailable'):
         await gpu.helper_call(SimpleNamespace(gpu_helper_socket='/tmp/s'), 'status', session='s')
