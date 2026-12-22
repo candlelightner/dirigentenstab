@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     container:
-      image: ghcr.io/candlelightner/dirigentenstab:test-runner-py3.12-pw1.64.1-b576d8176bc1d7d0@sha256:dab8447633e731e1c50977ed67eace55ed6417df5b351dc0d0060534e377f4f7
+      image: ghcr.io/candlelightner/dirigentenstab:test-runner-py3.12-pw1.64.1-afbd04bc2c9fe745@sha256:fd138d39cab2deb8a655a2224e87be4428f0d1bcf781a9047b185fcfd8bdd1e8
     env:
       HOME: /root
     steps:
@@ -22,7 +22,8 @@ jobs:
       - run: ruff check . && bash -n setup.sh
       - name: Unit and integration, including multi-turn conversations and 65-tool continuation
         timeout-minutes: 4
-        run: python scripts/test_runner.py run unit-and-integration -- pytest -q -n auto --timeout=60 -m "not browser and not live"
+        # -v names the last test of each worker if one hangs
+        run: python scripts/test_runner.py run unit-and-integration -- pytest -v -n auto --timeout=60 -m "not browser and not live"
   container:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

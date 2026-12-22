@@ -9,7 +9,7 @@ description = "Small CloudStack-backed hierarchical AI agent manager"
 requires-python = ">=3.12"
 license = "MIT"
 dependencies = [
-  "nicegui>=3,<4",
+  "nicegui>=3.19,<4",
   "pydantic-ai-slim[openai]>=1,<2",
   "mcp>=1,<2",
   "cryptography>=46,<49",
