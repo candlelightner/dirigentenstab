@@ -17,6 +17,7 @@ import pytest
 
 playwright = pytest.importorskip('playwright.async_api', reason='Browser job installs Playwright separately')
 pytestmark = pytest.mark.browser
+from browser_evidence import browser_evidence  # noqa: E402, F401  (autouse fixture: artifacts of a failed test)
 
 
 def start_fixture(tmp_path):

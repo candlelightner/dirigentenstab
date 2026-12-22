@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -464,6 +465,21 @@ def main():
     runtime_module.build_model = lambda *args: FunctionModel(fake_nonstream_model, stream_function=fake_model)
     attach(app, auth, settings)
     app.on_startup(build_ui(service, auth).start)
+
+    # Timestamps in browser-server.log to line up with a failed test's failure.log.
+    def stamp(text):
+        print(f'{time.time():.3f} {text}', flush=True)
+
+    async def watch_loop():
+        while True:
+            started = time.monotonic()
+            await asyncio.sleep(0.1)
+            if (lag := time.monotonic() - started - 0.1) > 0.5:
+                stamp(f'event loop blocked for {lag:.1f}s')
+
+    app.on_startup(lambda: setattr(service, 'loop_watch', asyncio.create_task(watch_loop())))
+    app.on_connect(lambda client: stamp(f'socket connect {client.id}'))
+    app.on_disconnect(lambda client: stamp(f'socket disconnect {client.id}'))
     key_file, cert_file = certificate(args.state_dir)
     ui.run(host='127.0.0.1', port=args.port, title='Dirigentenstab browser fixture', reload=False, show=False,
            show_welcome_message=False, ssl_keyfile=key_file, ssl_certfile=cert_file)

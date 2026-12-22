@@ -62,4 +62,5 @@ jobs:
           path: |
             browser-results/**/browser-server.log
             browser-results/**/*.png
+            browser-results/**/failure*
           retention-days: 7
