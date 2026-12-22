@@ -8,7 +8,7 @@ from nicegui import ui
 
 from .images import ACCEPT, MAX_IMAGE_BYTES, MEDIA_TYPES, data_url, validate_images
 from .diagnostics import diagnose
-from .runtime import MAX_MESSAGE, deletion_block, export_conversation, iter_history_items
+from .runtime import MAX_MESSAGE, clip_middle, deletion_block, export_conversation, iter_history_items
 from .web_resources import ago
 from .web_sidebar import agent_label
 
@@ -423,7 +423,7 @@ def setup_chat(ctx):
         if event['type'] == 'tool_call':
             card._props['call_content'] = event.get('content')
         with card:
-            ui.label(json.dumps(event.get('content'), ensure_ascii=False, default=str)[:16384]).classes(
+            ui.label(clip_middle(json.dumps(event.get('content'), ensure_ascii=False, default=str))).classes(
                 'whitespace-pre-wrap font-mono text-xs break-all')
 
     def show_image(url):

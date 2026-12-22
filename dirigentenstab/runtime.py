@@ -70,6 +70,7 @@ from .service import provider_timeout
 METADATA_TTL = 300
 INVENTORY_TTL = 10
 MAX_MESSAGE = 32768  # characters; the composer and the server share this limit
+EVENT_LIMIT = 16384  # characters of a tool result kept for the activity card
 CURRENT_RUN = ContextVar("current_chat_run", default=None)
 
 TOOL_RULES = (
@@ -153,6 +154,14 @@ def repeat_notice(tool, args):
     if not thing:
         return start + '.'
     return f'{start}; no new {thing} was created. To create another {thing} on purpose, use a different name.'
+
+
+def clip_middle(text, limit=EVENT_LIMIT):
+    """Keep the beginning and the end of a long text: a command's error is usually at the end."""
+    if len(text) <= limit:
+        return text
+    head = limit // 4
+    return f'{text[:head]}\n[... {len(text) - limit} characters cut from the middle ...]\n{text[head - limit:]}'
 
 
 def _clip(value, size):
@@ -1880,9 +1889,9 @@ class Runtime:
                 'duration': round(duration, 2), 'started': started,
                 'category': content.get('category') if isinstance(content, dict) and content.get('error') else None,
                 'failed': retry or isinstance(content, dict) and bool(content.get('error')),
-                'content': str(content)[:16384] if not isinstance(content, dict)
-                else content if len(json.dumps(content, default=str)) <= 16384
-                else {'summary': str(content)[:16384], 'truncated': True}}
+                'content': clip_middle(str(content)) if not isinstance(content, dict)
+                else content if len(json.dumps(content, default=str)) <= EVENT_LIMIT
+                else {'summary': clip_middle(str(content)), 'truncated': True}}
 
     async def _execute(self, run, on_event=None):
         operation_id, agent_id, conversation_id = run['id'], run['agent_id'], run['conversation_id']

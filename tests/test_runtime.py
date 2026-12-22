@@ -3105,3 +3105,15 @@ async def test_failed_run_stores_a_safe_reason_and_retry_continues_it(service, m
     restored = await manager.restore({'userid': 'human'}, conversation)
     assert restored['runs'][-1]['budget']['error'] is None and 'Half an ans' not in str(restored['messages'])
     assert [p['part_kind'] for m in restored['messages'] for p in m['parts']] == ['user-prompt', 'text']
+
+
+def test_activity_card_keeps_the_end_of_a_long_result(service):
+    manager = runtime.Runtime(service)
+    for result in ({'stdout': 'START' + 'x' * 40000, 'stderr': 'final error', 'exit_code': 1},
+                   'START' + 'x' * 40000 + 'final error'):
+        event = manager._result_event('run_vm_command', 'c', 'vm', result, 1.0)
+        shown = str(event['content'])
+        assert len(shown) < runtime.EVENT_LIMIT + 200
+        assert 'START' in shown and 'final error' in shown and 'cut from the middle' in shown
+        card = runtime.clip_middle(json.dumps({'request': {'command': 'c' * 30000}, 'result': event['content']}))
+        assert 'final error' in card and 'cut from the middle' in card
