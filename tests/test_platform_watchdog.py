@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -37,6 +38,7 @@ def paths(tmp_path, monkeypatch):
     monkeypatch.setattr(wd, 'MEMINFO', tmp_path / 'meminfo')
     meminfo(tmp_path)
     monkeypatch.setattr(wd, 'storage_paths', lambda: ())
+    monkeypatch.setattr(wd, 'GPU_JOURNAL', tmp_path / 'gpu-control.db')
     return tmp_path
 
 
@@ -407,3 +409,64 @@ def test_status_says_whether_new_vms_land_on_this_host(paths):
     assert resources(local, remote)['only_local_host'] is False
     assert resources(local, ('other', 'Disconnected', '10.0.0.9'))['only_local_host'] is True
     assert resources(remote) == resources(remote) | {'local_host_ids': [], 'only_local_host': False}
+
+
+def gpu_journal(paths, *operations):
+    from dirigentenstab.gpu_control import Journal
+    journal = Journal(paths / 'gpu-control.db')
+    for number, (command, phase, age) in enumerate(operations):
+        request = json.dumps({'command': command, 'agent_id': 'secret-agent', 'params': {'id': 'secret-vm', 'name': 'secret-name'}})
+        journal.write('INSERT INTO operations(id,fingerprint,request,phase,updated,changed) VALUES(?,?,?,?,?,1)',
+                      (str(number), 'x', request, phase, NOW - age))
+    return paths / 'gpu-control.db'
+
+
+def test_gpu_operations_open_for_over_an_hour_are_reported_without_names(paths):
+    from dirigentenstab import platform_status
+    day = 86400
+    path = gpu_journal(paths, ('startVirtualMachine', 'preparing', 35 * day), ('deployVirtualMachine', 'dispatching', 7300),
+                       ('stopVirtualMachine', 'reconciliation', 3600), ('unknown', 'preparing', 3599),
+                       ('rebootVirtualMachine', 'completed', 9 * day), ('rebootVirtualMachine', 'failed', 9 * day))
+    before = path.read_bytes()
+    status, restarts = run(data())
+    hint = ' of a VM. It blocks new GPU work and updates. Resources → GPUs → Reconcile.'
+    assert status['issues'] == ['GPU operation open for 35 d: start' + hint, 'GPU operation open for 2 h: deployment' + hint,
+                                'GPU operation open for 1 h: stop' + hint]
+    assert not status['healthy'] and not status['actions'] and not restarts
+    assert 'secret' not in (paths / 'status.json').read_text()
+    assert path.read_bytes() == before and not list(paths.glob('gpu-control.db-*'))
+    assert 'GPU operation open for 35 d' in platform_status.banner({**status, 'stale': False})[0]
+    # Neither the agents' view (200 characters an issue) cuts the way out.
+    assert platform_status.summary(status)['issues'][0].endswith('Reconcile.')
+
+
+@pytest.mark.parametrize('case', ['missing', 'locked', 'damaged', 'no table', 'no request'])
+def test_an_unreadable_gpu_journal_never_disturbs_the_watchdog(paths, monkeypatch, case, capsys):
+    path, lock = paths / 'gpu-control.db', None
+    connect = sqlite3.connect
+    monkeypatch.setattr(wd.sqlite3, 'connect', lambda *args, **kwargs: connect(*args, **{**kwargs, 'timeout': 0}))
+    if case == 'damaged':
+        path.write_bytes(b'not a database' * 100)
+    elif case == 'no table':
+        connect(path).close()
+        path.touch()
+    elif case != 'missing':
+        gpu_journal(paths, ('startVirtualMachine', 'preparing', 9999))
+        lock = connect(path, isolation_level=None)
+        lock.execute('BEGIN EXCLUSIVE' if case == 'locked' else "UPDATE operations SET request='not json'")
+    before = path.read_bytes() if path.exists() else None
+    status, _ = run(data())
+    if lock:
+        lock.close()
+    assert status['healthy'] and status['issues'] == [] and (paths / 'status.json').exists()
+    assert ('GPU journal unreadable' in capsys.readouterr().err) == (case != 'missing')
+    assert (path.read_bytes() if path.exists() else None) == before
+
+
+def test_gpu_operations_are_reported_without_the_cloudstack_database(paths):
+    gpu_journal(paths, ('startVirtualMachine', 'preparing', 9999))
+
+    def broken():
+        raise OSError('down')
+    status = wd.main(now=NOW, collector=broken)
+    assert len(status['issues']) == 2 and status['issues'][1].startswith('GPU operation open for 2 h')
