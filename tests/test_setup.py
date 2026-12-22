@@ -227,7 +227,7 @@ def test_test_runner_manifest_computation_and_invalidation(tmp_path):
     assert bumped['tag'] == base['tag']
 
     # Changing dependencies in pyproject.toml DOES invalidate manifest and fails validate
-    (tmp_path / 'pyproject.toml').write_text(pyproj.replace('"nicegui>=3,<4",', '"nicegui>=3,<4",\n  "demo>=1",'))
+    (tmp_path / 'pyproject.toml').write_text(pyproj.replace('"nicegui>=3.19,<4",', '"nicegui>=3.19,<4",\n  "demo>=1",'))
     dep_changed = test_runner.compute_manifest(tmp_path)
     assert dep_changed['manifest_sha256'] != base['manifest_sha256']
     assert dep_changed['tag'] != base['tag']
