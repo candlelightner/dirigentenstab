@@ -420,6 +420,11 @@ Each of those is refused for a domain administrator and for every agent identity
   running agents use (address, protocol, credential, headers, timeout, default model,
   enabled state) interrupts nothing, so **Discover models** and **Test tool calling**
   do not restart runs; a name change alone does not either.
+- Each agent has an optional **Response limit** (tokens per answer, including reasoning;
+  owner or parent agent, inherited by new subgroups). Empty means the model's own limit from the
+  model list; if it reports none, the parameter is left out. When the context window is known,
+  the request carries the response reserve instead: the limit capped at half the window for a
+  chosen value and a quarter otherwise (8,192 when nothing is known).
 - Retain existing model-capability discovery and thinking-level configuration;
   no new model-management platform is required.
 

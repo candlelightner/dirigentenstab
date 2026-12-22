@@ -230,6 +230,7 @@ def test_migration_preserves_existing_agents(environment):
     e.store.execute('ALTER TABLE providers DROP COLUMN timeout_seconds')
     e.store.execute('ALTER TABLE skills DROP COLUMN builtin')
     e.store.execute('DROP TABLE conversation_context_cache')
+    e.store.execute('ALTER TABLE agents DROP COLUMN max_output_tokens')
     e.store.execute('PRAGMA user_version=10')
     store = Store(str(e.store.path), str(e.key))
     assert {row['id']: row['credentials'] for row in store.all('SELECT id,credentials FROM agents')} == original

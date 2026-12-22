@@ -733,9 +733,9 @@ async def test_agent_thinking_settings_apply_per_agent_and_reject_unsupported_ch
     monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(lambda *args: ModelResponse(parts=[TextPart('Done')])))
     parent = await manager._agent({'userid': 'human'}, 'parent', {}, emit)
     child = await manager._agent({'userid': 'human'}, 'child', {}, emit)
-    assert parent.model_settings == {'max_tokens': 8192, 'timeout': 60, 'openai_reasoning_effort': 'high',
+    assert parent.model_settings == {'timeout': 60, 'openai_reasoning_effort': 'high',
                                      'extra_body': {'thinking': {'type': 'enabled'}}}
-    assert child.model_settings == {'max_tokens': 8192, 'timeout': 60, 'extra_body': {'thinking': {'type': 'disabled'}}}
+    assert child.model_settings == {'timeout': 60, 'extra_body': {'thinking': {'type': 'disabled'}}}
     service.store.execute("UPDATE agents SET thinking='ultra' WHERE id='parent'")
     with pytest.raises(ValueError, match='unavailable for this model'):
         await manager._agent({'userid': 'human'}, 'parent', {}, emit)

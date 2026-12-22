@@ -74,6 +74,7 @@ RETRY_WINDOW, RETRY_BASE, RETRY_MAX_DELAY = 600, 2, 60
 # What runs need from a model list; kept so an unreachable /models address alone cannot fail a run.
 CATALOGUE_FIELDS = ('id', 'context_window', 'context_length', 'max_model_len', 'meta', 'effort',
                     'max_output_tokens', 'max_completion_tokens', 'top_provider')
+CATALOGUE_WAIT = 10  # seconds a run waits for the model list before using the last known one
 INVENTORY_TTL = 10
 MAX_MESSAGE = 32768  # characters; the composer and the server share this limit
 EVENT_LIMIT = 16384  # characters of a tool result kept for the activity card
@@ -235,6 +236,15 @@ def drop_unfinished_reply(messages):
     while messages and isinstance(messages[-1], ModelResponse) and not messages[-1].tool_calls:
         messages = messages[:-1]
     return messages
+
+
+def advertised_output(metadata):
+    nested = metadata.get('top_provider')
+    for value in (metadata.get('max_output_tokens'), metadata.get('max_completion_tokens'),
+                  nested.get('max_completion_tokens') if isinstance(nested, dict) else None):
+        if type(value) is int and 0 < value <= 2147483647:
+            return value
+    return None
 
 
 def load_history(value, *, close_pending=True):
@@ -633,8 +643,9 @@ class Runtime:
         if cached and time.monotonic() - cached[0] < 60:
             return provider, cached[1]
         try:
-            models = await provider_catalogue(provider, self.service.store)
-        except (httpx.HTTPError, ValueError):
+            async with asyncio.timeout(CATALOGUE_WAIT if last_known else None):
+                models = await provider_catalogue(provider, self.service.store)
+        except (httpx.HTTPError, ValueError, TimeoutError):
             if last_known and (saved := self._saved_catalogue(provider)) is not None:
                 return provider, saved
             raise
@@ -678,7 +689,19 @@ class Runtime:
         metadata = next((model for model in models if model['id'] == model_id), None)
         return thinking.capabilities(provider, model_id, metadata)
 
-    async def context_limits(self, identity, provider_id, model_id, context_window=None):
+    async def _model_metadata(self, identity, provider_id, model_id):
+        provider, models = await self._catalogue(identity, provider_id, last_known=True)
+        selected = model_id or provider['default_model']
+        return next((model for model in models if model['id'] == selected), {})
+
+    async def output_limit(self, identity, provider_id, model_id):
+        """The most tokens one answer may have according to the model list, or None when it does not say."""
+        try:
+            return advertised_output(await self._model_metadata(identity, provider_id, model_id))
+        except (httpx.HTTPError, ValueError, TimeoutError):
+            return None
+
+    async def context_limits(self, identity, provider_id, model_id, context_window=None, max_output_tokens=None):
         allowed = await self.service.providers(identity)
         if not any(provider['id'] == provider_id for provider in allowed):
             raise PermissionError('Provider is unavailable')
@@ -688,9 +711,7 @@ class Runtime:
         if window is None:
             source = 'The model API did not advertise a context window; enter a manual token limit.'
             try:
-                provider, models = await self._catalogue(identity, provider_id, last_known=True)
-                selected = model_id or provider['default_model']
-                metadata = next((model for model in models if model['id'] == selected), {})
+                metadata = await self._model_metadata(identity, provider_id, model_id)
                 candidates = [(field, metadata.get(field)) for field in ('context_window', 'context_length', 'max_model_len')]
                 if isinstance(metadata.get('meta'), dict):
                     candidates.append(('meta.n_ctx', metadata['meta'].get('n_ctx')))
@@ -698,9 +719,12 @@ class Runtime:
                     if type(value) is int and 2 <= value <= 2147483647:
                         window, source = value, f'Provider model API ({field}).'
                         break
-            except (httpx.HTTPError, ValueError):
+            except (httpx.HTTPError, ValueError, TimeoutError):
                 source = 'Model API unavailable; enter a manual context-window token limit.'
-        reserve = min(8192, max(1, window // 4)) if window else 8192
+        limit = max_output_tokens or await self.output_limit(identity, provider_id, model_id)
+        # The reserve is also the answer limit sent with the request, so input plus answer fit the window.
+        # A limit the owner chose may take up to half of it, a model's advertised maximum a quarter.
+        reserve = min(limit or 8192, max(1, window // (2 if max_output_tokens else 4))) if window else limit or 8192
         return {'context_window': window, 'response_reserve': reserve,
                 'usable_tokens': window - reserve if window else None, 'source': source}
 
@@ -817,7 +841,8 @@ class Runtime:
         summary_timeout = provider_timeout(summary_provider)
         summary_model = build_model(summary_provider, summary_id, self.service.store, conversation_id)
         limits = await self.context_limits(
-            exec_identity, record['provider_id'], record.get('model') or '', record.get('context_window'))
+            exec_identity, record['provider_id'], record.get('model') or '', record.get('context_window'),
+            record.get('max_output_tokens'))
         output_limit = min(4096, limits['response_reserve']) if same_model else 4096
         usable_tokens = limits['usable_tokens']
 
@@ -1110,14 +1135,20 @@ class Runtime:
             if level not in capabilities['options']:
                 raise ValueError('Selected thinking level is unavailable for this model; refresh its thinking settings')
         timeout = provider_timeout(provider)
-        model_settings = {'max_tokens': 8192, 'timeout': timeout, **thinking.model_settings(provider, model_id, level)}
+        model_settings = {'timeout': timeout, **thinking.model_settings(provider, model_id, level)}
+        configured = record.get('max_output_tokens')
         raw_model = build_model(provider, model_id, self.service.store, conversation_id)
         model = budget['hub_state'] = HubStateModel(raw_model)
         has_stored = bool(conversation_id and self.service.store.one(
             'SELECT 1 FROM conversation_compactions WHERE conversation_id=?', (conversation_id,)))
+        if record.get('auto_compact_percent') is None and record.get('context_window') is None:
+            # Without a known window the parameter is left out unless the owner or the model names a limit.
+            if limit := configured or await self.output_limit(identity, record['provider_id'], model_id):
+                model_settings['max_tokens'] = limit
         if record.get('auto_compact_percent') is not None or record.get('context_window') is not None or has_stored:
             if record.get('auto_compact_percent') is not None or record.get('context_window') is not None:
-                limits = await self.context_limits(identity, record['provider_id'], model_id, record.get('context_window'))
+                limits = await self.context_limits(identity, record['provider_id'], model_id, record.get('context_window'),
+                                                   configured)
                 if limits['context_window'] is not None and isinstance(context.get('agent'), dict) and 'context_window' not in context['agent']:
                     context['agent'] = {**context['agent'], 'context_window': limits['context_window']}
                 model_settings['max_tokens'] = limits['response_reserve']
@@ -1516,7 +1547,8 @@ class Runtime:
             """Inspect settings, provider/MCP IDs and the owner's SSH public key when access is enabled; omit settings to read.
 
             Settings keys: instructions, provider_id, model, thinking, compaction_provider_id, compaction_model,
-            auto_compact_percent, context_window, enabled_providers (provider IDs), enabled_mcp_servers (server IDs),
+            auto_compact_percent, context_window, max_output_tokens (answer limit, null: the model's own),
+            enabled_providers (provider IDs), enabled_mcp_servers (server IDs),
             mcp_tools (map of server ID to tool names), owner_ssh_key_enabled (boolean),
             escalation_requests_enabled (boolean).
             Edit your own prompt or a descendant; your own edits may only set instructions. Never assign work.
