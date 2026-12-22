@@ -3,6 +3,7 @@ import asyncio
 from contextlib import contextmanager, suppress
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -506,6 +507,30 @@ class Controller:
         result = self.service.redact({'virtualmachine': vm, 'recovered': True})
         self.journal.phase(op['id'], 'completed', result)
         return result
+
+    async def reconcile_pending(self):
+        """Close sent operations whose outcome reconcile() can prove; all others stay for the owner."""
+        query = "SELECT * FROM operations WHERE phase IN ('dispatching','reconciliation')"
+        for identifier in [op['id'] for op in self.journal.rows(query)]:
+            async with self.lock:
+                rows = self.journal.rows(query + ' AND id=?', (identifier,))
+                if not rows:
+                    continue
+                try:
+                    async with asyncio.timeout(120):
+                        await self.reconcile(rows[0])
+                except Exception as exc:
+                    logging.getLogger(__name__).info('GPU operation %s stays unresolved: %s', identifier, type(exc).__name__)
+                else:
+                    self.service.store.audit('gpu-controller', 'gpu-reconcile', identifier)
+
+    async def reconcile_periodically(self, interval=300):
+        while True:
+            try:
+                await self.reconcile_pending()
+            except Exception:
+                logging.getLogger(__name__).exception('GPU operation cleanup failed')
+            await asyncio.sleep(interval)
 
     async def execution_actor(self, request):
         if request['session']:

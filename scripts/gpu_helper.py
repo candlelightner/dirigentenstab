@@ -66,7 +66,12 @@ async def main():
 
     listener = socket.socket(fileno=3)
     async with await asyncio.start_unix_server(lambda r, w: connection(controller, r, w), sock=listener, limit=65537) as server:
-        await server.serve_forever()
+        # Created before serving, so the start-up pass takes the controller lock first.
+        cleanup = asyncio.create_task(controller.reconcile_periodically())
+        try:
+            await server.serve_forever()
+        finally:
+            cleanup.cancel()
 
 
 if __name__ == '__main__':

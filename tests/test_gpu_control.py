@@ -1074,3 +1074,20 @@ async def test_pending_job_leaves_gpu_pool_unchanged_and_does_not_block_later_wo
     monkeypatch.setattr(native, 'raw', original)
     native.pending = False
     await controller.dispatch(request('later', serviceofferingid='o24'), 10001)
+
+
+async def test_periodic_cleanup_closes_only_proven_operations(controller, monkeypatch):
+    await controller.dispatch(request('first'), 10001)
+    vm_id = next(iter(controller.cloud.vms))
+    for identifier, command in (('proven', 'startVirtualMachine'), ('unproven', 'stopVirtualMachine'),
+                                ('saved-plan', 'startVirtualMachine')):
+        saved = request(identifier, command, id=vm_id)
+        controller.journal.write('INSERT INTO operations(id,fingerprint,request,phase,result,updated) VALUES(?,?,?,?,NULL,1)',
+                                 (identifier, identifier, json.dumps(saved),
+                                  'preparing' if identifier == 'saved-plan' else 'reconciliation'))
+    native_calls = len(controller.cloud.calls)
+    await controller.reconcile_pending()
+    phases = {op['id']: op['phase'] for op in controller.journal.rows('SELECT id,phase FROM operations')}
+    assert phases['proven'] == 'completed'
+    assert phases['unproven'] == 'reconciliation' and phases['saved-plan'] == 'preparing'
+    assert all(command.startswith(('list', 'query')) for command, _ in controller.cloud.calls[native_calls:])
