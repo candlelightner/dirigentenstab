@@ -499,7 +499,10 @@ def main():
 
     MCP.discover = discover_mcp
     auth = Auth(service)
-    runtime_module.build_model = lambda *args: FunctionModel(fake_nonstream_model, stream_function=fake_model)
+    real_model = runtime_module.build_model  # used for Claude: a test points it at scripts/fake_anthropic.py
+    runtime_module.build_model = lambda provider, *args: (
+        real_model(provider, *args) if provider['protocol'] == 'anthropic' else
+        FunctionModel(fake_nonstream_model, stream_function=fake_model))
     attach(app, auth, settings)
     app.on_startup(build_ui(service, auth).start)
     key_file, cert_file = certificate(args.state_dir)
