@@ -648,6 +648,12 @@ guest licensing service, or development-workload orchestration to V1.
   connection to an existing CloudStack installation, and verification. Preserve
   supported installation outcomes without treating every current implementation
   mechanism as a permanent requirement.
+- The operator maintains an installation from its checkout on the host with
+  `dirigentenstab update`, `backup`, `restore` and `doctor`; without a command
+  `dirigentenstab` runs the application. `update` installs a published release and
+  returns to the previous image, and to the previous database if it was migrated,
+  when the new release is not healthy. No command discards a database without
+  keeping it aside, and an interrupted one can be continued.
 - Retain the current stack unless an agreed requirement cannot reasonably be met
   with it. Do not add frameworks, service layers, or general-purpose orchestration
   abstractions just to implement this specification.

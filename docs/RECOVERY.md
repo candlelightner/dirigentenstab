@@ -4,22 +4,69 @@ Keep the SQLite database and its encryption master key in **independent backups*
 
 ## Application backup and restore
 
-For a simple consistent backup, stop only the Dirigentenstab application with `docker compose stop app`, copy the persistent Docker volume `dirigentenstab_data`, and restart it. Preserve ownership UID/GID 10001. An online SQLite backup must use SQLite's backup interface; copying an active database without its WAL is unsafe.
+Run these on the host from the installation's checkout, as its owner and without sudo; they ask for sudo for the single steps that need it. Only one update, backup or restore can run at a time.
 
-Restore the complete volume, restore the **matching** master-key secret, retain its restrictive permissions and UID 10001 readability, then run the selected image. The master key is never in the Docker image or database. A mismatched key must be corrected by restoring the right backup; do not generate a replacement key over an existing database. Restore the application's TLS secret pair as well. Sessions can be revoked; restore does not require recovering human passwords because CloudStack remains authoritative.
+```sh
+.venv/bin/dirigentenstab backup            # to /var/lib/dirigentenstab/backups, readable by root only
+.venv/bin/dirigentenstab backup /media/usb # to a file or existing folder of your choice, owned by you
+.venv/bin/dirigentenstab restore FILE
+.venv/bin/dirigentenstab doctor            # read-only checks; --no-sudo skips those that need root
+```
 
-Before an application upgrade, make a consistent backup. Migrations run transactionally from numbered SQL files. When reverting an image whose schema expectations differ, restore its matching database snapshot rather than attempting an improvised reverse migration.
+If the virtual environment is broken, use `python3 -m dirigentenstab.maintenance` instead of `.venv/bin/dirigentenstab`; `restore` then needs Ubuntu's `python3-cryptography`.
 
-Before applying any pending migration to an existing database, the application copies it through SQLite's backup interface to `dirigentenstab.db.backup-<UTC time>-v<old schema version>` next to the database (mode 0600). If the copy fails, for example because the disk is full, nothing is migrated and the application does not start. The newest copy per schema version is kept, for at most three versions. These copies live in the same volume and are encrypted with the same master key: they are a way back from an upgrade, not a replacement for independent backups. A release also refuses to open a database with a newer schema than it knows (releases up to 0.1.42 do not check).
+**`backup`** writes one archive (mode 0600) while the app keeps running: a consistent, checked copy of the database, `.env`, the master key, the TLS certificate and key, and from the data volume `guest-assets` (binaries you approved for guests) and `transfers` (files agents fetched from guests). It prints the size of both folders; `--no-files` leaves them out. Links in them are skipped. **The archive contains the master key: whoever has it can read every stored credential and conversation.** Encrypt it before it leaves the host, and keep a copy elsewhere. Archives are never deleted automatically; `doctor` shows how many there are and their size. The archive does not contain CloudStack's databases, guest disks, `/var/lib/dirigentenstab/setup` or the GPU controller's state (see below).
 
-### Rolling back an upgrade
+**`restore`** first checks the whole archive in a private folder: only the expected files and no links or outside paths, an intact database, a master key that opens it, a matching TLS pair, and a schema the installed release knows. Then it asks for confirmation, stops the app, replaces the current state, starts the app and checks its health. The installed release stays: only `IMAGE` is kept from the current `.env`, everything else comes from the backup. After restoring on another host, check the addresses and paths in `.env`. Everything written after the backup is gone from the running app, and unfinished conversations continue from their state in the backup, so check what their agents did since then.
 
-Restoring the copy discards everything written after the upgrade.
+What a restore or a rollback replaces is kept in `maintenance/replaced-<UTC time>` beside the volume's `_data` folder (`sudo ls /var/lib/docker/volumes/dirigentenstab_data/maintenance`). `restore` also accepts such a folder. It holds secrets: delete it once you no longer need it.
 
-1. `docker compose stop app`
+On a new host, clone the repository, prepare it as in [INSTALLATION.md](INSTALLATION.md), and run `restore`; it creates the data volume if necessary. Without a current `.env` it uses the release of the checkout.
+
+The master key is never in the Docker image or the database. Do not generate a replacement key over an existing database. Sessions can be revoked; restore does not require recovering human passwords because CloudStack remains authoritative.
+
+## Updating
+
+```sh
+.venv/bin/dirigentenstab update            # latest published release, or: update 0.1.43
+```
+
+It checks first and changes nothing if a check fails: a clean checkout on `main`, free disk space, an intact database, no unfinished GPU operation, a healthy app (`--allow-unhealthy` skips only this) and the image download. Then it stops the app, writes a backup without the two folders, moves the checkout to the release's tag, sets only `IMAGE` in `.env`, starts the app and waits up to three minutes for `/healthz` through `PUBLIC_ORIGIN`. Only when that succeeds does it bring the virtual environment, an installed GPU helper and an installed, changed platform watchdog to the same release.
+
+If the new release is not healthy, `update` returns to the previous image and checkout, and restores the database only if the new release had migrated it. The replaced database is kept as described above. The command then checks the previous release and exits with code 1.
+
+**Interrupted?** After Ctrl+C, a lost connection or a power cut, run the same command again (`update`, or `restore` with the same archive). `update` remembers in `.work/maintenance.json` how far it was and finishes, or returns to the previous release. `doctor` shows an unfinished run. To give up a restore that had not replaced anything, delete that file and run `docker compose up -d app`.
+
+If only the host tools fail, the new release keeps running; fix the cause and run `update` again.
+
+**First update from a release without this command** (up to 0.1.42): run the new release's copy from the old checkout, so that a rollback still finds the old one.
+
+```sh
+git fetch origin main tag v0.1.43
+mkdir -p .work && git show v0.1.43:dirigentenstab/maintenance.py > .work/maintenance.py
+.venv/bin/python -I .work/maintenance.py update 0.1.43
+```
+
+### Going back later
+
+To leave a release that has already been used, set `IMAGE` in `.env` to the previous release and restore the backup made before the update; this sets aside everything written since. Then run `git reset --keep v<previous>` and, if installed, refresh the GPU helper with `sudo .venv/bin/python scripts/install_gpu_helper.py --auto`. A release that does not know the database's schema refuses to open it (releases up to 0.1.42 do not check).
+
+### Updating by hand
+
+Migrations run transactionally from numbered SQL files. Before applying one to an existing database, the application itself also copies it through SQLite's backup interface to `dirigentenstab.db.backup-<UTC time>-v<old schema version>` next to the database (mode 0600). If the copy fails, for example because the disk is full, nothing is migrated and the application does not start. The newest copy per schema version is kept, for at most three versions. These copies are encrypted with the same master key and live in the same volume: they are a way back from an upgrade, not a replacement for independent backups.
+
+1. Check that no GPU operation is unfinished, back up `.env`, the database and the secrets, and note the current `IMAGE`.
+2. `git pull --ff-only`, `docker pull` the release image, set only `IMAGE`, then `docker compose up -d app`.
+3. Check `/healthz` through `PUBLIC_ORIGIN`.
+4. Only then refresh the GPU helper and the watchdog with their installers, if installed. The helper opens the same database: a newer one would migrate it under the old app, an older one refuses a newer schema.
+
+To go back over a migration by hand, which discards everything written after the upgrade:
+
+1. `docker compose stop app` and `sudo systemctl stop dirigentenstab-gpu.service`, if installed.
 2. In the volume directory (`docker volume inspect -f '{{.Mountpoint}}' dirigentenstab_data`, as root), move `dirigentenstab.db`, and `dirigentenstab.db-wal` and `dirigentenstab.db-shm` if present, into a protected folder outside the volume. A leftover WAL file must never be combined with a restored database.
 3. Copy the backup made by that upgrade (the `-v<n>` suffix is the old schema version) to `dirigentenstab.db`, owned by 10001:10001 with mode 0600: `install -o 10001 -g 10001 -m 600 dirigentenstab.db.backup-<UTC>-v<n> dirigentenstab.db`
 4. Set `IMAGE` in `.env` back to the previous release, then `docker compose up -d app`.
+5. Once it is healthy, return the checkout to the previous release and run the GPU helper's installer again.
 
 ## Interrupted conversations
 
