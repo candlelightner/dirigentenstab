@@ -30,6 +30,10 @@ PUSH_PROBLEMS = {
 
 
 SIDEBAR_VIEWS = ('Agents', 'VMs', 'Workspaces', 'Skills', 'Revoked')
+# Markers of agents and conversations: the shape carries the meaning, the label says it.
+MARKERS = {'queued': ('◷', 'Queued'), 'running': ('▶', 'Running'),
+           'blocked': ('‖', 'Blocked or paused'), 'unread': ('●', 'Unread output')}
+VM_MARKERS = (('▶', 'Running VM'), ('■', 'Stopped VM'), ('◆', 'Other VM state'))
 
 
 def agent_label(agent):
@@ -188,10 +192,19 @@ def build_sidebar(ctx):
         ctx.close_drawer = lambda: ui.run_javascript(
             f'if (innerWidth < 900) runMethod({ctx.drawer.id}, "hide", [])')
         with ui.column().classes('h-full w-full no-wrap p-3 gap-3'):
+            # Tabs that toggle: several views can be shown together. Revoked agents are a rarer look back.
+            ctx.views, ctx.view_buttons = ['Agents'], {}
+            with ui.row().classes('sidebar-tabs w-full items-center no-wrap gap-1').props('role=group aria-label="Sidebar view"'):
+                for name in SIDEBAR_VIEWS[:-1]:
+                    ctx.view_buttons[name] = ui.button(name, color=None).props('flat no-caps').classes('flex-auto').mark(
+                        f'sidebar_view_{name}')
             with ui.row().classes('w-full items-center no-wrap'):
-                ctx.sidebar_select = ui.select(list(SIDEBAR_VIEWS), multiple=True, value=['Agents']).props(
-                    'dense options-dense aria-label="Sidebar view"').classes('sidebar-view-select text-base font-semibold min-w-[140px] max-w-[180px]').mark('sidebar_view_select')
-                ctx.sidebar_select.disable()
+                ctx.view_buttons['Revoked'] = ui.button('Revoked', icon='block', color=None).props(
+                    'flat dense no-caps no-wrap size=sm aria-label="Show revoked agents"').classes(
+                        'sidebar-revoked text-stone-500 shrink-0').mark('sidebar_view_Revoked')
+                for name, button in ctx.view_buttons.items():
+                    button.props(f'aria-pressed={str(name in ctx.views).lower()}')
+                    button.disable()
                 ui.space()
                 ui.button(icon='close', on_click=lambda: ctx.drawer.run_method('hide')).props('flat round aria-label="Close agent hierarchy"')
                 ctx.sort_button = ui.button(icon='sort').props('flat round aria-label="Sort hierarchy" aria-haspopup="menu"').mark('sidebar_sort')
@@ -208,7 +221,7 @@ def build_sidebar(ctx):
             ctx.alias_switch = ui.switch('Show aliases', value=False).props('dense').classes(
                 'sidebar-show-aliases text-xs text-stone-600').mark('sidebar_show_aliases')
             ctx.alias_switch.disable()
-            ctx.alias_switch.set_visibility(bool({'VMs', 'Workspaces'} & set(ctx.sidebar_select.value or [])))
+            ctx.alias_switch.set_visibility(bool({'VMs', 'Workspaces'} & set(ctx.views)))
             ctx.domains_switch = ui.switch('Show all domains', value=False).props('dense').classes(
                 'sidebar-show-domains text-xs text-stone-600').mark('sidebar_show_domains')
             ctx.domains_switch.disable()
@@ -216,16 +229,27 @@ def build_sidebar(ctx):
             ctx.new_skill_button.set_visibility(False)
             ctx.search = ui.input('Search agents and domains').props('clearable').classes('w-full')
             with ui.scroll_area().classes('w-full flex-1 min-h-0'):
-                ctx.tree = ui.tree(hierarchy_nodes(data, mode=ctx.sidebar_select.value, show_aliases=ctx.alias_switch.value,
+                ctx.tree = ui.tree(hierarchy_nodes(data, mode=ctx.views, show_aliases=ctx.alias_switch.value,
                                                 show_all_domains=ctx.domains_switch.value)).props('dense selected-color=primary').classes('w-full').mark('hierarchy')
                 ctx.tree.add_slot('default-header', '''<div class="row items-center no-wrap" style="min-width:0" :title="props.node.label">
                     <q-icon :name="props.node.icon" size="sm" class="q-mr-sm" />
                     <span class="ellipsis">{{ props.node.label }}</span>
-                    <span v-if="props.node.state" role="img" :aria-label="'VM ' + props.node.state" :title="props.node.state"
-                    class="q-ml-sm" :class="props.node.state.toLowerCase() === 'running' ? 'bg-primary' : props.node.state.toLowerCase() === 'stopped' ? 'bg-grey-6' : 'bg-secondary'"
-                    style="flex:none;width:8px;height:8px;border-radius:50%"></span>
-                    <q-badge v-if="props.node.attention" rounded color="secondary" class="q-ml-sm" role="img"
-                    :aria-label="props.node.attention === 'blocked' ? 'Blocked or paused conversation' : 'Unread conversation output'" /></div>''')
+                    <span v-if="props.node.state" role="img" :aria-label="'VM ' + props.node.state" :title="'VM ' + props.node.state"
+                    class="q-ml-sm" :class="props.node.state.toLowerCase() === 'running' ? 'text-primary' : props.node.state.toLowerCase() === 'stopped' ? 'text-grey-6' : 'text-secondary'"
+                    style="flex:none;font-size:11px">{{ props.node.state.toLowerCase() === 'running' ? '%s' : props.node.state.toLowerCase() === 'stopped' ? '%s' : '%s' }}</span>
+                    <span v-if="props.node.attention" role="img" class="q-ml-sm text-secondary text-weight-bold" style="flex:none"
+                    :title="props.node.attention === 'blocked' ? 'Blocked or paused conversation' : 'Unread conversation output'"
+                    :aria-label="props.node.attention === 'blocked' ? 'Blocked or paused conversation' : 'Unread conversation output'"
+                    >{{ props.node.attention === 'blocked' ? '%s' : '%s' }}</span></div>''' % (
+                    *(glyph for glyph, _ in VM_MARKERS), MARKERS['blocked'][0], MARKERS['unread'][0]))
+            with ui.row().classes('sidebar-legend w-full gap-x-3 gap-y-0 text-xs text-stone-600').props(
+                    'role=note aria-label="Marker legend"').mark('marker_legend'):
+                for glyph, label in MARKERS.values():
+                    ui.html(f'<span aria-hidden="true">{glyph}</span> {label}', sanitize=False)
+                with ui.row().classes('gap-x-3 gap-y-0') as ctx.vm_legend:
+                    for glyph, label in VM_MARKERS:
+                        ui.html(f'<span aria-hidden="true">{glyph}</span> {label}', sanitize=False)
+            ctx.vm_legend.set_visibility(False)
             build_resources(ctx)
             ctx.status = ui.label(str(data.get('status', 'CloudStack connected'))).classes('text-xs text-stone-600')
             if identity.get('type') == 1:
@@ -270,7 +294,7 @@ def setup_sidebar(ctx):
 
     def build_nodes(data):
         activity = state.get('activity') or {}
-        nodes = hierarchy_nodes(data, mode=ctx.sidebar_select.value, show_aliases=ctx.alias_switch.value,
+        nodes = hierarchy_nodes(data, mode=ctx.views, show_aliases=ctx.alias_switch.value,
                                 show_all_domains=ctx.domains_switch.value, sort=ctx.sort, activity=activity)
         mark_attention(nodes, {agent: row['attention'] for agent, row in activity.items() if row['attention']})
         return nodes
@@ -279,7 +303,7 @@ def setup_sidebar(ctx):
         if ctx.search.value:
             ctx.tree.expand()  # a filter shows every match; the saved set returns when it clears
         elif saved['expanded'] is None:
-            ctx.tree.expand() if set(ctx.sidebar_select.value or []) & {'VMs', 'Workspaces', 'Skills'} else ctx.tree.collapse()
+            ctx.tree.expand() if set(ctx.views) & {'VMs', 'Workspaces', 'Skills'} else ctx.tree.collapse()
         else:
             ctx.tree.props['expanded'] = list(saved['expanded'])
 
@@ -289,15 +313,31 @@ def setup_sidebar(ctx):
             saved['expanded'] = [key for key in saved['expanded'] if key in valid]
 
     def save_sidebar():
-        value = {'view': ctx.sidebar_select.value, 'aliases': ctx.alias_switch.value,
+        value = {'view': ctx.views, 'aliases': ctx.alias_switch.value,
                  'all_domains': ctx.domains_switch.value, 'sort': ctx.sort}
         if saved['expanded'] is not None:
             value['expanded'] = saved['expanded']
         ui.run_javascript(f'try {{ localStorage.setItem({sidebar_key}, ' + json.dumps(json.dumps(value)) + ') } catch (_) {}')
 
+    def sync_view_controls():
+        vms = bool({'VMs', 'Workspaces'} & set(ctx.views))
+        ctx.alias_switch.set_visibility(vms)
+        ctx.vm_legend.set_visibility(vms)
+        ctx.new_skill_button.set_visibility('Skills' in ctx.views)
+
+    def show_views(views):
+        ctx.views[:] = views
+        for name, button in ctx.view_buttons.items():
+            button.props(f'aria-pressed={str(name in views).lower()}')
+
+    def toggle_view(name):
+        views = [view for view in SIDEBAR_VIEWS if (view in ctx.views) != (view == name)]
+        if views:  # the last shown view stays
+            show_views(views)
+            update_sidebar_view()
+
     def update_sidebar_view():
-        ctx.alias_switch.set_visibility(bool({'VMs', 'Workspaces'} & set(ctx.sidebar_select.value or [])))
-        ctx.new_skill_button.set_visibility('Skills' in (ctx.sidebar_select.value or []))
+        sync_view_controls()
         save_sidebar()
         show_tree()
 
@@ -368,7 +408,7 @@ def setup_sidebar(ctx):
             ctx.tree.update()
         if ctx.selection_lock.locked() or not value:
             return
-        if 'Agents' not in (ctx.sidebar_select.value or []) and not value.startswith(('vm:', 'skill:', 'revoked:')):
+        if 'Agents' not in ctx.views and not value.startswith(('vm:', 'skill:', 'revoked:')):
             return
         kind, identifier = value.split(':', 1)
         if kind in ('agent', 'revoked'):
@@ -444,17 +484,6 @@ def setup_sidebar(ctx):
     ctx.tree.on_select(lambda e: protect(lambda: select_node(e)))
     ctx.tree.on_expand(save_expanded)
     ctx.refresh_button.on_click(lambda: protect(ctx.refresh))
-    last_view = list(ctx.sidebar_select.value or ['Agents'])
-
-    def select_sidebar_view(e):
-        nonlocal last_view
-        val = [x for x in (e.value or []) if x in SIDEBAR_VIEWS]
-        if not val:
-            ctx.sidebar_select.set_value(last_view)
-            return
-        last_view = list(val)
-        update_sidebar_view()
-
     def show_sort(name):
         ctx.sort = name
         for key, check in ctx.sort_checks.items():
@@ -524,18 +553,18 @@ def setup_sidebar(ctx):
             if settings.get('sort') in SORTS:
                 show_sort(settings['sort'])
             if view:
-                last_view[:] = list(view)
-                ctx.sidebar_select.set_value(view)
-            ctx.alias_switch.set_visibility(bool({'VMs', 'Workspaces'} & set(ctx.sidebar_select.value or [])))
-            ctx.new_skill_button.set_visibility('Skills' in (ctx.sidebar_select.value or []))
+                show_views(view)
+            sync_view_controls()
             show_tree()  # restoring must not rewrite the saved entry
         except (ValueError, TypeError, AttributeError):
             pass  # Corrupt or foreign value: keep defaults.
         finally:
-            ctx.sidebar_select.on_value_change(select_sidebar_view)
+            for name, button in ctx.view_buttons.items():
+                button.on_click(lambda name=name: toggle_view(name))
             ctx.alias_switch.on_value_change(lambda _: update_sidebar_view())
             ctx.domains_switch.on_value_change(lambda _: update_sidebar_view())
-            ctx.sidebar_select.enable()
+            for button in ctx.view_buttons.values():
+                button.enable()
             ctx.alias_switch.enable()
             ctx.domains_switch.enable()
             ctx.sort_button.enable()

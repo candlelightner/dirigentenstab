@@ -1,5 +1,6 @@
 """Real Chromium + NiceGUI browser tests; infrastructure/model providers are CI fixtures."""
 
+import base64
 import json
 import os
 import re
@@ -188,7 +189,23 @@ async def wait_ready(page):
     """Socket connected and, on the app page, the sidebar restored."""
     await page.wait_for_function(
         """() => window.socket?.connected && window.did_handshake
-            && !document.querySelector('.sidebar-view-select.q-field--disabled')""")
+            && !document.querySelector('.sidebar-tabs .q-btn.disabled')""")
+
+
+def view_tab(page, name):
+    """A sidebar view toggle: Agents, VMs, Workspaces or Skills."""
+    return page.locator('.q-drawer .sidebar-tabs').get_by_role('button', name=name, exact=True)
+
+
+async def sidebar_restored(page):
+    """The saved view choice has been applied: the toggles are enabled."""
+    # By class, not by role: on a narrow screen the closed drawer is still the one being restored.
+    await playwright.expect(page.locator('.q-drawer .sidebar-tabs .q-btn:not(.disabled)')).to_have_count(4)
+
+
+async def expect_views(page, *shown):
+    for name in ('Agents', 'VMs', 'Workspaces', 'Skills'):
+        await playwright.expect(view_tab(page, name)).to_have_attribute('aria-pressed', str(name in shown).lower())
 
 
 async def open_tab(page, name):
@@ -1548,20 +1565,17 @@ async def test_sidebar_hierarchy_selector_and_vm_terminal_pane(browser_app, widt
         await open_sidebar(page)
         search = page.get_by_label('Search agents and domains', exact=True)
 
-        # Check sidebar selector exists
-        sidebar_select = page.locator('.q-drawer .sidebar-view-select')
-        await sidebar_select.wait_for()
-        await playwright.expect(sidebar_select).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
+        # The view tabs are there, with Agents alone by default
+        await sidebar_restored(page)
+        await expect_views(page, 'Agents')
 
         # Check alias switch is initially hidden
         alias_switch = page.locator('.q-drawer .sidebar-show-aliases')
         assert not await alias_switch.is_visible()
 
-        # Open sidebar selector menu to select "VMs" (both Agents and VMs selected)
-        await sidebar_select.click()
-        await page.get_by_role('option', name='VMs', exact=True).click()
-        await page.wait_for_timeout(300)
-        await page.keyboard.press('Escape')
+        # Add "VMs" (both Agents and VMs shown)
+        await view_tab(page, 'VMs').click()
+        await expect_views(page, 'Agents', 'VMs')
 
         # Alias toggle is now visible
         await alias_switch.wait_for()
@@ -1582,24 +1596,17 @@ async def test_sidebar_hierarchy_selector_and_vm_terminal_pane(browser_app, widt
         assert not await alias_node.is_visible()
 
         # Switch to "VMs" only mode by deselecting Agents
-        await sidebar_select.click()
-        agents_opt = page.get_by_role('option', name='Agents', exact=True)
-        await agents_opt.wait_for()
-        await agents_opt.click()
-        await page.wait_for_timeout(300)
-        await page.keyboard.press('Escape')
+        await view_tab(page, 'Agents').click()
+        await expect_views(page, 'VMs')
 
         # In VMs mode, research-vm is still visible and alias switch remains visible
         await vm_node.wait_for()
         assert await alias_switch.is_visible()
 
         # Enforce at least one selected: try deselecting VMs (the last selected item)
-        await sidebar_select.click()
-        vms_opt = page.get_by_role('option', name='VMs', exact=True)
-        await vms_opt.wait_for()
-        await vms_opt.click()
+        await view_tab(page, 'VMs').click()
         await page.wait_for_timeout(300)
-        await page.keyboard.press('Escape')
+        await expect_views(page, 'VMs')
 
         # VMs remains selected, research-vm still visible
         await vm_node.wait_for()
@@ -1608,18 +1615,17 @@ async def test_sidebar_hierarchy_selector_and_vm_terminal_pane(browser_app, widt
         await alias_switch.click()
         await alias_node.wait_for()
         await page.reload()
-        await playwright.expect(sidebar_select).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
+        await sidebar_restored(page)
         await page.get_by_role('button', name='Agent details', exact=True).wait_for()
         await open_sidebar(page)
         await alias_node.wait_for()
         await playwright.expect(alias_switch).to_have_attribute('aria-checked', 'true')
-        await playwright.expect(sidebar_select).to_contain_text('VMs')
-        await playwright.expect(sidebar_select).not_to_contain_text('Agents')
+        await expect_views(page, 'VMs')
         await alias_switch.click()
         await vm_node.wait_for()
 
         await page.reload()
-        await playwright.expect(sidebar_select).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
+        await sidebar_restored(page)
         await page.get_by_role('button', name='Agent details', exact=True).wait_for()
         await open_sidebar(page)
         await vm_node.wait_for()
@@ -1627,19 +1633,16 @@ async def test_sidebar_hierarchy_selector_and_vm_terminal_pane(browser_app, widt
         # Persist Agents alone, then both views, while retaining aliases off.
         for option, expected in [('Agents', ('Agents', 'VMs')), ('VMs', ('Agents',)),
                                  ('VMs', ('Agents', 'VMs'))]:
-            await sidebar_select.click()
-            await page.get_by_role('option', name=option, exact=True).click()
-            await page.keyboard.press('Escape')
+            await view_tab(page, option).click()
             await page.wait_for_function(
                 'expected => JSON.stringify(JSON.parse(localStorage.getItem("dirigentenstab.sidebar.'
                 '00000000-0000-0000-0000-000000000003")).view.sort()) === JSON.stringify(expected.sort())',
                 arg=list(expected))
             await page.reload()
-            await playwright.expect(sidebar_select).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
+            await sidebar_restored(page)
             await page.get_by_role('button', name='Agent details', exact=True).wait_for()
             await open_sidebar(page)
-            for label in expected:
-                await playwright.expect(sidebar_select).to_contain_text(label)
+            await expect_views(page, *expected)
             if expected == ('Agents',):
                 await playwright.expect(alias_switch).not_to_be_visible()
             else:
@@ -1781,21 +1784,17 @@ async def test_sidebar_skills_editor_sharing_and_revision_approval(browser_app, 
         page = await context.new_page()
         await login(page, url)
         await open_sidebar(page)
-        sidebar = page.locator('.q-drawer .sidebar-view-select')
-        await playwright.expect(sidebar).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
+        await sidebar_restored(page)
         async def select_views(expected):
             await open_sidebar(page)
-            current = await page.evaluate(
-                'JSON.parse(localStorage.getItem("dirigentenstab.sidebar.00000000-0000-0000-0000-000000000003"))?.view || ["Agents"]')
-            await sidebar.click()
-            for option in ('Agents', 'VMs', 'Skills'):
-                if (option in current) != (option in expected):
-                    await page.get_by_role('option', name=option, exact=True).click()
-                    current = [item for item in current if item != option] if option in current else current + [option]
-                    await page.wait_for_function(
-                        'expected => JSON.stringify(JSON.parse(localStorage.getItem("dirigentenstab.sidebar.00000000-0000-0000-0000-000000000003"))?.view.sort()) === JSON.stringify(expected.sort())',
-                        arg=current)
-            await page.keyboard.press('Escape')
+            for option in sorted(('Agents', 'VMs', 'Skills'), key=lambda name: name not in expected):  # add first
+                tab = view_tab(page, option)
+                if (await tab.get_attribute('aria-pressed') == 'true') != (option in expected):
+                    await tab.click()
+                    await playwright.expect(tab).to_have_attribute('aria-pressed', str(option in expected).lower())
+            await page.wait_for_function(
+                'expected => JSON.stringify(JSON.parse(localStorage.getItem("dirigentenstab.sidebar.00000000-0000-0000-0000-000000000003"))?.view.sort()) === JSON.stringify(expected.sort())',
+                arg=list(expected))
 
         assert existing_text not in await page.content()
         views_to_check = [['Agents', 'Skills'], ['Skills']] if width == 1440 else [
@@ -1829,11 +1828,10 @@ async def test_sidebar_skills_editor_sharing_and_revision_approval(browser_app, 
         await page.get_by_role('button', name='Save skill', exact=True).click()
         await playwright.expect(page.get_by_role('dialog')).to_have_count(0)
         await page.reload()
-        await playwright.expect(sidebar).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
+        await sidebar_restored(page)
         assert full_text not in await page.content()
         await open_sidebar(page)
-        await playwright.expect(sidebar).to_contain_text('Skills')
-        await playwright.expect(sidebar).not_to_contain_text('Agents')
+        await expect_views(page, 'Skills')
         await click_tree_node(page, 'GPU checklist')
         await playwright.expect(page.get_by_label('Full text', exact=True)).to_have_value(full_text)
         sharing = page.get_by_label('Share with children', exact=True)
@@ -2060,8 +2058,7 @@ async def test_browser_reload_restores_open_agent_vm_mode_and_skill(browser_app,
         async def open_node(label):
             search = page.get_by_label('Search agents and domains', exact=True)
             await ensure_navigation_open(page)
-            await playwright.expect(page.locator('.q-drawer .sidebar-view-select')).not_to_have_class(
-                re.compile(r'.*q-field--disabled.*'))
+            await sidebar_restored(page)
             await search.fill(label)
             await click_tree_node(page, label)
 
@@ -3569,7 +3566,7 @@ async def test_browser_part_b_qol_accessibility_mobile_wrap_and_dialog_cleanup(b
         await wait_ready(page)
         # Sidebar ARIA attributes.
         await ensure_navigation_open(page)
-        await playwright.expect(page.get_by_label('Sidebar view', exact=True)).to_be_visible()
+        await playwright.expect(page.get_by_role('group', name='Sidebar view', exact=True)).to_be_visible()
         await playwright.expect(page.get_by_role('button', name='Sort hierarchy', exact=True)).to_have_attribute('aria-haspopup', 'menu')
         await page.get_by_role('button', name='Close agent hierarchy', exact=True).click()
         # Long unbroken MCP key label wraps without pushing Revoke off-screen, and Configure closes cleanly.
@@ -3865,9 +3862,7 @@ async def test_browser_deletes_provider_and_reads_revoked_conversations(browser_
         page = await context.new_page()
         await login(page, url)
         await open_sidebar(page)
-        await page.get_by_label('Sidebar view', exact=True).click()
-        await page.get_by_role('option', name='Revoked', exact=True).click()
-        await page.keyboard.press('Escape')
+        await page.get_by_role('button', name='Show revoked agents', exact=True).click()
         await tree_settled(page)
         await click_settled(page.locator('.q-tree').get_by_text('Research Admin (revoked)', exact=True))
         await page.get_by_text('Remember the haystack', exact=True).wait_for()
@@ -3937,3 +3932,329 @@ async def test_browser_deletes_provider_and_reads_revoked_conversations(browser_
         await page.get_by_text('Model provider deleted.', exact=True).wait_for()
         assert not store.one("SELECT 1 FROM providers WHERE id='empty'")
         await browser.close()
+
+
+SIDEBAR_KEY = 'dirigentenstab.sidebar.00000000-0000-0000-0000-000000000003'
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_sidebar_view_tabs_fit_the_drawer_and_load_saved_choices(browser_app, width, height):
+    url, state = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height})
+        page = await context.new_page()
+        await login(page, url)
+        await open_sidebar(page)
+        await sidebar_restored(page)
+        drawer = await page.locator('.q-drawer').bounding_box()
+        for name in ('Agents', 'VMs', 'Workspaces', 'Skills'):
+            box = await view_tab(page, name).bounding_box()
+            assert box['width'] >= 44 and box['height'] >= 44, (name, box)
+            assert box['x'] >= drawer['x'] and box['x'] + box['width'] <= drawer['x'] + drawer['width'], (name, box)
+        assert await page.locator('.sidebar-tabs').evaluate('el => el.scrollWidth <= el.clientWidth')
+        legend = page.get_by_role('note', name='Marker legend', exact=True)
+        for text in ('▶ Running', '◷ Queued', '‖ Blocked or paused', '● Unread output'):
+            await playwright.expect(legend.get_by_text(text, exact=True)).to_be_visible()
+        await playwright.expect(legend.get_by_text('stopped VM')).to_be_hidden()
+        await view_tab(page, 'VMs').click()
+        await playwright.expect(legend.get_by_text('stopped VM')).to_be_visible()
+        marker = page.locator('.q-drawer [aria-label="VM Running"]').first
+        await playwright.expect(marker).to_have_text('▶')
+        await playwright.expect(marker).to_have_attribute('title', 'VM Running')
+
+        # A choice saved by the version with the dropdown still loads, also one that shows revoked agents alone.
+        revoked = page.get_by_role('button', name='Show revoked agents', exact=True)
+        for saved, pressed in ((['Revoked'], ()), (['Skills', 'VMs'], ('VMs', 'Skills'))):
+            await page.evaluate(f'localStorage.setItem("{SIDEBAR_KEY}", {json.dumps(json.dumps({"view": saved}))})')
+            await page.reload()
+            await wait_ready(page)
+            await open_sidebar(page)
+            await expect_views(page, *pressed)
+            await playwright.expect(revoked).to_have_attribute('aria-pressed', str('Revoked' in saved).lower())
+            if saved == ['Revoked']:
+                await revoked.click()  # the only view shown: it stays
+                await page.wait_for_timeout(300)
+                await playwright.expect(revoked).to_have_attribute('aria-pressed', 'true')
+        assert await page.locator('.q-drawer .q-scrollarea__container').first.evaluate('el => el.scrollWidth <= el.clientWidth')
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await page.screenshot(path=str(state / f'sidebar-tabs-{width}x{height}.png'), animations='disabled')
+        await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_approvals_icon_is_explained_by_tooltip_and_dialog(browser_app, width, height):
+    url, state = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        phone = width < 900
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height},
+                                            has_touch=phone, is_mobile=phone)
+        page = await context.new_page()
+        await login(page, url)
+        button = page.get_by_role('button', name='Escalation requests: 0 pending', exact=True)
+        if not phone:
+            await button.hover()
+            await playwright.expect(page.get_by_role('tooltip')).to_have_text('Approvals (escalation requests) · 0 pending')
+        await button.click()
+        dialog = page.get_by_role('dialog')
+        await playwright.expect(dialog.get_by_text('Approvals: requests from your agents that wait for your decision.',
+                                                   exact=True)).to_be_visible()
+        await page.screenshot(path=str(state / f'approvals-{width}x{height}.png'), animations='disabled')
+        await browser.close()
+
+
+def seed_conversation(state, identifier, title, history):
+    from dirigentenstab.store import Store
+    from scripts.browser_fixture import HUMAN_ID
+
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                  (identifier, 'research', HUMAN_ID, title, 1, store.seal(history)))
+    return store
+
+
+def long_history(turns=100):
+    """Per turn a question, a tool call with its result, and an answer. Turn 3 holds an image and a rare word."""
+    png = ('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhWpHVQAAAABJRU5ErkJggg==')
+    history = []
+    for turn in range(turns):
+        question = f'Question {turn}'
+        if turn == 3:
+            question = ['Question 3 about the aardvark', {'kind': 'binary', 'data': png, 'media_type': 'image/png'}]
+        history += [
+            {'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': question}]},
+            {'kind': 'response', 'parts': [{'part_kind': 'tool-call', 'tool_name': 'run_vm_command', 'tool_call_id': f'c{turn}',
+                                            'args': {'command': f'uptime {turn}'}}]},
+            {'kind': 'request', 'parts': [{'part_kind': 'tool-return', 'tool_name': 'run_vm_command', 'tool_call_id': f'c{turn}',
+                                           'content': {'stdout': f'load of node {turn}'}}]},
+            {'kind': 'response', 'parts': [{'part_kind': 'text', 'content': f'Answer {turn}\n\n- healthy'}]},
+        ]
+    return history
+
+
+async def open_saved(page, title):
+    await page.get_by_label('Conversation', exact=True).click()
+    await page.get_by_role('option', name=conversation_name(title)).click()
+
+
+async def on_screen(page, text):
+    """Wait until the message holding exactly this text starts inside the visible chat."""
+    await page.wait_for_function("""text => { const box = document.querySelector('.messages .q-scrollarea__container');
+        const hit = [...document.querySelectorAll('.messages .q-message p, .messages .q-message div')]
+            .find(el => el.textContent === text);
+        if (!box || !hit) return false;
+        const a = hit.getBoundingClientRect(), b = box.getBoundingClientRect();
+        return a.top >= b.top - 1 && a.top < b.bottom - 10; }""", arg=text)
+
+
+async def place(page, text):
+    """Where the message with this text sits on the screen."""
+    return (await page.locator('.messages .q-message').get_by_text(text, exact=True).bounding_box())['y']
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_long_conversation_loads_in_pages_without_jumping(browser_app, width, height):
+    url, state = browser_app
+    seed_conversation(state, 'long', 'Long talk', long_history())
+    seed_conversation(state, 'short', 'Short talk', [
+        {'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'Only question'}]}])
+    calls = [f'many-{index}' for index in range(70)]
+    seed_conversation(state, 'tools', 'Many tools', [
+        {'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'Check every node'}]},
+        {'kind': 'response', 'parts': [{'part_kind': 'tool-call', 'tool_name': 'run_vm_command', 'tool_call_id': call,
+                                        'args': {}} for call in calls]},
+        {'kind': 'request', 'parts': [{'part_kind': 'tool-return', 'tool_name': 'run_vm_command', 'tool_call_id': call,
+                                       'content': 'ok'} for call in calls]},
+        {'kind': 'response', 'parts': [{'part_kind': 'text', 'content': 'All nodes are fine'}]}])
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height})
+        page = await context.new_page()
+        await login(page, url)
+        await select_agent(page, 'Research Admin')
+        scroll = page.locator('.messages .q-scrollarea__container')
+        cards = page.locator('.messages .q-expansion-item')
+        earlier = page.get_by_role('button', name='Show earlier messages', exact=True)
+
+        async def at_end():
+            await page.wait_for_function("""() => { const el = document.querySelector('.messages .q-scrollarea__container');
+                return el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop < 5; }""")
+
+        # The newest 60 blocks: twenty turns of question, card and answer. Closed cards have no content yet.
+        await open_saved(page, 'Long talk')
+        await on_screen(page, 'Answer 99')
+        await at_end()
+        await playwright.expect(cards).to_have_count(20)
+        await playwright.expect(page.locator('.messages .q-message')).to_have_count(40)
+        assert await page.get_by_text('load of node 99').count() == 0
+        await cards.last.click()
+        await playwright.expect(cards.last).to_contain_text('load of node 99')
+        await playwright.expect(cards.last).to_contain_text('uptime 99')  # the call and its result are one card
+        await playwright.expect(page.get_by_role('button', name='Retry reply', exact=True)).to_have_count(1)
+        await playwright.expect(page.get_by_role('button', name='Edit message', exact=True)).to_have_count(1)
+        await page.wait_for_timeout(1500)  # the activity poll redraws once: nothing may move or load
+        await playwright.expect(cards).to_have_count(20)
+
+        # The button adds the page before; what was on screen stays where it was.
+        await scroll.evaluate('el => el.scrollTop = 260')
+        before = await place(page, 'Question 80')
+        await earlier.evaluate('el => el.click()')  # without scrolling to it
+        await playwright.expect(cards).to_have_count(40)
+        await page.wait_for_function('document.querySelector(".messages .q-scrollarea__container").scrollTop > 260')
+        assert abs(await place(page, 'Question 80') - before) <= 2
+        await playwright.expect(cards.nth(39)).to_contain_text('load of node 99')  # opened cards stay open
+
+        # Scrolling up to the top does the same.
+        await scroll.evaluate('el => el.scrollTop = 0')
+        first = await place(page, 'Question 60')
+        await playwright.expect(cards).to_have_count(60)
+        await page.wait_for_function('document.querySelector(".messages .q-scrollarea__container").scrollTop > 200')
+        assert abs(await place(page, 'Question 60') - first) <= 2
+        await page.wait_for_timeout(600)
+        await playwright.expect(cards).to_have_count(60)  # one page per trip to the top
+
+        # Quick switching ends on the chosen conversation, with its own page only.
+        await open_saved(page, 'Short talk')
+        await open_saved(page, 'Long talk')
+        await open_saved(page, 'Short talk')
+        await page.locator('.messages .q-message').get_by_text('Only question', exact=True).wait_for()
+        await page.wait_for_timeout(500)
+        await playwright.expect(page.locator('.messages .q-message')).to_have_count(1)
+        await playwright.expect(earlier).to_have_count(0)
+        await open_saved(page, 'Long talk')
+        await on_screen(page, 'Answer 99')
+        await playwright.expect(cards).to_have_count(20)
+
+        # Retry and Edit go by the whole history, also when the message they belong to is not loaded yet.
+        await open_saved(page, 'Many tools')
+        await page.locator('.messages .q-message').get_by_text('All nodes are fine', exact=True).wait_for()
+        await playwright.expect(cards).to_have_count(59)
+        await playwright.expect(page.get_by_role('button', name='Retry reply', exact=True)).to_have_count(1)
+        await playwright.expect(page.get_by_role('button', name='Edit message', exact=True)).to_have_count(0)
+        await earlier.evaluate('el => el.click()')
+        await playwright.expect(cards).to_have_count(70)
+        await playwright.expect(page.get_by_role('button', name='Edit message', exact=True)).to_have_count(1)
+        await playwright.expect(earlier).to_have_count(0)
+        await open_saved(page, 'Long talk')
+        await on_screen(page, 'Answer 99')
+
+        # A search hit far back loads the conversation down to it and shows it, image included, and it stays there.
+        await page.get_by_role('button', name='Run details', exact=True).click()
+        async with page.expect_download() as download:
+            await page.locator('.run-details-menu').get_by_role('button', name='Export Markdown').click()
+        await (await download.value).save_as(state / 'long.md')
+        assert 'Question 0\n' in (state / 'long.md').read_text()  # export holds what is not loaded, too
+        await page.get_by_role('button', name='Run details', exact=True).click()
+        await page.locator('.run-details-menu').get_by_role('button', name='Search messages').click()
+        await page.get_by_label('Search messages', exact=True).fill('AARDVARK')
+        await page.get_by_label('Search messages', exact=True).press('Enter')
+        await page.get_by_role('dialog').get_by_text('Long talk', exact=True).click()
+        await on_screen(page, 'Question 3 about the aardvark')
+        await page.wait_for_timeout(1500)
+        await on_screen(page, 'Question 3 about the aardvark')
+        await page.screenshot(path=str(state / f'search-hit-{width}x{height}.png'), animations='disabled')
+        await page.get_by_role('button', name='Open image', exact=True).click()
+        await page.locator('.chat-image-large').wait_for()
+        await page.get_by_role('button', name='Close', exact=True).click()
+
+        # A new answer arrives in the same conversation; what was loaded stays.
+        loaded = await cards.count()
+        await page.get_by_label('Message', exact=True).fill('background fixture')
+        await page.get_by_role('button', name='Send', exact=True).click()
+        await page.get_by_text('Background work completed.', exact=False).wait_for()
+        await at_end()
+        await playwright.expect(cards).to_have_count(loaded)
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        assert await scroll.evaluate('el => el.scrollWidth <= el.clientWidth')
+        await browser.close()
+
+
+async def finger_area(locator):
+    """Size of an element and whether a tap just inside each of its edges reaches it: the corners, and for a round
+    button, which is a circle, the middle of its four sides."""
+    await locator.scroll_into_view_if_needed()
+    return await locator.evaluate("""el => { const r = el.getBoundingClientRect();
+        const round = getComputedStyle(el).borderTopLeftRadius === '50%';
+        const x = round ? [r.left + 2, r.left + r.width / 2, r.right - 2, r.left + r.width / 2]
+            : [r.left + 2, r.right - 2, r.left + 2, r.right - 2];
+        const y = round ? [r.top + r.height / 2, r.top + 2, r.top + r.height / 2, r.bottom - 2]
+            : [r.top + 2, r.top + 2, r.bottom - 2, r.bottom - 2];
+        const hits = x.map((at, i) => el.contains(document.elementFromPoint(at, y[i])));
+        return {width: r.width, height: r.height, hits: hits.filter(Boolean).length}; }""")
+
+
+async def test_browser_touch_targets_are_finger_sized_without_a_taller_chat(browser_app):
+    url, state = browser_app
+    seed_conversation(state, 'touch', 'Touch talk', [
+        {'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'ok'}]},
+        {'kind': 'response', 'parts': [{'part_kind': 'text', 'content': 'Run this:\n\n```\nuptime\n```'}]},
+        {'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'again'}]},
+        {'kind': 'response', 'parts': [{'part_kind': 'text', 'content': 'Done.'}]}])
+    heights = {}
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        for touch in (False, True):
+            context = await browser.new_context(ignore_https_errors=True, viewport={'width': 390, 'height': 844},
+                                                has_touch=touch, is_mobile=touch,
+                                                permissions=['clipboard-read', 'clipboard-write'])
+            page = await context.new_page()
+            await login(page, url)
+            await select_agent(page, 'Research Admin')
+            await open_saved(page, 'Touch talk')
+            await page.locator('.markdown pre .code-copy').wait_for()
+            await page.wait_for_function("[...document.querySelectorAll('.msg-time')].every(el => el.textContent !== null)")
+            assert await page.evaluate("matchMedia('(pointer: coarse)').matches") is touch
+            # Text stays put and the bubbles are no taller: only the reachable area grows.
+            heights[touch] = await page.evaluate("""() => ({
+                rows: [...document.querySelectorAll('.messages .msg-actions')].map(el => el.offsetHeight),
+                messages: [...document.querySelectorAll('.messages .q-message')].map(el => el.offsetHeight)})""")
+            if not touch:
+                await context.close()
+                continue
+            await page.screenshot(path=str(state / 'touch-chat.png'), animations='disabled')
+            buttons = [page.get_by_role('button', name='Copy message', exact=True).nth(index) for index in range(4)]
+            buttons += [page.get_by_role('button', name=name, exact=True)
+                        for name in ('Edit message', 'Retry reply', 'Copy code', 'Attach image', 'New conversation',
+                                     'Run details', 'Open agent hierarchy', 'Quick switcher (Ctrl+K)')]
+            for button in buttons:
+                area = await finger_area(button)
+                assert area['width'] >= 44 and area['height'] >= 44 and area['hits'] == 4, (button, area)
+            await buttons[0].tap(position={'x': 3, 'y': 40})
+            await playwright.expect(buttons[0].locator('.q-icon')).to_have_text('check')
+            assert await page.evaluate('navigator.clipboard.readText()') == 'ok'
+            # The image chip's small cross answers a finger around it.
+            await page.locator('.q-uploader input[accept^="image/"]').first.set_input_files(files=[{
+                'name': 'dot.png', 'mimeType': 'image/png', 'buffer': base64.b64decode(
+                    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhWpHVQAAAABJRU5ErkJggg==')}])
+            cross = page.locator('.attachment .q-chip__icon--remove')
+            box = await cross.bounding_box()
+            x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+            for dx, dy in ((-21, 0), (21, 0), (0, -21), (0, 21)):
+                assert await cross.evaluate('(el, point) => el.contains(document.elementFromPoint(...point))',
+                                            [x + dx, y + dy]), (dx, dy)
+            await page.touchscreen.tap(x - 18, y)
+            await playwright.expect(page.locator('.attachment')).to_have_count(0)
+            # Sidebar: every icon button, and the arrow that opens a node.
+            await open_sidebar(page)
+            await tree_settled(page)
+            for name in ('Close agent hierarchy', 'Sort hierarchy', 'Refresh hierarchy', 'Show revoked agents'):
+                area = await finger_area(page.get_by_role('button', name=name, exact=True))
+                assert area['width'] >= 44 and area['height'] >= 44 and area['hits'] == 4, (name, area)
+            arrow = page.locator('.q-drawer .q-tree__arrow').first
+            area = await finger_area(arrow)
+            assert area['width'] >= 44 and area['height'] >= 44 and area['hits'] == 4, area
+            expanded = 'q-tree__arrow--rotate' in await arrow.get_attribute('class')
+            await arrow.tap(position={'x': 4, 'y': 4})
+            await playwright.expect(arrow).to_have_class(
+                re.compile(r'^(?!.*arrow--rotate)' if expanded else r'arrow--rotate'))
+            assert await page.locator('.q-drawer .q-scrollarea__container').first.evaluate('el => el.scrollWidth <= el.clientWidth')
+            assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+            await page.screenshot(path=str(state / 'touch-sidebar.png'), animations='disabled')
+            await context.close()
+        await browser.close()
+    # The second bubble holds the one-line code block, which grows the few pixels its 44 px copy button needs.
+    code, plain = heights[True]['messages'].pop(1), heights[False]['messages'].pop(1)
+    assert 0 <= code - plain <= 4, (code, plain)
+    assert heights[True] == heights[False], heights
+    assert set(heights[True]['rows']) == {18}, heights

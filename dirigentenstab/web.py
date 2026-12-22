@@ -72,7 +72,7 @@ DARK_CSS = r"""@layer quasar_importants {
     body.body--dark .markdown td,body.body--dark .markdown th{color:#e7e5e4!important}
     body.body--dark .markdown pre{background:#1c1d19!important}
     body.body--dark .code-copy{background:#44403c!important;color:#e7e5e4!important}
-    body.body--dark .q-tree__node-header.q-tree__node--selected{background:#34463d!important}
+    body.body--dark .q-tree__node-header.q-tree__node--selected,body.body--dark .sidebar-tabs .q-btn[aria-pressed=true],body.body--dark .sidebar-revoked[aria-pressed=true]{background:#34463d!important}
 }
 """
 
@@ -216,6 +216,8 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
             with ctx.escalation_button:
                 ctx.escalation_badge = ui.badge('0', color='secondary').props('floating').mark('escalation_badge')
                 ctx.escalation_badge.set_visibility(False)
+                ui.tooltip().bind_text_from(ctx.escalation_badge, 'text',
+                                            lambda count: f'Approvals (escalation requests) · {count} pending')
             ctx.escalation_button.set_visibility(identity.get('type') == 1)
 
         ui.add_css(DARK_CSS)
@@ -264,6 +266,8 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
             .q-tree__node-header.q-tree__node--selected{background:#e4e8e6;font-weight:600}
             .q-tree__node-header-content{min-width:0;overflow:hidden;white-space:nowrap}
             .q-tree__node-header-content .q-tree__node-label{overflow:hidden;text-overflow:ellipsis}
+            .sidebar-tabs .q-btn{min-width:44px;padding:0 4px;font-size:13px;border-bottom:2px solid transparent;border-radius:4px 4px 0 0}
+            .sidebar-tabs .q-btn[aria-pressed=true],.sidebar-revoked[aria-pressed=true]{background:#e4e8e6;border-bottom-color:currentColor;font-weight:700}
             button,.q-btn{min-height:44px}
             .dashboard-mobile{display:none;min-height:44px}
             @media(max-width:900px){.dashboard-header{display:none}.dashboard-mobile{display:flex;align-items:center}}
@@ -272,10 +276,19 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
             .msg-actions .msg-time{margin-right:4px}
             @media(hover:hover){.msg-actions .q-btn{opacity:0}.q-message:hover .msg-actions .q-btn,.msg-actions .q-btn:focus-visible{opacity:1}}
             @media(hover:none){.msg-actions .q-btn{opacity:.6}}
+            /* Fingers need 44x44 px. The message buttons reach into the bubble's padding and the gap below, so the
+               row stays 18 px high and the icons stay where they were. */
+            @media(pointer:coarse){.q-btn--round{min-width:44px}
+            .msg-actions .q-btn{width:44px;min-width:44px;height:44px;min-height:44px;margin:-6px 0 -20px;padding:0 0 14px;border-radius:0}
+            .q-drawer__opener{width:6px}  /* the swipe strip at the screen edge took taps from the buttons next to it */
+            .q-drawer .q-tree{padding-left:14px}.q-drawer .q-tree__arrow{position:relative;z-index:1;width:44px;height:44px;margin:0 -13px 0 -14px}
+            .attachment .q-chip__icon--remove{position:relative}.attachment .q-chip__icon--remove::after{content:'';position:absolute;inset:-14px;width:auto;height:auto}}
             .markdown pre{position:relative}
             .code-copy{position:absolute;top:4px;right:4px;min-height:0;padding:2px;border:0;border-radius:4px;background:#e7e5e4;color:#57534e;cursor:pointer;line-height:1;opacity:.6}
             .code-copy:hover,.code-copy:focus-visible{opacity:1}
             .code-copy .q-icon{font-size:16px}
+            @media(pointer:coarse){.markdown pre{min-height:44px}.code-copy{top:0;right:0;width:44px;height:44px;padding:4px;display:flex;justify-content:flex-end;align-items:flex-start;background:transparent!important;opacity:1}
+            .code-copy .q-icon{padding:2px;border-radius:4px;background:#e7e5e4}body.body--dark .code-copy .q-icon{background:#44403c}}
             @media(max-width:600px){.workspace{padding:6px;gap:6px}
             .brand-user{display:none}.q-header{padding:8px!important}.nicegui-content{height:calc(var(--viewport-height,100dvh) - 61px)}
             .q-message-name{font-size:12px}.q-message{margin-bottom:6px}}
@@ -338,6 +351,11 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
                 refresh_platform_banner()
                 ui.timer(5.0, refresh_platform_banner)
         setup_admin_dialogs(ctx)
+        # The approvals dialog says what the header icon stands for: a touch screen shows no tooltip.
+        for title in [e for e in client.elements.values() if isinstance(e, ui.label) and e.text == 'Escalation requests']:
+            with title.parent_slot.parent:
+                ui.label('Approvals: requests from your agents that wait for your decision.').classes(
+                    'text-sm text-stone-600').mark('approvals_help').move(target_index=1)
         setup_agent_dialogs(ctx)
         setup_vm(ctx)
         setup_chat(ctx)

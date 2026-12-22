@@ -55,7 +55,7 @@ account or registration system; roles come solely from CloudStack.
 - A compact sort select orders siblings: Name (default), Recent activity
   (latest conversation activity per agent), Attention first (blocked, then
   unread), or VM state (running VMs first). It reuses the activity data behind
-  the attention dots and is remembered like the other view choices. Global
+  the attention markers and is remembered like the other view choices. Global
   Admin stays on top; domains rank with their best descendant, then by name.
 - The hierarchy refreshes every 60 seconds while the page is visible, without
   changing selection, expansion, or search filter, and without extending the
@@ -136,7 +136,9 @@ account or registration system; roles come solely from CloudStack.
   only in that detail popup. Each row also names the agent, command and age; the
   detail popup has an "Open conversation" button that jumps to the originating
   agent and conversation. Pending requests pulse orange/red with a badge showing
-  their count (hidden at zero); the idle icon is gray.
+  their count (hidden at zero); the idle icon is gray. The icon's tooltip names
+  it (approvals, with the pending count), and the dialog it opens says in one
+  line what it is for, for touch screens.
 
 ## Autonomous execution and conversations
 
@@ -198,7 +200,8 @@ account or registration system; roles come solely from CloudStack.
   conversation or agent opens, and cleared on send. Text only (image attachments are not kept), at
   most 64 KiB, drafts older than 30 days are dropped, and storage failures are ignored.
 - Each human and agent message shows a small quiet action row (visible on hover on desktop, always
-  subtly visible on touch; reserved height, so no layout shift): a relative time from the stored
+  subtly visible on touch; reserved height, so no layout shift; on touch devices each of its buttons,
+  the code copy button and the round icon buttons take at least 44x44 px, without a taller row): a relative time from the stored
   message timestamp (absolute local time as tooltip), **Copy** (raw text/markdown), **Edit** on the
   last human message only and **Retry** on the last message only when it is an agent reply. Edit only
   puts the text into the composer; the owner sends it normally (the normal send path, queued while the
@@ -290,10 +293,22 @@ account or registration system; roles come solely from CloudStack.
 - `execution_state` stays within the tool output limit: running or uncertain actions and
   undecided escalations are always included, the latest entries in full, older ones as one
   line each, and a count states what was left out.
+- A long conversation opens with its newest part: the last 60 blocks (message,
+  tool card or notice). **Show earlier messages** above them, or scrolling to the
+  top, adds the 60 before without moving what is on screen; what is loaded stays
+  loaded while a run adds to it. Opening a conversation always shows its end;
+  **Chat autoscroll** decides whether the view follows afterwards. A tool call and
+  its result are one card, and its content is sent to the browser only when the
+  card is opened. Choosing a message search result loads the conversation back to
+  the oldest matching message and scrolls to it (a match of the title opens at the
+  end). Export, Edit and Retry work on the whole history, loaded or not.
 - Show completion, unread activity, and blocked/paused status in the hub: each
   conversation in the selector carries a compact running, queued, blocked/paused,
-  or unread-output marker, and the sidebar tree dots agents with unread or
-  blocked/paused conversations. Opening a conversation marks it seen (tracked per
+  or unread-output marker, and the sidebar tree marks agents with unread or
+  blocked/paused conversations. The markers differ in shape, not only in colour
+  (▶ running, ◷ queued, ‖ blocked or paused, ● unread), carry a tooltip and a
+  text alternative, and a one-line legend at the foot of the sidebar tree names
+  them. Opening a conversation marks it seen (tracked per
   human). A run waiting for one of the global run slots shows as Queued.
   "Runs at the same time" in **Platform settings → General** (1-32, default 4, effective at once)
   sets how many runs of all agents may use their model together. Slots are given in
@@ -416,7 +431,7 @@ Each of those is refused for a domain administrator and for every agent identity
 - Revoking an agent disables it and deletes its CloudStack keys, but keeps its
   conversations. The human who owns them can still open, search and export them,
   read-only (no sending, retry, rename, pin, compaction or deletion), through the
-  sidebar view **Revoked** and message search, under the same CloudStack domain
+  sidebar toggle **Revoked** and message search, under the same CloudStack domain
   check as before. Nothing restores the agent or its credentials.
 - Per-agent configuration selects from the central catalog and enables or
   disables access. Parent agents cannot grant external-service access they do
@@ -516,7 +531,11 @@ Each of those is refused for a domain administrator and for every agent identity
 - The human owner can delete any custom skill directly with the editor's Delete
   button (after confirmation); this uses the same removal as an approved request
   and is audited.
-- The sidebar's existing view selector includes Skills. Selecting a skill opens
+- The sidebar has one tab each for Agents, VMs, Workspaces and Skills. They
+  toggle: several views can be shown together, at least one stays on. A smaller
+  **Revoked** toggle below adds revoked agents. The choice is remembered per user
+  and browser.
+- The Skills tab lists skills under their creating agent. Selecting a skill opens
   a minimal editor (read-only with a built-in note for built-in skills); names
   and descriptions are listed without loading full text. Existing skills (both
   built-in and custom) also include a collapsible **Usage** section (open/closed
@@ -590,10 +609,10 @@ current compaction settings.
 - Managed VMs keep the agent-chosen `name` (unique within the account; native CloudStack
   validates it) and fall back to a generated `ds-vm-` name. The sidebar lists only VMs
   CloudStack still returns; stored access rows for destroyed VMs are kept, not deleted.
-- The sidebar view selector separates `VMs` from `Workspaces`: a VM is a workspace when
+- The sidebar tabs separate `VMs` from `Workspaces`: a VM is a workspace when
   CloudStack tags it `dirigentenstab-workspace` (any value) or its hypervisor is `External`.
   Workspaces appear only under `Workspaces`, with a terminal icon, and open the same VM view.
-  Each VM leaf carries a small state dot from the `listVirtualMachines` state already in
+  Each VM leaf carries a small state marker (▶ running, ■ stopped, ◆ other) from the `listVirtualMachines` state already in
   the hierarchy data (Running moss, Stopped grey, anything else terracotta; no extra call).
   The VM view's details dropdown shows CPU, memory and network sparklines (inline SVG
   polylines, last 6 hours) from CloudStack `listVirtualMachinesUsageHistory` for the signed-in
