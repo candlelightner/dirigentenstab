@@ -230,13 +230,14 @@ def test_migration_preserves_existing_agents(environment):
     e.store.execute('ALTER TABLE providers DROP COLUMN timeout_seconds')
     e.store.execute('ALTER TABLE skills DROP COLUMN builtin')
     e.store.execute('DROP TABLE conversation_context_cache')
+    e.store.execute('ALTER TABLE agents DROP COLUMN max_output_tokens')
     e.store.execute('PRAGMA user_version=10')
     store = Store(str(e.store.path), str(e.key))
     assert {row['id']: row['credentials'] for row in store.all('SELECT id,credentials FROM agents')} == original
     assert {row['agent_id'] for row in store.all('SELECT agent_id FROM legacy_agent_credentials')} == original.keys()
     assert all(row['credentials'] == old_provisioning for row in store.all('SELECT credentials FROM legacy_agent_credentials'))
     assert store.all('SELECT * FROM mcp_servers') == []
-    assert store.one('PRAGMA user_version')['user_version'] == 32
+    assert store.one('PRAGMA user_version')['user_version'] == 33
     assert all(row['owner_ssh_key_enabled'] == 1 for row in store.all('SELECT * FROM agents'))
 
 
@@ -751,3 +752,27 @@ async def test_domain_admin_in_main_domain_cannot_manage_or_save_mcp_servers(env
             await e.mcp.save_server(domain_admin, 'Hijack', 'https://evil.example/mcp', **kwargs)
     assert e.store.one('SELECT url FROM mcp_servers WHERE id=?', (server,))['url'] == 'https://search.example/mcp/'
     assert len(e.store.all('SELECT id FROM mcp_servers')) == 1
+
+
+async def test_saving_an_unchanged_server_keeps_its_version_and_does_not_interrupt_runs(environment):
+    e = environment
+    server = await configured(e)
+    paused = []
+
+    class Recorder:
+        async def pause_agents(self, ids):
+            paused.append(set(ids))
+
+        async def resume_agents(self, ids):
+            pass
+
+    e.service.runtime = Recorder()
+    before = e.store.one('SELECT * FROM mcp_servers WHERE id=?', (server,))
+    await e.mcp.save_server(e.root, 'Renamed', before['url'], server_id=server)
+    await e.mcp.save_server(e.root, 'Renamed', before['url'], 'private-bearer-token', server_id=server)
+    after = e.store.one('SELECT * FROM mcp_servers WHERE id=?', (server,))
+    assert paused == [] and after['name'] == 'Renamed'
+    assert (after['version'], after['token']) == (before['version'], before['token'])
+    await e.mcp.save_server(e.root, 'Renamed', before['url'], server_id=server, enabled=False)
+    assert len(paused) == 1 and len(paused[0]) == 4
+    assert e.store.one('SELECT version FROM mcp_servers WHERE id=?', (server,))['version'] == before['version'] + 1

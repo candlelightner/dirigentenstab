@@ -19,6 +19,7 @@ from cryptography.x509.oid import NameOID
 from nicegui import app, ui
 from websockets.sync.server import serve
 from pydantic_ai.messages import BinaryContent, ModelResponse, TextPart
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 from dirigentenstab import runtime as runtime_module
@@ -333,6 +334,8 @@ async def fake_model(messages, info):
         yield 'Background work accepted.'
         await asyncio.sleep(2)
         yield ' Background work completed.'
+    elif 'failure fixture' in prompt:
+        raise ModelHTTPError(401, 'fixture', {'detail': 'raw-provider-body'})
     elif 'stop fixture' in prompt:
         yield 'Partial reply retained'
         await asyncio.sleep(60)

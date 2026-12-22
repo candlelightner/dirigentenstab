@@ -73,6 +73,19 @@ Set the owner’s public key once in **Platform settings → Owner SSH public ke
 
 With the optional GPU controller installed, `managed=true` also selects its GPU lifecycle workflow. An authorized agent can prepare permitted profiles from its unused owned pool and deploy using its own CloudStack identity. Existing ancestor policies, native quotas, device ownership and attachment checks apply; policy changes and pool ownership grants remain human platform-administrator actions. Use `managed=true` for GPU start/stop and offering changes to retain controller recovery and release-on-stop behavior.
 
+## Update, back up, restore
+
+On the host, from the checkout, as its owner (the commands ask for sudo where needed):
+
+```sh
+.venv/bin/dirigentenstab doctor        # read-only checks of the installation
+.venv/bin/dirigentenstab update        # latest release; goes back by itself if it is not healthy
+.venv/bin/dirigentenstab backup        # one archive, including the master key: keep it protected
+.venv/bin/dirigentenstab restore FILE
+```
+
+See [recovery](docs/RECOVERY.md) for what each command does and how to continue after an interruption.
+
 ## Health and metrics
 
 `/healthz` is the unauthenticated, cheap liveness check used by compose and deploy verification. Set `METRICS_TOKEN` in `.env` (for example `openssl rand -hex 32`) to enable two more endpoints, both requiring `Authorization: Bearer <token>` and answering 404 while the token is unset: `/readyz` returns JSON checks (database writable, CloudStack API reachable with a cached 3 s probe, platform `status.json` fresh/healthy, per-provider last success/error from run history) and answers 503 when the database or CloudStack API fails; `/metrics` serves Prometheus text (build version, active runs, runs by status, pending escalations, provider errors, cluster CPU/memory allocation from `status.json`).
@@ -93,8 +106,8 @@ Moving from Agentor: the operator-only [workspace migration](docs/MIGRATION.md) 
 
 ```sh
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.lock
-.venv/bin/pip install --no-deps -e .
+.venv/bin/pip install --require-hashes -r requirements.lock -r requirements-test.lock
+.venv/bin/pip install --no-deps --no-build-isolation -e .
 .venv/bin/ruff check .
 .venv/bin/pytest -q -m 'not browser and not live'
 ```

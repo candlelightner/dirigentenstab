@@ -382,17 +382,17 @@ async def test_key_inventory_pairs_pagesize_with_page_required_by_cloudstack(sto
     assert all(params['page'] == 1 for _, params in paginated)
 
 
-@pytest.mark.parametrize('version', ['', '4.22.1.1', '4.24.0.0'])
-async def test_existing_unsupported_cloudstack_is_rejected_before_any_provisioning(store, version):
+@pytest.mark.parametrize('apis', [[], ['registerUserKeys']])  # registering alone is not enough
+async def test_cloudstack_without_native_key_pairs_is_rejected_before_any_provisioning(store, apis):
     service = Service(store, SimpleNamespace())
 
     class Cloud:
         async def raw(self, command):
-            assert command == 'listCapabilities'
-            return {'capability': {'cloudstackversion': version}}
+            assert command == 'listApis'
+            return {'api': [{'name': name} for name in apis]}
 
     service.client = lambda credentials: Cloud()
-    with pytest.raises(RuntimeError, match='4.23.x is required'):
+    with pytest.raises(RuntimeError, match='lacks the native key-pair API.*listUserKeys'):
         await service.bootstrap({})
     assert not store.all('SELECT id FROM provisioning') and not store.all('SELECT id FROM agents')
 
@@ -613,6 +613,7 @@ def test_single_key_migration_preserves_encrypted_legacy_pair_and_interrupted_jo
     store.execute('ALTER TABLE providers DROP COLUMN timeout_seconds')
     store.execute('ALTER TABLE skills DROP COLUMN builtin')
     store.execute('DROP TABLE conversation_context_cache')
+    store.execute('ALTER TABLE agents DROP COLUMN max_output_tokens')
     store.execute('PRAGMA user_version=11')
     journal = store.seal({'runtime': original, 'provisioning': {'id': 'pending', 'apikey': 'pending-api', 'secretkey': 'pending-secret'}})
     store.execute('INSERT INTO credential_rotations VALUES(?,?,?,?,?,?)', ('parent', 'pending', journal, journal, 'validating', 1))
@@ -1328,8 +1329,8 @@ async def test_global_admin_provisions_dedicated_root_account_and_preserves_exis
     original_raw = cloud.raw
 
     async def raw(command, params=None):
-        if command == 'listCapabilities':
-            return {'capability': {'cloudstackversion': '4.23.0.0'}}
+        if command == 'listApis':
+            return {'api': [{'name': name} for name in ('registerUserKeys', 'listUserKeys', 'deleteUserKeys')]}
         if command == 'listDomains' and (params or {}).get('id') == 'native-root':
             return {'domain': cloud.domains[:1]}
         response = await original_raw(command, params)
@@ -1560,8 +1561,8 @@ async def bootstrap_service(store, cloud, instance=None):
     original = cloud.raw
 
     async def raw(command, params=None):
-        if command == 'listCapabilities':
-            return {'capability': {'cloudstackversion': '4.23.0.0'}}
+        if command == 'listApis':
+            return {'api': [{'name': name} for name in ('registerUserKeys', 'listUserKeys', 'deleteUserKeys')]}
         if command == 'listDomains' and not (params or {}).get('id') and not (params or {}).get('name'):
             return {'domain': [cloud_root]}
         if command == 'listDomains' and (params or {}).get('id') == 'root-domain':
@@ -1644,6 +1645,7 @@ def test_migration_replaces_only_exact_old_default_instructions(tmp_path):
     store.execute('ALTER TABLE providers DROP COLUMN timeout_seconds')
     store.execute('ALTER TABLE skills DROP COLUMN builtin')
     store.execute('DROP TABLE conversation_context_cache')
+    store.execute('ALTER TABLE agents DROP COLUMN max_output_tokens')
     store.execute('PRAGMA user_version=21')
     old_admin = ('Manage CloudStack globally using your own native root administrator identity. '
                  'Only the human owner assigns work.')
@@ -1805,6 +1807,7 @@ def test_migration_025_drops_deployment_name_uniqueness_and_keeps_rows(tmp_path)
     store.execute('ALTER TABLE providers DROP COLUMN timeout_seconds')
     store.execute('ALTER TABLE skills DROP COLUMN builtin')
     store.execute('DROP TABLE conversation_context_cache')
+    store.execute('ALTER TABLE agents DROP COLUMN max_output_tokens')
     store.execute('PRAGMA user_version=24')
     reopened = Store(str(path), str(master))
     reopened.execute("INSERT INTO vm_deployments VALUES('two','a','web',x'02',NULL,'rejected',6)")
@@ -2160,6 +2163,7 @@ def test_migration_032_upgrades_98_default_instructions_only(tmp_path):
     store.execute('ALTER TABLE providers DROP COLUMN timeout_seconds')
     store.execute('ALTER TABLE skills DROP COLUMN builtin')
     store.execute('DROP TABLE conversation_context_cache')
+    store.execute('ALTER TABLE agents DROP COLUMN max_output_tokens')
     store.execute('PRAGMA user_version=31')
     shipped_022 = (Path(__file__).parent.parent / 'dirigentenstab' / 'migrations' / '022.sql').read_text().split("SET instructions='", 1)[1].split("' WHERE instructions='Manage this domain safely.", 1)[0].replace("''", "'")
     shipped_98 = shipped_022.replace(

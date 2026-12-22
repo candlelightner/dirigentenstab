@@ -216,9 +216,9 @@ async def test_mcp_hosts_placeholder_resolves_the_origin_hostname_and_is_empty_o
         calls.append(family)
         if family == mcp_export.socket.AF_INET:
             raise OSError('no ipv4')
-        return [(0, 0, 0, '', ('100.102.176.125', 0))]
+        return [(0, 0, 0, '', ('100.64.0.2', 0))]
     monkeypatch.setattr(mcp_export.socket, 'getaddrinfo', resolve)
-    assert await e.service.expand_secrets('child', 'H={{mcp_hosts}}') == 'H=100.102.176.125 hub.example'
+    assert await e.service.expand_secrets('child', 'H={{mcp_hosts}}') == 'H=100.64.0.2 hub.example'
     assert len(calls) == 2  # IPv4 preferred, then any family
     monkeypatch.setattr(mcp_export.socket, 'getaddrinfo', lambda *a: (_ for _ in ()).throw(OSError('NXDOMAIN')))
     assert await e.service.expand_secrets('child', '[{{mcp_hosts}}]') == '[]'
@@ -366,3 +366,10 @@ async def test_mcp_export_exposes_scoped_peer_conversation_tools(e):
         assert 'unavailable' in denied
     finally:
         runtime_module.build_model = orig_build
+
+
+def test_codex_snippet_allows_for_the_longest_hub_command():
+    import tomllib
+    from dirigentenstab.web_mcp_export import snippets
+    server = tomllib.loads(snippets('https://hub.example/mcp', 'token')['Codex (~/.codex/config.toml)'])
+    assert server['mcp_servers']['dirigentenstab']['tool_timeout_sec'] == 660

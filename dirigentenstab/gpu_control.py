@@ -3,6 +3,7 @@ import asyncio
 from contextlib import contextmanager, suppress
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,8 @@ import xml.etree.ElementTree as ET
 from .cloud import CloudError, JOB_HOOK, validate
 from .gpu import GPU_COMMANDS, effective_policy, narrows, operation_id, validate_policy
 from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, gpu_count
+
+JOB_WAIT, JOB_POLL = 30, 2  # Seconds a pool change waits for unrelated CloudStack jobs to finish.
 
 
 class Journal:
@@ -29,6 +32,8 @@ class Journal:
                     changed INTEGER NOT NULL DEFAULT 0);
             ''')
             db.execute("UPDATE operations SET phase='reconciliation' WHERE phase='dispatching'")
+            # Interrupted before anything was sent or changed: nothing to recover, so it must not block later work.
+            db.execute("UPDATE operations SET phase='failed' WHERE phase='preparing' AND changed=0")
         os.chmod(path, 0o600)
 
     @contextmanager
@@ -333,6 +338,27 @@ class Controller:
             raise PermissionError('GPU device remains attached or reserved in libvirt')
         return device
 
+    async def jobs_finished(self):
+        deadline = time.monotonic() + JOB_WAIT
+        while True:
+            jobs = (await self.cloud.raw('listAsyncJobs', {'listall': True})).get('asyncjobs', [])
+            if not any(int(j.get('jobstatus', -1)) == 0 for j in jobs):
+                return
+            if time.monotonic() >= deadline:
+                raise PermissionError('CloudStack has pending jobs; pool changes require a quiescent allocation boundary. '
+                                      'Retry when they have finished')
+            await asyncio.sleep(JOB_POLL)
+
+    async def manage_again(self, items):
+        """Undo unmanageGpuDevice; raises unless CloudStack confirms every device is Managed again."""
+        inventory = await self.inventory()
+        for item in items:
+            if inventory[item].get('managedstate') != 'Managed':
+                await self.cloud.raw('manageGpuDevice', {'ids': inventory[item]['id']})
+        inventory = await self.inventory()
+        if any(inventory.get(item, {}).get('managedstate') != 'Managed' for item in items):
+            raise RuntimeError('CloudStack did not take the unused GPU devices back')
+
     async def prepare(self, identifier, agent, profile, count, policy, permitted):
         await self.cloud.raw('discoverGpuDevices', {'id': self.host_id})
         devices = self.host.devices()
@@ -376,13 +402,23 @@ class Controller:
                 owner = owners[item]['domain_id']
                 if not effective_policy(self.chain(await self.domains(), owner), self.journal.policies())['reconfigure_unused']:
                     raise PermissionError('The device owner’s effective policy forbids pool reconfiguration')
+            # Look before changing anything, and again afterwards: a job may appear in between.
+            await self.jobs_finished()
+            # A resumed plan may already have changed something; the undo below must not erase that.
+            changed_before = self.journal.rows('SELECT changed FROM operations WHERE id=?', (identifier,))[0]['changed']
             self.journal.write('UPDATE operations SET changed=1 WHERE id=?', (identifier,))
-            for item in different:
-                device = await self.assert_free(item, permitted)
-                await self.cloud.raw('unmanageGpuDevice', {'ids': device['id']})
-            jobs = (await self.cloud.raw('listAsyncJobs', {'listall': True})).get('asyncjobs', [])
-            if any(int(j.get('jobstatus', -1)) == 0 for j in jobs):
-                raise PermissionError('CloudStack has pending jobs; pool changes require a quiescent allocation boundary')
+            unmanaged = []
+            try:
+                for item in different:
+                    device = await self.assert_free(item, permitted)
+                    unmanaged.append(item)
+                    await self.cloud.raw('unmanageGpuDevice', {'ids': device['id']})
+                await self.jobs_finished()
+            except Exception:
+                # Nothing on the host has changed yet. If the undo fails, the operation stays marked as changed.
+                await self.manage_again(unmanaged)
+                self.journal.write('UPDATE operations SET changed=? WHERE id=?', (changed_before, identifier))
+                raise
             for item in different:
                 device = await self.assert_free(item, permitted)
                 await self.host.remove(item)
@@ -475,6 +511,30 @@ class Controller:
         result = self.service.redact({'virtualmachine': vm, 'recovered': True})
         self.journal.phase(op['id'], 'completed', result)
         return result
+
+    async def reconcile_pending(self):
+        """Close sent operations whose outcome reconcile() can prove; all others stay for the owner."""
+        query = "SELECT * FROM operations WHERE phase IN ('dispatching','reconciliation')"
+        for identifier in [op['id'] for op in self.journal.rows(query)]:
+            async with self.lock:
+                rows = self.journal.rows(query + ' AND id=?', (identifier,))
+                if not rows:
+                    continue
+                try:
+                    async with asyncio.timeout(120):
+                        await self.reconcile(rows[0])
+                except Exception as exc:
+                    logging.getLogger(__name__).info('GPU operation %s stays unresolved: %s', identifier, type(exc).__name__)
+                else:
+                    self.service.store.audit('gpu-controller', 'gpu-reconcile', identifier)
+
+    async def reconcile_periodically(self, interval=300):
+        while True:
+            try:
+                await self.reconcile_pending()
+            except Exception:
+                logging.getLogger(__name__).exception('GPU operation cleanup failed')
+            await asyncio.sleep(interval)
 
     async def execution_actor(self, request):
         if request['session']:
@@ -602,6 +662,8 @@ class Controller:
                 return json.loads(op['result'])
             if op['phase'] in {'dispatching', 'reconciliation'}:
                 return await self.reconcile(op)
+            if op['phase'] == 'failed':  # Run again: it must block others while it may change something.
+                self.journal.phase(identifier, 'preparing')
         else:
             pending = "SELECT * FROM operations WHERE phase IN ('preparing','dispatching','reconciliation')"
             for op in self.journal.rows(pending):
@@ -665,7 +727,7 @@ class Controller:
                 saved = ({'jobid': exc.job_id} if getattr(exc, 'job_id', None)
                          else json.loads(state['result']) if state['result'] else None)
                 self.journal.phase(identifier, 'reconciliation', saved)
-            elif not state['changed'] and isinstance(exc, (PermissionError, ValueError)):
+            elif phase == 'preparing' and not state['changed']:  # Nothing was sent or changed, whatever went wrong.
                 self.journal.phase(identifier, 'failed')
             raise
         finally:

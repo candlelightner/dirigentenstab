@@ -96,9 +96,10 @@ def test_compaction_migration_retains_original_encrypted_history_and_keys(servic
     store.execute('ALTER TABLE providers DROP COLUMN timeout_seconds')
     store.execute('ALTER TABLE skills DROP COLUMN builtin')
     store.execute('DROP TABLE conversation_context_cache')
+    store.execute('ALTER TABLE agents DROP COLUMN max_output_tokens')
     store.execute('PRAGMA user_version=13')
     reopened = Store(str(store.path), str(store.path.parent / 'master'))
-    assert reopened.one('PRAGMA user_version')['user_version'] == 32
+    assert reopened.one('PRAGMA user_version')['user_version'] == 33
     assert reopened.one('SELECT messages FROM conversations')['messages'] == history
     assert reopened.one('SELECT credentials FROM agents')['credentials'] == original
     assert reopened.one('SELECT auto_compact_percent FROM agents')['auto_compact_percent'] is None
@@ -110,7 +111,7 @@ async def test_context_limits_use_advertised_size_and_reserve_response_space(ser
     runtime = Runtime(service)
     calls = []
 
-    async def catalogue(identity, provider_id):
+    async def catalogue(identity, provider_id, **kwargs):
         calls.append(provider_id)
         return {'default_model': 'main-model'}, [{'id': 'main-model', 'context_window': 1000000},
                                                 {'id': 'small', 'max_model_len': 8192},
@@ -127,9 +128,8 @@ async def test_context_limits_use_advertised_size_and_reserve_response_space(ser
     local = await runtime.context_limits(owner, 'main', 'local')
     assert local['context_window'] == 16000 and 'meta.n_ctx' in local['source']
     assert (await runtime.context_limits(owner, 'main', 'training-only'))['context_window'] is None
-    before = len(calls)
     manual = await runtime.context_limits(owner, 'main', 'private-id', 32000)
-    assert manual['context_window'] == 32000 and 'Manual' in manual['source'] and len(calls) == before
+    assert manual['context_window'] == 32000 and 'Manual' in manual['source'] and manual['response_reserve'] == 8000
     with pytest.raises(PermissionError):
         await runtime.context_limits({'userid': 'other', 'type': 0}, 'main', '', 32000)
 
@@ -139,7 +139,7 @@ async def test_unknown_context_limit_is_explicit_without_guessing(service, monke
     from dirigentenstab.runtime import Runtime
     runtime = Runtime(service)
 
-    async def unavailable(*args):
+    async def unavailable(*args, **kwargs):
         raise httpx.ConnectError('private connection detail')
 
     monkeypatch.setattr(runtime, '_catalogue', unavailable)
@@ -213,3 +213,38 @@ async def test_runtime_uses_selected_compactor_and_keeps_full_archive_across_tur
     assert len(summaries) == 1
     assert 'important facts important facts' in str(store.open(
         store.one("SELECT messages FROM conversations WHERE id='conversation'")['messages']))
+
+
+@pytest.mark.parametrize('configured,window,metadata,sent,reserve', [
+    (None, None, {}, None, None),
+    (None, None, {'max_completion_tokens': 40000}, 40000, None),
+    (None, None, {'top_provider': {'max_completion_tokens': 30000}}, 30000, None),
+    (50000, None, {'max_output_tokens': 40000}, 50000, None),
+    (None, 200000, {}, 8192, 8192),
+    (None, 200000, {'max_output_tokens': 64000}, 50000, 50000),
+    (90000, 200000, {}, 90000, 90000),
+    (900000, 200000, {}, 100000, 100000),
+])
+async def test_response_limit_follows_the_agent_then_the_model(service, monkeypatch, configured, window,
+                                                               metadata, sent, reserve):
+    from dirigentenstab import runtime
+
+    async def catalogue(provider, store, conversation_id=None):
+        return [{'id': 'main-model', **metadata}]
+
+    async def context(agent):
+        return {}
+
+    monkeypatch.setattr(runtime, 'provider_catalogue', catalogue)
+    service.context = context
+    owner = {'userid': 'owner', 'type': 1}
+    await service.update_agent(owner, 'agent', 'main', 'main-model', '', max_output_tokens=configured,
+                               context_window=window)
+    agent = await service.agent('agent')
+    assert agent['max_output_tokens'] == configured
+    manager = runtime.Runtime(service)
+    settings = (await manager._model(owner, agent, {}, None, None))[1]
+    assert settings.get('max_tokens') == sent
+    if window:
+        limits = await manager.context_limits(owner, 'main', 'main-model', window, configured)
+        assert limits['response_reserve'] == reserve and limits['usable_tokens'] == window - reserve

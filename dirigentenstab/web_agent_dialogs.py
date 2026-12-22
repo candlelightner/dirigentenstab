@@ -469,6 +469,9 @@ def setup_agent_dialogs(ctx):
             suppress_model_change = False
             thinking.on_value_change(thinking_changed)
             model.on_value_change(lambda: None if suppress_model_change else protect(load_thinking))
+            response_limit = ui.number('Response limit (tokens, optional)', value=agent.get('max_output_tokens'),
+                                       min=1, precision=0).props('clearable').classes('w-full')
+            ui.label('Longest single answer, including reasoning. Empty uses the model’s own limit.').classes('text-sm text-stone-600')
             context_generation = 0
             context_info = {'usable_tokens': None}
             with ui.expansion('Context compaction', value=agent.get('auto_compact_percent') is not None).classes('w-full'):
@@ -501,7 +504,8 @@ def setup_agent_dialogs(ctx):
                 context_source.set_text('Checking conversation context limit…')
                 try:
                     current = await actor()
-                    limits = (await runtime.context_limits(current, selected_provider, selected_model, override)
+                    output = int(response_limit.value) if response_limit.value else None
+                    limits = (await runtime.context_limits(current, selected_provider, selected_model, override, output)
                               if selected_provider else {'usable_tokens': None,
                                                         'source': 'Select a conversation provider and model.'})
                     if (dialog.is_deleted or generation != context_generation or provider.value != selected_provider
@@ -543,6 +547,7 @@ def setup_agent_dialogs(ctx):
 
             model.on_value_change(lambda: None if suppress_model_change else protect(load_context))
             window_override.on_value_change(lambda: protect(load_context))
+            response_limit.on_value_change(lambda: protect(load_context))
             compaction_provider.on_value_change(lambda: protect(load_compaction_models))
             ui.timer(0.01, lambda: protect(load_compaction_models), once=True)
 
@@ -776,6 +781,11 @@ def setup_agent_dialogs(ctx):
                         raise ValueError('Context window must be a whole token count from 2 to 2147483647')
                     if automatic.value and not context_info.get('usable_tokens'):
                         raise ValueError('Set a known context window before enabling automatic compaction')
+                    if response_limit.value is not None and (type(response_limit.value) not in {int, float}
+                            or not math.isfinite(response_limit.value)
+                            or not 1 <= response_limit.value <= 2147483647 or int(response_limit.value) != response_limit.value):
+                        raise ValueError('Response limit must be a whole token count from 1 to 2147483647')
+                    options.update(max_output_tokens=int(response_limit.value) if response_limit.value is not None else None)
                     options.update(compaction_provider_id=compaction_provider.value or None,
                                    compaction_model=(compaction_model.value or '').strip() if compaction_provider.value else '',
                                    auto_compact_percent=int(auto_percent.value) if automatic.value else None,

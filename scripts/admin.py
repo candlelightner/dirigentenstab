@@ -16,8 +16,8 @@ from dirigentenstab.settings import Settings
 from dirigentenstab.store import Store
 
 
-def service():
-    root = Path(__file__).resolve().parent.parent
+def service(root=None):
+    root = Path(root or Path(__file__).resolve().parent.parent)
     env = dotenv_values(root / '.env')
     volume = json.loads(subprocess.check_output(['docker', 'volume', 'inspect', 'dirigentenstab_data']))[0]
     return Service(Store(volume['Mountpoint'] + '/dirigentenstab.db',
@@ -25,6 +25,11 @@ def service():
                    Settings(env['CLOUDSTACK_URL'], env['PUBLIC_ORIGIN'], cmk='/usr/local/bin/cmk',
                             cloudstack_ui_url=env.get('CLOUDSTACK_UI_URL', ''),
                             guest_assets=volume['Mountpoint'] + '/guest-assets'))
+
+
+COMMANDS = ['provision-global-admin', 'status', 'recover-deployments', 'resolve-rejection', 'rotate', 'revoke',
+            'repair-provisioning', 'repair-execution', 'recover-templates', 'approve-template', 'adopt-key',
+            'migrate-key', 'migrate-keys']
 
 
 async def perform(options, app, login=None):
@@ -63,7 +68,7 @@ async def perform(options, app, login=None):
         print('Confirmed rejected deployment marked rejected. No VM was created or deleted.')
         return
     auth = Auth(app)
-    token, _ = await auth.login(login['username'], login['password'], login.get('domain', '/'), 'local-admin')
+    token, _ = await auth.login(login['username'], login['password'], login.get('domain', '/'))
     try:
         identity = await auth.identity(token)
         if options.command == 'provision-global-admin':
@@ -115,10 +120,7 @@ async def perform(options, app, login=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['provision-global-admin', 'status', 'recover-deployments', 'resolve-rejection',
-                                            'rotate', 'revoke', 'repair-provisioning', 'repair-execution',
-                                            'recover-templates', 'approve-template', 'adopt-key',
-                                            'migrate-key', 'migrate-keys'])
+    parser.add_argument('command', choices=COMMANDS)
     parser.add_argument('identifier', nargs='?')
     parser.add_argument('--login-file')
     parser.add_argument('--deployment-id')

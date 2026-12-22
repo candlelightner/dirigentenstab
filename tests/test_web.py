@@ -587,7 +587,7 @@ async def test_thinking_selector_uses_reported_levels_preserves_settings_and_ign
         async def models(self, current, provider_id):
             return ['model-a', 'model-b']
 
-        async def context_limits(self, current, provider_id, model_id, context_window=None):
+        async def context_limits(self, current, provider_id, model_id, context_window=None, max_output_tokens=None):
             return {'context_window': None, 'response_reserve': 8192, 'usable_tokens': None, 'source': 'No context metadata.'}
 
         async def thinking_capabilities(self, current, provider_id, model_id):
@@ -780,7 +780,7 @@ async def test_compaction_configuration_persists_and_context_meter_restores():
         async def thinking_capabilities(self, current, provider_id, model):
             return {'options': {'default': 'Model default'}, 'source': 'No thinking controls advertised.'}
 
-        async def context_limits(self, current, provider_id, model_id, context_window=None):
+        async def context_limits(self, current, provider_id, model_id, context_window=None, max_output_tokens=None):
             assert current == identity
             window = context_window or (40000 if model_id == 'model-a' else None)
             reserve = min(8192, max(1, window // 4)) if window else 8192
@@ -1679,7 +1679,7 @@ async def test_configure_agent_provider_switch_gpu_cancel_shell_and_cleared_nume
             calls['thinking'].append((provider_id, model_id))
             return {'options': {'default': 'Model default'}, 'source': 'Reported'}
 
-        async def context_limits(self, current, provider_id, model_id, context_window=None):
+        async def context_limits(self, current, provider_id, model_id, context_window=None, max_output_tokens=None):
             calls['context'].append((provider_id, model_id))
             return {'context_window': None, 'response_reserve': 8192, 'usable_tokens': None, 'source': 'None.'}
 
@@ -2139,3 +2139,11 @@ async def test_mcp_save_assignment_snapshots_agent_enabled_across_server_switch(
         assign_release.set()
         await asyncio.sleep(0.05)
         assert enabled_calls == [('s1', True)]
+
+
+def test_composer_and_server_share_one_message_limit():
+    import inspect
+    from dirigentenstab import runtime, web_chat
+    assert runtime.MAX_MESSAGE == web_chat.MAX_MESSAGE == 32768
+    source = inspect.getsource(web_chat)
+    assert 'maxlength={MAX_MESSAGE}' in source and '16000' not in source
