@@ -1,6 +1,6 @@
 # Per-agent shell container for Dirigentenstab "Agent shells". Build on the shell host:
 #   docker build -t dirigentenstab-shell:latest docker/agent-shell
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 ENV DEBIAN_FRONTEND=noninteractive DISABLE_AUTOUPDATER=1
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git sudo tmux less vim-tiny openssh-client \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
