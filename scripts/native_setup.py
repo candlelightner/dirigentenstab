@@ -339,8 +339,8 @@ def prepare_application():
     environment = ROOT / '.venv'
     if not (environment / 'bin/python').exists():
         run(sys.executable, '-m', 'venv', str(environment))
-    run(str(environment / 'bin/pip'), 'install', '-r', str(ROOT / 'requirements.lock'))
-    run(str(environment / 'bin/pip'), 'install', '--no-deps', '-e', str(ROOT))
+    run(str(environment / 'bin/pip'), 'install', '--require-hashes', '-r', str(ROOT / 'requirements.lock'))
+    run(str(environment / 'bin/pip'), 'install', '--no-deps', '--no-build-isolation', '-e', str(ROOT))
     # The application owns .env, master-key creation and its CloudStack identity bootstrap.
     result = subprocess.run([str(environment / 'bin/python'), str(ROOT / 'scripts/configure_app.py'), '--resume'], check=False)
     if result.returncode:

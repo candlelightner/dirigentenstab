@@ -24,7 +24,7 @@ jobs:
     env:
       HOME: /root
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - name: Detect docs-only change
@@ -55,7 +55,7 @@ jobs:
         if: steps.changes.outputs.code == 'true'
         timeout-minutes: 8
         run: python scripts/test_runner.py run browser -- python -m pytest -q -m browser tests/test_browser.py -n 4 --timeout=120 --basetemp=browser-results
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && steps.changes.outputs.code == 'true'
         with:
           name: playwright-browser-results

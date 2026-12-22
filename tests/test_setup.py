@@ -1,3 +1,4 @@
+import importlib.metadata
 import importlib.util
 import os
 from pathlib import Path
@@ -175,7 +176,8 @@ def test_test_runner_manifest_computation_and_invalidation(tmp_path):
     test_runner = importlib.util.module_from_spec(spec_tr)
     spec_tr.loader.exec_module(test_runner)
 
-    for name in ('Dockerfile.test-runner', 'requirements.lock', 'pyproject.toml', 'scripts/test_runner.py'):
+    for name in ('Dockerfile.test-runner', 'requirements.lock', 'requirements-test.lock', 'pyproject.toml',
+                 'scripts/test_runner.py'):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text((repo / name).read_text(encoding='utf-8'), encoding='utf-8')
 
@@ -238,7 +240,20 @@ def test_test_runner_manifest_computation_and_invalidation(tmp_path):
     assert test_runner.compute_manifest(tmp_path)['tag'] != base['tag']
 
 
-def test_test_runner_workflow_validation(tmp_path):
+def test_test_runner_workflow_validation(tmp_path, monkeypatch):
+    installed = importlib.metadata.version
+
+    def version(name):
+        # A developer environment need not carry the locked build tool; the runner image check still does.
+        try:
+            return installed(name)
+        except importlib.metadata.PackageNotFoundError:
+            lock = (Path(__file__).parents[1] / 'requirements.lock').read_text()
+            if name != 'setuptools':
+                raise
+            return re.search(r'(?m)^setuptools==(\S+)', lock).group(1)
+
+    monkeypatch.setattr(importlib.metadata, 'version', version)
     repo = Path(__file__).parents[1]
     spec_tr = importlib.util.spec_from_file_location('test_runner', repo / 'scripts/test_runner.py')
     test_runner = importlib.util.module_from_spec(spec_tr)
@@ -250,7 +265,8 @@ def test_test_runner_workflow_validation(tmp_path):
     test_runner.validate(repo, manifest_file, check_workflows=True)
 
     # Setup isolated test directory with workflows
-    for name in ('Dockerfile.test-runner', 'requirements.lock', 'pyproject.toml', 'scripts/test_runner.py'):
+    for name in ('Dockerfile.test-runner', 'requirements.lock', 'requirements-test.lock', 'pyproject.toml',
+                 'scripts/test_runner.py'):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text((repo / name).read_text(encoding='utf-8'), encoding='utf-8')
     wf_dir = tmp_path / '.github/workflows'
@@ -336,9 +352,9 @@ def test_runner_publisher_reuses_only_existing_images(tmp_path, force, error, ex
     else:
         assert result.returncode == 0, result.stderr
         assert output.read_text().strip() == expected
-    for step in ('uses: docker/setup-buildx-action@v3', 'name: Build image for verification',
+    for step in (r'uses: docker/setup-buildx-action@\w+ # v3', 'name: Build image for verification',
                  'name: Verify image offline before publishing', 'id: push', 'name: Record digest'):
-        assert f"      - {step}\n        if: steps.existing.outputs.build == 'true'" in workflow
+        assert re.search(rf"      - {step}\n        if: steps.existing.outputs.build == 'true'", workflow)
 
 
 def test_zone_sets_host_to_agent_certificate_address_and_restarts_only_on_change(monkeypatch):
