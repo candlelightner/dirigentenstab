@@ -29,7 +29,7 @@ def provider_usage(runs, now):
 
     def window(provider_id, name):
         return out.setdefault(provider_id, {}).setdefault(name, {
-            'requests': 0, 'errors': 0, 'latency': [], 'input': 0, 'output': 0, 'categories': Counter()})
+            'requests': 0, 'errors': 0, 'latency': [], 'input': 0, 'cached': 0, 'output': 0, 'categories': Counter()})
 
     for run in runs:
         for name, span in WINDOWS.items():
@@ -45,6 +45,7 @@ def provider_usage(runs, now):
                 stats['errors'] += bool(e.get('error'))
                 stats['latency'].append(e['duration'])
                 stats['input'] += e.get('input_tokens', 0)
+                stats['cached'] += e.get('cache_read_tokens', 0)
                 stats['output'] += e.get('output_tokens', 0)
     for windows in out.values():
         for stats in windows.values():
@@ -66,6 +67,8 @@ def usage_rows(stats):
         if s['requests']:
             line += (f" · {s['errors']} errors ({s['errors'] / s['requests']:.1%}) · latency {s['median']:.1f}s median / "
                      f"{s['p95']:.1f}s p95 · {s['input']:,} in / {s['output']:,} out")
+            if s['cached']:
+                line += f" · {s['cached']:,} in from cache"
         if s['categories']:
             line += ' · failed runs: ' + ', '.join(f'{c} {n}' for c, n in sorted(s['categories'].items()))
         rows.append(line)

@@ -3,9 +3,9 @@
 The optional two-network Compose overlay requires Docker Compose 2.33.1 or newer. It assigns the management network the higher gateway priority so CloudStack and guest traffic use the application's approved management address.
 
 Dirigentenstab connects to an existing OpenAI-compatible inference service. It does
-not install one inside the application image. In **Model providers**, select
-**Chat Completions**, enter the server's `/v1` base URL and API key, and run
-**Test provider**. Success requires the model to execute a nonce tool call and
+not install one inside the application image. In **Model providers**, choose the
+**llama.cpp** or **Ollama** preset (or **Chat Completions** by hand), enter the server's
+`/v1` base URL and API key, and run **Test tool calling**. Success requires the model to execute a nonce tool call and
 continue the conversation. Model discovery is optional; manual model IDs work.
 
 The following CPU-only example uses upstream

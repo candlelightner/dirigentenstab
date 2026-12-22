@@ -5,8 +5,10 @@ import json
 import math
 import time
 
+import httpx
 from nicegui import ui
 
+from .provider_check import PROTOCOLS, explain
 from .runtime import provider_models, test_provider
 from .diagnostics import diagnose
 from .gpu import describe_plan
@@ -16,6 +18,15 @@ from .service import SHELL_HOME_GIB
 from .web_mcp_export import keys_panel
 from .web_resources import ago
 from .web_sidebar import agent_label
+
+# Only a starting point for a new provider: protocol and address stay editable. The local ones name a container.
+PRESETS = {
+    'OpenAI': ('responses', 'https://api.openai.com/v1'),
+    'Claude': ('anthropic', 'https://api.anthropic.com/v1'),
+    'OpenRouter': ('chat', 'https://openrouter.ai/api/v1'),
+    'Ollama': ('chat', 'http://ollama:11434/v1'),
+    'llama.cpp': ('chat', 'http://inference:8080/v1'),
+}
 
 SHELL_SETUP_MESSAGE = ('Please set up the agent shell host for this hub using the agent-shell-host skill: '
                        'use an existing tagged VM if there is one, otherwise deploy a new one, and report when it is ready.')
@@ -457,9 +468,18 @@ def setup_admin_dialogs(ctx):
             existing = ui.select({'': 'New provider', **{key: p['name'] for key, p in providers.items()}},
                                  value='', label='Provider').classes('w-full')
             health_rows = ui.label('').classes('whitespace-pre-wrap text-xs text-stone-600').props('aria-label="Provider health"')
+
+            def apply_preset(event):
+                if event.value in PRESETS:
+                    protocol.set_value(PRESETS[event.value][0])
+                    base_url.set_value(PRESETS[event.value][1])
+            preset = ui.select([*PRESETS, 'Other'], value='Other', label='Preset (fills in protocol and address)',
+                               on_change=apply_preset).classes('w-full')
+            preset.bind_visibility_from(existing, 'value', backward=lambda value: not value)
+            ui.label('Replace the host name with the address of your own server.').classes(
+                'text-sm text-stone-600').bind_visibility_from(preset, 'value', backward=lambda value: value in {'Ollama', 'llama.cpp'})
             name = ui.input('Name').classes('w-full')
-            protocol = ui.select({'chat': 'OpenAI-compatible Chat Completions', 'responses': 'OpenAI Responses'},
-                                 value='chat', label='Protocol').classes('w-full')
+            protocol = ui.select(PROTOCOLS, value='chat', label='Protocol').classes('w-full')
             base_url = ui.input('Base URL (including /v1)').classes('w-full')
             key = ui.input('API key (blank keeps existing)', password=True, password_toggle_button=True).classes('w-full')
             model = ui.input('Default model / test model').classes('w-full')
@@ -497,6 +517,7 @@ def setup_admin_dialogs(ctx):
                 if generation != selection_generation or dialog.is_deleted:
                     return
                 provider = providers.get(event.value, {})
+                preset.set_value('Other')
                 name.set_value(provider.get('name', ''))
                 protocol.set_value(provider.get('protocol', 'chat'))
                 base_url.set_value(provider.get('base_url', ''))
@@ -554,7 +575,13 @@ def setup_admin_dialogs(ctx):
                 provider = await service.get_provider(await actor(), provider_id)
                 if dialog.is_deleted:
                     return
-                models = await provider_models(provider, service.store)
+                try:
+                    models = await provider_models(provider, service.store)
+                except (httpx.HTTPError, ValueError) as exc:
+                    if not dialog.is_deleted:
+                        test_status.set_text('No model list: ' + explain(exc, provider, service.store)
+                                             + ' You can also enter a model ID.')
+                    return
                 if dialog.is_deleted:
                     return
                 model_options.set_options(models)
