@@ -32,6 +32,8 @@ sudo systemctl start dirigentenstab-backup.service    # make the first backup no
 
 Run it from the checkout as its owner, like the other commands. Repeat it with another time, `--to` or `--keep` to change the schedule; what you leave out stays as it is. `schedule off` removes the schedule and leaves the archives.
 
+A network share that maps root to another user is refused, because the folder would not belong to root: write to a local folder and let the upload tool copy the archives to the share.
+
 **Time.** `01:00` means daily. For anything else, put a [systemd calendar expression](https://www.freedesktop.org/software/systemd/man/latest/systemd.time.html#Calendar%20Events) in quotes. `systemd-analyze calendar "..."` explains one. All times are the host's local time.
 
 ```sh
@@ -39,7 +41,7 @@ Run it from the checkout as its owner, like the other commands. Repeat it with a
 .venv/bin/dirigentenstab schedule hourly --keep 48
 ```
 
-A run missed while the server was off is made up after it starts. Runs never overlap: one that becomes due while the previous one is still working is left out.
+A run missed while the server was off is made up after it starts. Runs never overlap: one that becomes due while the previous one is still working is left out. If an `update`, `backup` or `restore` is running, a run waits for up to an hour; after that it fails, which only `journalctl -u dirigentenstab-backup` shows, until the backup is overdue.
 
 **Keep.** `--keep` is a number of archives, not days. Seven daily archives reach back a week, but seven archives every six hours less than two days. The command shows how far your choice reaches and how much space to plan: about `keep` times the size of one archive, plus one more archive and a second copy of the databases while a run is working.
 
@@ -81,7 +83,7 @@ You need an NFS, CIFS or CephFS share that every KVM host can mount, and the mat
    cmk list backupproviderofferings zoneid=<zone>      # shows the external ID
    cmk import backupoffering name=vm-backups description="VM backups" zoneid=<zone> externalid=<external ID> allowuserdrivenbackups=true
    ```
-4. **Optional: incremental backups.** Set `nas.backup.incremental.enabled` to `true` in the zone's settings. A full backup is then made every `nas.backup.full.every` backups. The setting is off by default, and may not exist in your version: it is in the latest documentation, not in that of 4.22.
+4. **Optional: incremental backups.** Set `nas.backup.incremental.enabled` to `true` in the zone's settings. A full backup is then made every `nas.backup.full.every` backups. The setting is off by default. It exists in 4.23.0.0, but is not in the documentation of 4.22.
 
    ```sh
    cmk update configuration name=nas.backup.incremental.enabled value=true zoneid=<zone>
@@ -110,6 +112,22 @@ Limits:
   # /etc/exports, where /mnt/backup is the mount point of the drive
   /mnt/backup/vm <host address>(rw,sync,no_subtree_check,no_root_squash,mp=/mnt/backup)
   ```
+
+What was tested, on 2026-12-22 with CloudStack 4.23.0.0 on one KVM host with local qcow2 storage, and an NFS share on a separate drive that the host exports to its own address with the options above:
+
+| Step | Tested |
+| --- | --- |
+| Steps 1 to 6 through the API, with one VM and a daily schedule | yes; the API was back about 70 seconds after the restart, and running VMs were not affected |
+| A first full backup of a running VM with a vGPU and two disks | yes: 107 GB in 19 minutes, the VM kept running, status `BackedUp`, and `qemu-img check` found no errors in either file |
+| An incremental backup | **no**, only that the setting can be turned on for the zone |
+| Restoring a VM from a backup | **no** |
+| CIFS and CephFS | **no** |
+
+**By chat.** The Global Admin agent has its own CloudStack root administrator account, so it can do the CloudStack part for you: settings, repository, offering, assigning VMs and schedules. For example:
+
+> Assign all running VMs that have no backup offering yet to the offering "vm-backups", and give each a daily backup at 02:00 Europe/Berlin that keeps 7 backups. Then list each VM with its schedule.
+
+It makes such calls directly, without a request for your approval, so say exactly what you want. It cannot do the steps on the host: preparing the folder, exporting the share, restarting the management server and setting up the upload tool. Its access to these calls was checked in the code; doing it by chat was **not tested**.
 
 ## 3. The upload: a complete example
 

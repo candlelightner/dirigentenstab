@@ -77,6 +77,8 @@ RequiresMountsFor={target}
 
 [Service]
 Type=oneshot
+# Also sets HOME, where the MySQL clients look for .my.cnf.
+User=root
 # A root-owned copy: the checkout belongs to a user, so root must not run anything from it unattended.
 StandardInput=file:{program}
 StandardOutput=journal
@@ -643,8 +645,11 @@ def scheduled():
         state = read_schedule()
         if not state:
             raise Problem('There is no schedule.')
-        lock(state['root'])
-        state = read_schedule() or state  # it may have been changed until then
+        lock(state['root'], wait=HOUR)  # the next run may be a week away
+        state = read_schedule()  # it may have been changed until then
+        if not state:
+            say('The schedule was removed.')
+            return 0
         # After a run longer than the interval, systemd at once makes up for the one that was due meanwhile.
         if 'TRIGGER_UNIT' in os.environ and state.get('ended'):
             due = next_runs(state['calendar'], state['ended'], 1)
@@ -652,6 +657,7 @@ def scheduled():
                 say('Skipped: this run was due while the previous one was still working.')
                 return 0
     except (Problem, OSError, ValueError) as exc:
+        # Only in the journal: without the lock, saving could undo a change of the schedule made at the same time.
         say(f'FAILED: {exc}')
         return 1
     folder, started = Path(state['target']), time.time()
@@ -867,13 +873,16 @@ def recovery(journal):
             f"again: it finishes the update or returns to {journal['from_image']}.{backup}")
 
 
-def lock(root=None):
+def lock(root=None, wait=0):
     """Held on the checkout directory until this process ends, so nothing is left behind to clean up."""
-    handle = os.open(root or ROOT, os.O_RDONLY)
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise Problem('Another update, backup or restore is running.') from None
+    handle, deadline = os.open(root or ROOT, os.O_RDONLY), time.monotonic() + wait
+    while True:
+        try:
+            return fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise Problem('Another update, backup or restore is running.') from None
+        time.sleep(5)
 
 
 def require_owner():
@@ -948,9 +957,13 @@ def refresh_host_tools(journal):
         run('env', 'PYTHONDONTWRITEBYTECODE=1', 'python3', ROOT / 'scripts/install_platform_watchdog.py',
             sudo=True, show=True)
     if schedule_installed() and schedule_outdated():
-        say('Updating the scheduled backup ...')
         # The checkout's own version of the step: it knows what belongs to that release.
-        as_root(install_schedule, code=(ROOT / 'dirigentenstab/maintenance.py').read_text(), root=str(ROOT))
+        code = (ROOT / 'dirigentenstab/maintenance.py').read_text()
+        if f'def {install_schedule.__name__}(' in code:
+            say('Updating the scheduled backup ...')
+            as_root(install_schedule, code=code, root=str(ROOT))
+        else:
+            say('This release has no scheduled backup. The installed one stays as it is and goes on.')
 
 
 def stop_writers():

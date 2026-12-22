@@ -1,5 +1,6 @@
 """Host maintenance commands against a real git checkout and database, with Docker, systemd and pip simulated."""
 import datetime
+import fcntl
 import io
 import json
 import os
@@ -772,6 +773,7 @@ def test_schedule_is_installed_changed_shown_and_removed(host, call, folder, due
     assert f'RequiresMountsFor={folder}\n' in service.read_text()
     # The unattended run executes the root-owned copy and nothing from the checkout.
     assert f'StandardInput=file:{program}\n' in service.read_text() and str(host.root) not in service.read_text()
+    assert '\nUser=root\n' in service.read_text()  # or there is no HOME, and mysqldump misses root's .my.cnf
     assert program.read_text() == maintenance.SOURCE and program.stat().st_mode & 0o777 == 0o644
     assert host.owners['.dirigentenstab-backup.py.new'] == host.owners['.dirigentenstab-backup.service.new'] == 0
     assert (host.base / 'state/backup-schedule.json').stat().st_mode & 0o777 == 0o600
@@ -952,12 +954,17 @@ def test_cloudstack_with_a_remote_database_is_left_out(host, call, folder, due, 
 
 def test_a_run_never_starts_beside_another_or_makes_up_for_one_due_meanwhile(host, call, folder, due, monkeypatch):
     call('schedule', 'hourly', '--to', folder)
-    maintenance.lock()
+    clock = [0]
     with monkeypatch.context() as patch:
         patch.setattr(sys, 'argv', ['-', 'scheduled', '{}'])
-        assert maintenance.root_main() == 1
-    release_lock()
-    assert not made(folder)
+        patch.setattr(maintenance.time, 'monotonic', lambda: clock[0])
+        patch.setattr(maintenance.time, 'sleep', lambda seconds: clock.append(clock.pop() + seconds))
+        maintenance.lock()
+        with pytest.raises(maintenance.Problem, match='is running'):
+            maintenance.lock()  # the interactive commands do not wait
+        assert clock == [0] and maintenance.root_main() == 1
+        assert clock == [3600] and not made(folder) and 'error' not in state(host)
+        release_lock()
     # systemd (before 257) starts the unit again as soon as a run that took longer than the interval has ended.
     now = 1_800_000_000 // 3600 * 3600 + 600
     monkeypatch.setattr(maintenance.time, 'time', lambda: now)
@@ -1004,6 +1011,36 @@ def test_doctor_shows_the_scheduled_backup(host, call, network, folder, due, mon
     code, output = call('doctor')
     assert code == 1 and 'fail  Scheduled backup: overdue, last good one' in output, output
     assert 'the backup is overdue' in call('schedule')[1]
+
+
+def test_a_scheduled_run_waits_for_another_command(host, call, folder, due, monkeypatch):
+    call('schedule', '01:00', '--to', folder)
+
+    def other():
+        handle = os.open(host.root, os.O_RDONLY)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        return handle
+    handle = other()
+    monkeypatch.setattr(maintenance.time, 'sleep', lambda seconds: os.close(handle))
+    assert due()[0] == 0 and len(made(folder)) == 1
+    handle = other()
+
+    def removed(seconds):
+        (host.base / 'state/backup-schedule.json').unlink()
+        os.close(handle)
+    monkeypatch.setattr(maintenance.time, 'sleep', removed)
+    code, output = due()
+    assert code == 0 and 'was removed' in output and len(made(folder)) == 1
+    assert not (host.base / 'state/backup-schedule.json').exists()
+
+
+def test_a_release_without_schedules_leaves_the_installed_one(host, call, folder, capsys):
+    """`update` can go to an older one when IMAGE is not a release, and a rollback when the checkout was pulled."""
+    call('schedule', '01:00', '--to', folder)
+    (host.root / 'dirigentenstab/maintenance.py').write_text('# release 0.1.44\n')
+    maintenance.refresh_host_tools({'action': 'update'})
+    assert 'has no scheduled backup' in capsys.readouterr().out and 'dirigentenstab-backup.timer' in host.active
+    assert (host.base / 'libexec/dirigentenstab-backup.py').read_text() == maintenance.SOURCE
 
 
 def test_update_brings_the_installed_copy_to_the_release(host, call, folder):

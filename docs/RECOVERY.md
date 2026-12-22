@@ -4,7 +4,7 @@ Keep the SQLite database and its encryption master key in **independent backups*
 
 ## Application backup and restore
 
-Run these on the host from the installation's checkout, as its owner and without sudo; they ask for sudo for the single steps that need it. Only one update, backup or restore can run at a time.
+Run these on the host from the installation's checkout, as its owner and without sudo; they ask for sudo for the single steps that need it. Only one update, backup or restore can run at a time; a scheduled backup waits up to an hour for its turn.
 
 ```sh
 .venv/bin/dirigentenstab backup            # to /var/lib/dirigentenstab/backups, readable by root only
@@ -50,7 +50,7 @@ mkdir -p .work && git show v0.1.43:dirigentenstab/maintenance.py > .work/mainten
 
 ### Going back later
 
-To leave a release that has already been used, set `IMAGE` in `.env` to the previous release and restore the backup made before the update; this sets aside everything written since. Then run `git reset --keep v<previous>` and, if installed, refresh the GPU helper with `sudo .venv/bin/python scripts/install_gpu_helper.py --auto`. A release that does not know the database's schema refuses to open it (releases up to 0.1.42 do not check).
+To leave a release that has already been used, set `IMAGE` in `.env` to the previous release and restore the backup made before the update; this sets aside everything written since. Then run `git reset --keep v<previous>` and, if installed, refresh the GPU helper with `sudo .venv/bin/python scripts/install_gpu_helper.py --auto`. A release that does not know the database's schema refuses to open it (releases up to 0.1.42 do not check). An installed [backup schedule](BACKUP.md) keeps running on a release that does not have this command.
 
 ### Updating by hand
 
