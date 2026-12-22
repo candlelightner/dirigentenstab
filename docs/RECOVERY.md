@@ -1,6 +1,6 @@
 # Recovery and migration
 
-Keep the SQLite database and its encryption master key in **independent backups**. Losing the key makes encrypted credentials and conversations unrecoverable. Store a protected copy of `.env`, the TLS key/certificate, and root-private native installation state separately from public source code. Use your normal encrypted backup system; never commit these files.
+Keep the SQLite database and its encryption master key in **independent backups**. Losing the key makes encrypted credentials and conversations unrecoverable. Store a protected copy of `.env`, the TLS key/certificate, and root-private native installation state separately from public source code. Use your normal encrypted backup system; never commit these files. [BACKUP.md](BACKUP.md) describes regular backups of the app, CloudStack and the VM disks, their upload, and restoring to an empty server.
 
 ## Application backup and restore
 
@@ -9,13 +9,14 @@ Run these on the host from the installation's checkout, as its owner and without
 ```sh
 .venv/bin/dirigentenstab backup            # to /var/lib/dirigentenstab/backups, readable by root only
 .venv/bin/dirigentenstab backup /media/usb # to a file or existing folder of your choice, owned by you
+.venv/bin/dirigentenstab schedule 01:00 --to /mnt/backup/dirigentenstab   # regularly; see BACKUP.md
 .venv/bin/dirigentenstab restore FILE
 .venv/bin/dirigentenstab doctor            # read-only checks; --no-sudo skips those that need root
 ```
 
 If the virtual environment is broken, use `python3 -m dirigentenstab.maintenance` instead of `.venv/bin/dirigentenstab`; `restore` then needs Ubuntu's `python3-cryptography`.
 
-**`backup`** writes one archive (mode 0600) while the app keeps running: a consistent, checked copy of the database, `.env`, the master key, the TLS certificate and key, and from the data volume `guest-assets` (binaries you approved for guests) and `transfers` (files agents fetched from guests). It prints the size of both folders; `--no-files` leaves them out. Links in them are skipped. **The archive contains the master key: whoever has it can read every stored credential and conversation.** Encrypt it before it leaves the host, and keep a copy elsewhere. Archives are never deleted automatically; `doctor` shows how many there are and their size. The archive does not contain CloudStack's databases, guest disks, `/var/lib/dirigentenstab/setup` or the GPU controller's state (see below).
+**`backup`** writes one archive (mode 0600) while the app keeps running: a consistent, checked copy of the database, `.env`, the master key, the TLS certificate and key, and from the data volume `guest-assets` (binaries you approved for guests) and `transfers` (files agents fetched from guests). It prints the size of both folders; `--no-files` leaves them out. Links in them are skipped. **The archive contains the master key: whoever has it can read every stored credential and conversation.** Encrypt it before it leaves the host, and keep a copy elsewhere. These archives are never deleted automatically; `doctor` shows how many there are and their size. The archive does not contain CloudStack's databases, guest disks, `/var/lib/dirigentenstab/setup` or the GPU controller's state (see below). [`schedule`](BACKUP.md) does the same at set times, adds CloudStack's databases and settings, and keeps a limited number of archives; `restore` accepts those too and takes only the app's part from them.
 
 **`restore`** first checks the whole archive in a private folder: only the expected files and no links or outside paths, an intact database, a master key that opens it, a matching TLS pair, and a schema the installed release knows. Then it asks for confirmation, stops the app, replaces the current state, starts the app and checks its health. The installed release stays: only `IMAGE` is kept from the current `.env`, everything else comes from the backup. After restoring on another host, check the addresses and paths in `.env`. Everything written after the backup is gone from the running app, and unfinished conversations continue from their state in the backup, so check what their agents did since then.
 
@@ -31,7 +32,7 @@ The master key is never in the Docker image or the database. Do not generate a r
 .venv/bin/dirigentenstab update            # latest published release, or: update 0.1.43
 ```
 
-It checks first and changes nothing if a check fails: a clean checkout on `main`, free disk space, an intact database, no unfinished GPU operation, a healthy app (`--allow-unhealthy` skips only this) and the image download. Then it stops the app, writes a backup without the two folders, moves the checkout to the release's tag, sets only `IMAGE` in `.env`, starts the app and waits up to three minutes for `/healthz` through `PUBLIC_ORIGIN`. Only when that succeeds does it bring the virtual environment, an installed GPU helper and an installed, changed platform watchdog to the same release.
+It checks first and changes nothing if a check fails: a clean checkout on `main`, free disk space, an intact database, no unfinished GPU operation, a healthy app (`--allow-unhealthy` skips only this) and the image download. Then it stops the app, writes a backup without the two folders, moves the checkout to the release's tag, sets only `IMAGE` in `.env`, starts the app and waits up to three minutes for `/healthz` through `PUBLIC_ORIGIN`. Only when that succeeds does it bring the virtual environment, an installed GPU helper, an installed, changed platform watchdog and the program of an installed backup schedule to the same release.
 
 If the new release is not healthy, `update` returns to the previous image and checkout, and restores the database only if the new release had migrated it. The replaced database is kept as described above. The command then checks the previous release and exits with code 1.
 
@@ -58,7 +59,7 @@ Migrations run transactionally from numbered SQL files. Before applying one to a
 1. Check that no GPU operation is unfinished, back up `.env`, the database and the secrets, and note the current `IMAGE`.
 2. `git pull --ff-only`, `docker pull` the release image, set only `IMAGE`, then `docker compose up -d app`.
 3. Check `/healthz` through `PUBLIC_ORIGIN`.
-4. Only then refresh the GPU helper and the watchdog with their installers, if installed. The helper opens the same database: a newer one would migrate it under the old app, an older one refuses a newer schema.
+4. Only then refresh the GPU helper and the watchdog with their installers, if installed, and repeat `dirigentenstab schedule` with its time if `doctor` says that the scheduled backup is not the checkout's version. The helper opens the same database: a newer one would migrate it under the old app, an older one refuses a newer schema.
 
 To go back over a migration by hand, which discards everything written after the upgrade:
 
@@ -167,6 +168,7 @@ A safe cutover must inventory each workload's root disk **and every attached cus
 
 - **Host resources**: `MemAvailable` and swap from `/proc/meminfo`, and free space of the VM storage (`local.storage.path` from `agent.properties`, else `/var/lib/libvirt/images`), database (`/var/lib/mysql`) and Docker (`data-root`, else `/var/lib/docker`) file systems; folders on one file system are reported together.
 - **GPU operations**: every operation in the GPU controller's journal (`/var/lib/dirigentenstab/gpu-control.db`, opened read-only) that has been `preparing`, `dispatching` or `reconciliation` for more than an hour, for example `GPU operation open for 35 d: start of a VM. It blocks new GPU work and updates. Resources → GPUs → Reconcile.` It sets `healthy` to false, so the owner banner and `doctor` show it. VMs and agents are not named, because every agent can read this status. Without a journal nothing is reported; a locked or damaged one is only noted in the watchdog's own log.
+- **Scheduled backup**: when a [schedule](BACKUP.md) is installed and two runs in a row have brought no good backup (at least six hours), the issue `Scheduled backup overdue: ...` sets `healthy` to false. Every run stores in `/var/lib/dirigentenstab/backup-schedule.json` until when the next good one is due. The message names neither the folder nor the cause, because every agent can read this status; `dirigentenstab schedule` shows both. Without a schedule nothing is reported.
 
 **Low resources** are only reported, never acted on: the watchdog kills, stops and frees nothing. A value past its limit is listed first in `issues`, sets `healthy` to false (so the owner banner and `doctor` show it), and for memory makes the hub refuse new VM deployments, starts and scale-ups that would not fit.
 
@@ -200,7 +202,7 @@ After changing a limit, run the installer below again; it takes effect at the ne
  "actions": [{"at": 1767225180.0, "action": "restart-cloudstack-agent", "result": "restarted"}]}
 ```
 
-`secondary_nfs` is `{"nfsd_threads": <configured>, "blocked": <nfsd threads in D state>, "stuck": <bool>}`. `healthy` is false whenever `issues` names a host, API, system-VM, stale-JVM, stuck-NFS, low-resource or open GPU operation problem; capacity issues alone do not flip it. `since` is when the watchdog first saw that host status. A stale `updated` (older than a few minutes) means the watchdog itself is not running. If the database cannot be read, `issues` says so and no remediation is attempted.
+`secondary_nfs` is `{"nfsd_threads": <configured>, "blocked": <nfsd threads in D state>, "stuck": <bool>}`. `healthy` is false whenever `issues` names a host, API, system-VM, stale-JVM, stuck-NFS, low-resource, open GPU operation or overdue backup problem; capacity issues alone do not flip it. `since` is when the watchdog first saw that host status. A stale `updated` (older than a few minutes) means the watchdog itself is not running. If the database cannot be read, `issues` says so and no remediation is attempted.
 
 ## Template or snapshot copy hangs on secondary storage
 

@@ -794,11 +794,20 @@ guest licensing service, or development-workload orchestration to V1.
   supported installation outcomes without treating every current implementation
   mechanism as a permanent requirement.
 - The operator maintains an installation from its checkout on the host with
-  `dirigentenstab update`, `backup`, `restore` and `doctor`; without a command
+  `dirigentenstab update`, `backup`, `schedule`, `restore` and `doctor`; without a command
   `dirigentenstab` runs the application. `update` installs a published release and
   returns to the previous image, and to the previous database if it was migrated,
   when the new release is not healthy. No command discards a database without
   keeping it aside, and an interrupted one can be continued.
+- `dirigentenstab schedule` installs a systemd timer that writes one complete,
+  checked archive per run into a folder and keeps a chosen number of them. When
+  CloudStack's databases are on this host, the archive also has them and
+  `/etc/cloudstack`; `restore` takes only the app's part. Root runs an installed,
+  root-owned copy of the program, never the checkout. A run refuses a folder whose
+  drive is not mounted, stops before filling the disk, and deletes only the
+  schedule's own older archives, only after a new one is complete. Uploading is
+  left to a tool of the operator's choice and VM disks to CloudStack's own backups
+  (`docs/BACKUP.md`); the app has no function for either.
 - Retain the current stack unless an agreed requirement cannot reasonably be met
   with it. Do not add frameworks, service layers, or general-purpose orchestration
   abstractions just to implement this specification.
@@ -848,6 +857,10 @@ guest licensing service, or development-workload orchestration to V1.
   the owner banner shows it): its age, the kind of action and the way to Reconcile, but no
   VM or agent names, because every agent can read the status. A missing, locked or damaged
   journal changes nothing else in the status.
+- If a backup schedule is installed and two runs in a row have brought no good backup
+  (at least six hours), the watchdog lists it in `issues`, without folder or cause, and
+  makes the status unhealthy, so the banner and `doctor` show it. Without a schedule
+  there is only a hint in `doctor`.
 - The watchdog also flags `cloudstack-agent`/`cloudstack-management` whose JVM runs
   JDK files deleted by an upgrade (unhealthy; they cannot spawn processes, which
   CloudStack reports as insufficient capacity) and restarts them, only while no
