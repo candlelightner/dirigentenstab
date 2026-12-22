@@ -1031,3 +1031,46 @@ async def test_reconcile_accepts_proven_recover_vm_states_or_job_complete(contro
     resumed = await controller.dispatch({'action': 'reconcile', 'session': 'human-session', 'operation_id': identifier}, 10001)
     assert resumed['recovered'] is True
     assert controller.journal.rows('SELECT phase FROM operations WHERE id=?', (identifier,))[0]['phase'] == 'completed'
+
+
+def switch_to_24q():
+    return request('big', serviceofferingid='o24')
+
+
+async def three_free_8q(controller):
+    await controller.dispatch(request('first'), 10001)
+    vm_id = next(iter(controller.cloud.vms))
+    controller.cloud.detach[MAIN] = True
+    await controller.dispatch(request('stop', 'stopVirtualMachine', id=vm_id), 10001)
+
+
+@pytest.mark.parametrize('appears_late', [False, True])
+async def test_pending_job_leaves_gpu_pool_unchanged_and_does_not_block_later_work(controller, monkeypatch, appears_late):
+    from dirigentenstab import gpu_control
+    monkeypatch.setattr(gpu_control, 'JOB_WAIT', 0)
+    await three_free_8q(controller)
+    native, host = controller.cloud, controller.host
+    original = native.raw
+
+    async def raw(command, params=None):
+        if command == 'manageGpuDevice':
+            native.calls.append((command, dict(params)))
+            native.devices[params['ids']]['managedstate'] = 'Managed'
+            return {'success': True}
+        result = await original(command, params)
+        if command == 'unmanageGpuDevice' and appears_late:
+            native.pending = True  # An unrelated job appears between the check and the change.
+        return result
+
+    monkeypatch.setattr(native, 'raw', raw)
+    native.pending = not appears_late
+    before, calls = host.devices(), list(host.calls)
+    with pytest.raises(PermissionError, match='pending jobs'):
+        await controller.dispatch(switch_to_24q(), 10001)
+    assert host.devices() == before and host.calls == calls
+    assert all(device['managedstate'] == 'Managed' for device in native.devices.values())
+    assert any(command == 'unmanageGpuDevice' for command, _ in native.calls) == appears_late
+    assert not controller.journal.rows("SELECT id FROM operations WHERE phase IN ('preparing','dispatching','reconciliation')")
+    monkeypatch.setattr(native, 'raw', original)
+    native.pending = False
+    await controller.dispatch(request('later', serviceofferingid='o24'), 10001)
