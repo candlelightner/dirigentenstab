@@ -558,7 +558,8 @@ current compaction settings.
   host's managed key and runs fixed `sudo -n docker` commands (never a host shell for the human):
   it ensures container `ws-<agent id>` from image `dirigentenstab-shell:latest` on the
   `dirigentenstab-shells` network (no docker socket, host mounts, privileges or capabilities;
-  home on volume `ws-home-<agent id>`), and execs `bash -l` as user `dev`. The container's
+  home on volume `ws-home-<agent id>`), and execs one fixed command as user `dev` that attaches to the
+  container's lasting terminal session (see Lasting agent terminals). The container's
   environment file (root-only, written over SSH stdin) carries a per-agent export key labelled `shell`
   (minted on first use, revocable like other keys; after revocation the next open mints a new key
   and recreates the container) and the MCP URL, which a login script registers with Claude Code,
@@ -583,7 +584,13 @@ current compaction settings.
   `NAME=value` (names that collide with `DIRIGENTENSTAB_*`, `PATH`, `HOME`, `LD_*`, `LC_*` and similar, and
   values with newlines, are skipped and reported in the terminal status). The container is recreated when the
   set of granted names or a secret's update time changes (label `dirigentenstab.config`, a SHA-256 over names,
-  update times, the sharing flag and the home size; never values). The owner stores the long-lived token of
+  update times, the sharing flag and the home size; never values). Because a lasting session keeps its environment
+  for days, a withdrawal does not wait for the next open: every 30 s the hub checks, over the tunnel's SSH connection,
+  what each of its containers still holds (label `dirigentenstab.grants`, one hash per granted secret version, and
+  `logins`), and removes a container that holds a secret that was since revoked, deleted or replaced, or the shared
+  logins after sharing was turned off. Its session ends, open views say so, and the next open creates a fresh container
+  (the home stays). New grants wait for the next open. An agent whose ancestry cannot be verified right now (CloudStack
+  unreachable) is checked again at the next pass; a hub that is down checks when it is back. The owner stores the long-lived token of
   `claude setup-token` as `CLAUDE_CODE_OAUTH_TOKEN`; `GH_TOKEN`, `GEMINI_API_KEY` and `OPENAI_API_KEY` work the same way. (2) File logins.
   Docker volume `ws-logins` is mounted at `~/.logins` in every agent container (Platform settings -> Share
   harness logins across agents, default on; off = no mount). The login script symlinks only credential files
@@ -599,6 +606,29 @@ current compaction settings.
   formatted owned by the remapped uid 1000. On touch or narrow screens a key
   bar (Esc, Tab, Ctrl and Alt that arm for one key on a tap and lock on a double tap until tapped again, arrows, `| ~ / -`) sits above every SSH terminal; modifiers
   are applied by the server to typed characters and key-bar keys (double tap = within 400 ms, measured server-side).
+- Lasting agent terminals: each agent container runs at most one zellij session (pinned official static build,
+  verified by SHA-256 in the image; VM SSH terminals are untouched and stay a plain SSH shell). Opening the Terminal view
+  attaches to it or creates it; closing the tab, losing a connection or restarting the hub only detaches, so programs
+  keep running. It ends when its shell exits (`exit`; the next open starts a new one), when the container is recreated
+  (changed or rebuilt image, changed grants, login sharing or home size, a new shell key or tunnel URL; on the next open,
+  with a notice, or at once for a withdrawal, see above), or when the container or shell host restarts. The hub never
+  stops idle containers. Nothing is serialized or resurrected. zellij only holds the session: locked mode with every key
+  binding removed, no frames, bars or tips, and the programs inside get the keys they would get without it (a lone
+  `Alt+P`, `Alt+_` or `Alt+Esc` is delivered after about a second, because they also start escape sequences).
+  There is one view at a time: opening the terminal in another tab or on another device takes over (earlier clients are
+  detached, so a forgotten phone does not shrink the desktop); the old view says it was opened elsewhere, offers
+  **Reconnect**, drops `view=terminal` from its URL and never takes the session back on its own. Neither does an
+  automatic reconnect or a page reload (a sleeping phone waking up, a restarted hub): while another view is attached they
+  show the same notice. The toggle, **Reconnect**, and following a `?view=terminal` link take over.
+  The mouse wheel and touch swipes scroll zellij's 10000-line scrollback; releasing a drag selection copies it to the
+  clipboard (zellij sends OSC 52, honoured only in agent terminals and only right after a key or pointer action; a
+  program inside can use the same way to copy), and Shift+drag selects with the browser terminal instead. An image from
+  before this feature opens a plain login shell with a one-line hint to rebuild the image (**Re-run setup with <Main
+  Agent>** rebuilds it; each agent gets the new image on its next open).
+- Both terminal kinds (agent and VM SSH): when the connection drops (not when the remote shell exits or the user
+  disconnects) the view reconnects by itself after 1, 2, 4, 8, 16 and then 30 s (8 attempts), and **Reconnect** works at
+  any time; for a VM each reconnect is a new shell. A text-size control sets the terminal font size, remembered in the
+  browser.
 - Images can be pasted (an image file in the clipboard, intercepted only then), dropped or picked with an
   **Upload image** button in the SSH terminal of an agent shell or a VM (not the CloudStack console or Files). The browser
   downscales and uploads over HTTP exactly as in chat and the hub applies the same validation. The hub writes the

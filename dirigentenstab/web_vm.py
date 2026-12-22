@@ -16,6 +16,74 @@ KEYS = (('Esc', 'Escape', '\x1b'), ('Tab', 'Tab', '\t'), ('Ctrl', 'Control', Non
         ('←', 'Left arrow', 'D'), ('↑', 'Up arrow', 'A'), ('↓', 'Down arrow', 'B'), ('→', 'Right arrow', 'C'),
         ('|', 'Pipe', '|'), ('~', 'Tilde', '~'), ('/', 'Slash', '/'), ('-', 'Dash', '-'))
 ARROWS = frozenset('←↑↓→')
+RECONNECT_DELAYS = (1, 2, 4, 8, 16, 30, 30, 30)  # seconds, after a dropped connection
+# What xterm.js sends on its own (mouse, focus, answers to queries): never the key an armed Ctrl or Alt waits for.
+TERMINAL_REPORTS = ('\x1b[<', '\x1b[?', '\x1b[>', '\x1b[I', '\x1b[O', '\x1bP', '\x1b]')
+MOUSE_OFF = '\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l'
+ENDED = {'elsewhere': 'This terminal was opened elsewhere.',
+         'withdrawn': 'A secret or shared login was withdrawn, so the session was ended.'}
+
+# Browser side of both terminal kinds: the per-browser text size. Only for agent terminals (data-ds-agent): copying the
+# lasting session's selection and scrolling it by touch.
+TERMINAL_JS = """<script>(() => {
+    const KEY = 'dirigentenstab.terminal_font_size';
+    const isAgent = el => !!el.$el.closest('[data-ds-agent]');
+    function prepare(el) {
+        const term = el.terminal;
+        let used = 0, y = null;
+        for (const type of ['pointerup', 'keydown']) el.$el.addEventListener(type, () => used = Date.now(), true);
+        // zellij copies a selection with OSC 52, which xterm.js ignores.
+        term.parser.registerOscHandler(52, data => {
+            if (!isAgent(el)) return false;
+            const encoded = data.slice(data.indexOf(';') + 1);
+            if (encoded === '?' || Date.now() - used > 5000) return true;  // never answer a read, no unprompted writes
+            const failed = () => Quasar.Notify.create('Could not copy: hold Shift while selecting, then copy.');
+            try {
+                const text = new TextDecoder().decode(Uint8Array.from(atob(encoded), c => c.charCodeAt(0)));
+                navigator.clipboard.writeText(text).catch(failed);
+            } catch (_) { failed(); }
+            return true;
+        });
+        // zellij holds the scrollback, so a swipe has to reach it as mouse wheel steps.
+        const swipe = e => {
+            if (y === null || e.touches.length !== 1 || !isAgent(el) || term.modes.mouseTrackingMode === 'none') return;
+            const screen = term.element.querySelector('.xterm-screen');
+            const step = 3 * screen.clientHeight / term.rows;  // zellij scrolls three lines per wheel step
+            const touch = e.touches[0];
+            for (let n = Math.trunc((touch.clientY - y) / step); n; n -= Math.sign(n)) {
+                y += Math.sign(n) * step;
+                screen.dispatchEvent(new WheelEvent('wheel', {deltaY: -Math.sign(n) * step, clientX: touch.clientX,
+                                                              clientY: touch.clientY, bubbles: true, cancelable: true}));
+            }
+            e.preventDefault();
+            e.stopPropagation();
+        };
+        el.$el.addEventListener('touchstart', e => {
+            y = e.touches.length === 1 ? e.touches[0].clientY : null;
+            // Listen on the touched node itself: a redraw detaches it, and its events then no longer bubble.
+            const node = e.target;
+            node.addEventListener('touchmove', swipe, {passive: false});
+            for (const type of ['touchend', 'touchcancel'])
+                node.addEventListener(type, () => node.removeEventListener('touchmove', swipe), {once: true});
+        }, {capture: true, passive: true});
+    }
+    const resize = (el, size) => { if (size !== el.terminal.options.fontSize) { el.terminal.options.fontSize = size; el.fit(); } };
+    window.dsTerminal = {
+        setup(id) {
+            const el = getElement(id);
+            if (!el?.terminal) return;
+            if (!el.dsReady) { el.dsReady = true; prepare(el); }
+            let size = 0;
+            try { size = Number(localStorage.getItem(KEY)); } catch (_) {}
+            if (size) resize(el, size);
+        },
+        zoom(id, step) {
+            const el = getElement(id), size = Math.min(32, Math.max(8, el.terminal.options.fontSize + step));
+            try { localStorage.setItem(KEY, size); } catch (_) {}
+            resize(el, size);
+        },
+    };
+})();</script>"""
 
 
 def modified(data, ctrl, alt):
@@ -73,13 +141,24 @@ class Mods:
 
 
 class TerminalSession:
-    def __init__(self, user_id, vm_id, conn, chan, term):
+    def __init__(self, user_id, vm_id, conn, chan, term, agent=False, on_end=None):
         self.user_id = user_id
         self.vm_id = vm_id
         self.conn = conn
         self.chan = chan
         self.term = term
+        self.agent, self.on_end = agent, on_end  # an agent terminal's vm_id is the agent id
         self._closed = False
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def end(self, reason):
+        """Close because of something that happened outside this browser tab, and tell it (see ENDED)."""
+        self.close()
+        if self.on_end:
+            self.on_end(reason)
 
     def close(self):
         if self._closed:
@@ -98,6 +177,8 @@ class TerminalSession:
 
 
 class XtermSSHSession(asyncssh.SSHClientSession):
+    exited = False  # the remote program ended; a channel that closes without this lost its connection
+
     def __init__(self, term, on_disconnect):
         self.term = term
         self.chan = None
@@ -108,6 +189,12 @@ class XtermSSHSession(asyncssh.SSHClientSession):
 
     def data_received(self, data, datatype):
         self.term.write(data)
+
+    def exit_status_received(self, status):
+        self.exited = True
+
+    def exit_signal_received(self, signal, core_dumped, msg, lang):
+        self.exited = True
 
     def connection_lost(self, exc):
         self.on_disconnect(str(exc) if exc else None)
@@ -126,6 +213,10 @@ def build_vm_view(ctx):
                 ctx.console_status = ui.label('').classes('text-xs text-stone-600 truncate').mark('console_status').props('role=status')
                 ctx.console_status.set_visibility(False)
             with ui.row().classes('items-center gap-1 no-wrap'):
+                with ui.button(icon='format_size').props('flat round dense aria-label="Terminal text size"').mark('terminal_font') as ctx.font_btn:
+                    with ui.menu(), ui.row().classes('items-center gap-1 px-2 no-wrap'):
+                        ctx.font_smaller = ui.button(icon='remove').props('flat round dense aria-label="Smaller terminal text"')
+                        ctx.font_larger = ui.button(icon='add').props('flat round dense aria-label="Larger terminal text"')
                 ctx.upload_image_btn = ui.button(icon='image').props('flat round dense aria-label="Upload image"').mark('terminal_upload_image')
                 ctx.popout_btn = ui.button(icon='open_in_new', on_click=lambda: protect(ctx.popout_console)).props(
                     'flat round dense aria-label="Open console in new tab"').mark('console_popout')
@@ -135,6 +226,10 @@ def build_vm_view(ctx):
                 ui.button(icon='close', on_click=lambda: protect(ctx.close_terminal_view)).props('flat round dense aria-label="Close terminal"').mark('terminal_close')
         ctx.terminal_error = ui.label('').classes('text-xs text-red-600 whitespace-normal break-words').props('role=alert').mark('terminal_error')
         ctx.terminal_error.set_visibility(False)
+        with ui.row().classes('w-full items-center gap-2 no-wrap') as ctx.terminal_ended:
+            ctx.terminal_ended_text = ui.label('').classes('text-sm flex-1 min-w-0').mark('terminal_ended')
+            ui.button('Reconnect', on_click=lambda: protect(ctx.reconnect_terminal)).props('outline dense no-caps').mark('terminal_take_back')
+        ctx.terminal_ended.set_visibility(False)
         with ui.row().classes('key-bar w-full items-center gap-1 no-wrap') as ctx.key_bar:
             ctx.key_buttons = {}
             for label, name, _ in KEYS:
@@ -151,6 +246,9 @@ def build_vm_view(ctx):
         with ui.element('div').classes('terminal-container w-full flex-1 min-h-0 min-w-0 bg-black rounded overflow-hidden').props(
                 f'data-ds-upload={ctx.terminal_image_upload.id}').mark('terminal_container') as ctx.terminal_container:
             ctx.term = ui.xterm(options={'cursorBlink': True, 'theme': {'background': '#000000'}}).classes('w-full h-full').mark('xterm')
+        ui.add_body_html(TERMINAL_JS)
+        for button, step in ((ctx.font_smaller, -1), (ctx.font_larger, 1)):
+            button.on('click', js_handler=f'() => dsTerminal.zoom({ctx.term.id}, {step})')
         ctx.console_frame = ui.element('iframe').classes('console-frame bg-black rounded').props(
             'title="VM console" src="about:blank" allow="clipboard-read; clipboard-write"').mark('console_frame')
         ctx.console_frame.set_visibility(False)
@@ -188,6 +286,8 @@ def setup_vm(ctx):
     active_session = None
     ssh_request = 0
     files_conn = files_sftp = None
+    retry_timer = None
+    dropped = None  # the terminal that was open when the browser lost the hub
     ctx.files_dir = '.'
     mods = Mods()
 
@@ -205,9 +305,12 @@ def setup_vm(ctx):
                 show_mod(label)
 
     def close_active_terminal():
-        nonlocal active_session, ssh_request, files_conn, files_sftp
+        nonlocal active_session, ssh_request, files_conn, files_sftp, retry_timer
         ssh_request += 1
         reset_mods()
+        if retry_timer:
+            retry_timer.cancel()
+            retry_timer = None
         if files_conn:
             files_conn.close()
             files_conn = files_sftp = None
@@ -218,27 +321,85 @@ def setup_vm(ctx):
             active_session = None
     ctx.close_active_terminal = close_active_terminal
 
-    client.on_disconnect(ctx.close_active_terminal)
-
     def terminal_target():
         return state.get('terminal_agent') or state.get('current_vm')
 
-    async def connect_vm(vm_id, vm_name=None):
+    def open_elsewhere(agent_id):
+        return any(s.agent and s.vm_id == agent_id and not (s.chan and s.chan.is_closing())
+                   for s in service._terminal_sessions.values())
+
+    def show_ended(reason):
+        ctx.term.write(MOUSE_OFF)
+        ctx.terminal_status.set_text('Opened elsewhere' if reason == 'elsewhere' else 'Session ended')
+        ctx.terminal_ended_text.set_text(ENDED[reason])
+        ctx.terminal_ended.set_visibility(True)
+        ctx.disconnect_btn.disable()
+        ctx.reconnect_btn.enable()
+        # A later reload of this tab must not take the terminal back on its own.
+        client.run_javascript("const u = new URL(location.href); u.searchParams.delete('view');"
+                              " history.replaceState(history.state, '', u)")
+
+    def schedule_reconnect(target, attempt):
+        nonlocal retry_timer
+        if attempt >= len(RECONNECT_DELAYS):
+            return
+        delay = RECONNECT_DELAYS[attempt]
+        ctx.terminal_status.set_text(f'Connection lost · reconnecting in {delay} s')
+        ctx.disconnect_btn.enable()  # gives up the retries
+
+        async def retry():
+            nonlocal retry_timer
+            retry_timer = None
+            if terminal_target() == target:
+                name = agent_label(ctx.agents.get(target, {'name': 'agent'})) if state.get('terminal_agent') else vm_name(target)
+                await connect_vm(target, name, auto=True, attempt=attempt + 1)
+
+        with ctx.terminal_pane:
+            retry_timer = ui.timer(delay, retry, once=True)
+
+    def browser_dropped():
+        nonlocal dropped
+        chan = active_session and active_session.chan
+        if retry_timer or (active_session and not (chan and chan.is_closing())):
+            dropped = terminal_target()
         ctx.close_active_terminal()
+
+    def browser_back():
+        nonlocal dropped
+        target, dropped = dropped, None
+        if target and target == terminal_target():
+            schedule_reconnect(target, 0)
+
+    client.on_disconnect(browser_dropped)
+    client.on_connect(browser_back)
+
+    async def connect_vm(vm_id, vm_name=None, auto=False, attempt=0):
+        ctx.close_active_terminal()
+        ctx.terminal_ended.set_visibility(False)
         request = ssh_request
+        agent = bool(state.get('terminal_agent'))
+        if agent and auto and open_elsewhere(vm_id):  # only the user's own click takes a session over
+            show_ended('elsewhere')
+            return
         ctx.terminal_error.set_text('')
         ctx.terminal_error.set_visibility(False)
         ctx.reconnect_btn.disable()
         ctx.disconnect_btn.disable()
         ctx.terminal_status.set_text(f'Connecting to {vm_name or vm_id}…')
-        ctx.term.write('\x1bc')
+        # An automatic VM reconnect keeps what the lost shell printed; zellij repaints an agent terminal anyway.
+        ctx.term.write(f'\x1b[?1049l\x1b[!p{MOUSE_OFF}\r\n' if auto and not agent else '\x1bc')
+        if agent:
+            ctx.terminal_container.props('data-ds-agent')
+        else:
+            ctx.terminal_container.props(remove='data-ds-agent')
+        client.run_javascript(f'dsTerminal.setup({ctx.term.id})')
         notice = []
         try:
             current = await actor()
             if state.get('terminal_agent'):
                 def progress(text):  # a skipped-secret notice must outlive the later "Connected" status
                     ctx.terminal_status.set_text(text)
-                    notice[:] = [*notice, text] if text.startswith(('Not exported', 'MCP tunnel')) else notice
+                    notice[:] = [*notice, text] if text.startswith(('Not exported', 'MCP tunnel', 'New session')) else notice
                 conn, command = await service.open_agent_shell(current, vm_id, progress)
                 vm = {'name': vm_name}
             else:
@@ -247,26 +408,48 @@ def setup_vm(ctx):
             if request != ssh_request or terminal_target() != vm_id:
                 conn.close()
                 return
-            session = TerminalSession(current['userid'], vm_id, conn, None, ctx.term)
+
+            def ended(reason):
+                if request == ssh_request and not client.is_deleted:
+                    ctx.close_active_terminal()
+                    show_ended(reason)
+
+            session = TerminalSession(current['userid'], vm_id, conn, None, ctx.term, agent=agent, on_end=ended)
+            if agent:
+                if auto and open_elsewhere(vm_id):
+                    conn.close()
+                    show_ended('elsewhere')
+                    return
+                service.close_agent_terminal_sessions(vm_id, 'elsewhere')  # the newest view takes over
             if hasattr(service, 'register_terminal_session'):
                 service.register_terminal_session(session)
             nonlocal active_session
             active_session = session
 
+            remote = []
+
+            def shell_session():
+                remote.append(XtermSSHSession(ctx.term, on_disconnect))
+                return remote[-1]
+
             def on_disconnect(error_msg=None):
                 if request != ssh_request:
                     return
+                lost = not session.closed and not remote[-1].exited
                 ctx.terminal_status.set_text('Disconnected' + (f': {error_msg}' if error_msg else ''))
                 ctx.reconnect_btn.enable()
                 ctx.disconnect_btn.disable()
                 if error_msg:
                     ctx.terminal_error.set_text(error_msg)
                     ctx.terminal_error.set_visibility(True)
+                if lost:
+                    ctx.term.write(MOUSE_OFF)
+                    schedule_reconnect(vm_id, 0)
 
             cols = await ctx.term.get_columns() or 80
             rows = await ctx.term.get_rows() or 24
             chan, ssh_session = await conn.create_session(
-                lambda: XtermSSHSession(ctx.term, on_disconnect),
+                shell_session,
                 term_type='xterm-256color',
                 term_size=(cols, rows),
                 encoding=None,
@@ -293,6 +476,8 @@ def setup_vm(ctx):
             ctx.term.writeln(f'\r\n\x1b[31mConnection failed: {error_msg}\x1b[0m\r\n')
             ctx.reconnect_btn.enable()
             ctx.disconnect_btn.disable()
+            if auto and not isinstance(exc, PermissionError):
+                schedule_reconnect(vm_id, attempt)
 
     def send_input(data):
         if active_session and active_session.chan and not active_session.chan.is_closing():
@@ -305,7 +490,8 @@ def setup_vm(ctx):
         data = getattr(e, 'data', None)
         if data is None:
             data = getattr(e, 'args', '')
-        if isinstance(data, str):
+        report = state.get('terminal_agent') and isinstance(data, str) and len(data) > 2 and data.startswith(TERMINAL_REPORTS)
+        if isinstance(data, str) and not report:
             data = modified(data, mods.active('Ctrl'), mods.active('Alt'))
             release_mods()
         send_input(data)
@@ -360,27 +546,31 @@ def setup_vm(ctx):
 
     def leave_agent_terminal():
         ctx.close_active_terminal()
+        ctx.terminal_ended.set_visibility(False)
         state['terminal_agent'] = None
         ctx.terminal_pane.set_visibility(False)
         chat_visible(True)
         ctx.view_toggle.set_value('chat')
     ctx.leave_agent_terminal = leave_agent_terminal
 
-    async def show_agent_terminal(agent_id):
+    async def show_agent_terminal(agent_id, restored=False):
         ctx.close_active_terminal()
         ctx.set_console_src()
         state['terminal_agent'] = agent_id
         chat_visible(False)
         for element in (ctx.terminal_mode, ctx.console_status, ctx.console_frame, ctx.popout_btn, ctx.files_pane):
             element.set_visibility(False)
-        for element in (ctx.terminal_status, ctx.terminal_container, ctx.key_bar, ctx.terminal_pane, ctx.upload_image_btn):
+        for element in (ctx.terminal_status, ctx.terminal_container, ctx.key_bar, ctx.terminal_pane, ctx.upload_image_btn, ctx.font_btn):
             element.set_visibility(True)
         ctx.terminal_error.set_visibility(False)
         ctx.reconnect_btn.enable()
         ctx.disconnect_btn.disable()
         ctx.sync_url()
         await ctx.term.fit()
-        await connect_vm(agent_id, agent_label(ctx.agents.get(agent_id, {'name': agent_id})))
+        # Following a link or bookmark opens the terminal; a reload (a phone waking up, a restarted hub) must not take a
+        # session that is in use somewhere else.
+        reload = restored and await client.run_javascript("return performance.getEntriesByType('navigation')[0]?.type") != 'navigate'
+        await connect_vm(agent_id, agent_label(ctx.agents.get(agent_id, {'name': agent_id})), auto=reload)
 
     ctx.show_agent_terminal = show_agent_terminal
 
@@ -659,6 +849,7 @@ def setup_vm(ctx):
         ctx.terminal_container.set_visibility(mode == 'ssh')
         ctx.key_bar.set_visibility(mode == 'ssh')
         ctx.upload_image_btn.set_visibility(mode == 'ssh')
+        ctx.font_btn.set_visibility(mode == 'ssh')
         ctx.files_pane.set_visibility(files)
         ctx.reconnect_btn.enable()
         ctx.disconnect_btn.set_enabled(
@@ -682,6 +873,8 @@ def setup_vm(ctx):
             return
         ctx.close_active_terminal()
         ctx.files_list.clear()
+        if state.get('terminal_agent'):
+            ctx.term.write(MOUSE_OFF + '\x1b[?1049l')  # leave zellij's screen; its session goes on
         ctx.terminal_status.set_text('Disconnected')
         ctx.disconnect_btn.disable()
         ctx.reconnect_btn.enable()
@@ -690,6 +883,7 @@ def setup_vm(ctx):
 
     async def reconnect_terminal():
         if state.get('terminal_agent'):
+            ctx.sync_url()
             await connect_vm(state['terminal_agent'], agent_label(ctx.agents.get(state['terminal_agent'], {'name': 'agent'})))
         elif not state.get('current_vm'):
             return

@@ -351,7 +351,7 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
 
         if state['agent'] == requested and query.get('view') == 'terminal' and ctx.view_toggle.visible:
             ctx.view_toggle.set_value('terminal')  # restores the toggle; the open itself runs below
-            await ctx.show_agent_terminal(requested)
+            await ctx.show_agent_terminal(requested, restored=True)
 
         vm_id, skill_id = query.get('vm'), query.get('skill')
 

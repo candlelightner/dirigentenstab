@@ -2544,6 +2544,156 @@ async def test_agent_shell_toggle_switches_chat_and_terminal_with_key_bar(browse
         await browser.close()
 
 
+async def open_agent_terminal(page):
+    await page.get_by_label('Agent view', exact=True).get_by_text('Terminal', exact=True).click()
+    pane = page.locator('.terminal-pane')
+    await pane.get_by_text('Connected: Main Agent', exact=True).wait_for()
+    await page.locator('.terminal-container .xterm-rows').get_by_text('agent-shell-ready').wait_for()
+    return pane
+
+
+async def type_in_terminal(page, text):
+    await page.locator('.terminal-container .xterm-helper-textarea').focus()
+    await page.keyboard.type(text)
+
+
+TERMINAL_FONT = """() => getElement(Number(document.querySelector('.terminal-container .xterm').parentElement.id.slice(1)))
+    .terminal.options.fontSize"""
+
+
+async def test_agent_terminal_is_taken_over_by_the_newest_view_and_reconnects_after_a_lost_connection(browser_app):
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        first = await context.new_page()
+        await login(first, url)
+        await choose_shell_host(first)
+        old = await open_agent_terminal(first)
+        rows = '.terminal-container .xterm-rows'
+
+        second = await context.new_page()
+        await second.goto(first.url)  # following a link to the terminal takes it over, like the toggle does
+        await wait_ready(second)
+        new = second.locator('.terminal-pane')
+        await new.get_by_text('Connected: Main Agent', exact=True).wait_for()
+        await old.get_by_text('This terminal was opened elsewhere.', exact=True).wait_for()
+        await old.get_by_text('Opened elsewhere', exact=True).wait_for()
+        assert 'view=terminal' not in first.url  # a later reload of the old tab does not steal the terminal back
+        # The old tab never takes it back by itself, not even when its own connection to the hub comes back.
+        await first.evaluate('window.socket.io.engine.close()')
+        await first.wait_for_timeout(2500)
+        await playwright.expect(new.get_by_text('Connected: Main Agent', exact=True)).to_be_visible()
+        await playwright.expect(new.get_by_text('This terminal was opened elsewhere.', exact=True)).to_be_hidden()
+
+        # A reload is not the user asking for it (a sleeping phone reloads when it wakes): the session stays where it is.
+        await first.evaluate("history.replaceState(history.state, '', location.href + '&view=terminal')")
+        await first.reload()
+        await wait_ready(first)
+        await old.get_by_text('This terminal was opened elsewhere.', exact=True).wait_for()
+        await playwright.expect(new.get_by_text('Connected: Main Agent', exact=True)).to_be_visible()
+
+        await old.get_by_text('Reconnect', exact=True).click()
+        await old.get_by_text('Connected: Main Agent', exact=True).wait_for()
+        await new.get_by_text('This terminal was opened elsewhere.', exact=True).wait_for()
+        await playwright.expect(old.get_by_text('This terminal was opened elsewhere.', exact=True)).to_be_hidden()
+        assert 'view=terminal' in first.url
+        await second.close()
+
+        # A lost connection to the shell host reconnects by itself.
+        await type_in_terminal(first, 'fixture:drop')
+        await old.get_by_text('Connection lost · reconnecting in 1 s', exact=True).wait_for()
+        await old.get_by_text('Connected: Main Agent', exact=True).wait_for()
+        await first.locator(rows).get_by_text('agent-shell-ready').wait_for()
+        # So does a lost browser connection.
+        await first.evaluate('window.socket.io.engine.close()')
+        await old.get_by_text('Connection lost · reconnecting in 1 s', exact=True).wait_for()
+        await old.get_by_text('Connected: Main Agent', exact=True).wait_for()
+        await type_in_terminal(first, 'typed-after-reconnect')
+        await first.locator(rows).get_by_text(re.compile('typed-after-reconnect')).wait_for()
+
+        # The program ending is not a lost connection: no automatic new session.
+        await type_in_terminal(first, 'fixture:exit')
+        await old.get_by_text('Disconnected', exact=True).wait_for()
+        await first.wait_for_timeout(2500)
+        await playwright.expect(old.get_by_text('Disconnected', exact=True)).to_be_visible()
+        await old.get_by_role('button', name='Reconnect', exact=True).click()
+        await old.get_by_text('Connected: Main Agent', exact=True).wait_for()
+        await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_terminal_text_size_copy_and_touch_scroll(browser_app, width, height):
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height}, has_touch=True)
+        await context.grant_permissions(['clipboard-read', 'clipboard-write'])
+        page = await context.new_page()
+        await login(page, url)
+        await choose_shell_host(page)
+        pane = await open_agent_terminal(page)
+        rows = page.locator('.terminal-container .xterm-rows')
+        assert await page.evaluate(TERMINAL_FONT) == 15
+        await pane.get_by_role('button', name='Terminal text size', exact=True).click()
+        await page.get_by_role('button', name='Larger terminal text', exact=True).click()
+        await page.get_by_role('button', name='Larger terminal text', exact=True).click()
+        assert await page.evaluate(TERMINAL_FONT) == 17
+        await page.keyboard.press('Escape')
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await page.reload()  # the size is this browser's preference
+        await wait_ready(page)
+        await pane.get_by_text('Connected: Main Agent', exact=True).wait_for()
+        await rows.get_by_text('agent-shell-ready').wait_for()
+        await page.wait_for_function(f'({TERMINAL_FONT})() === 17')
+
+        await type_in_terminal(page, 'fixture:copy')
+        for _ in range(50):
+            if await page.evaluate('navigator.clipboard.readText()') == 'copied-by-zellij ü':
+                break
+            await page.wait_for_timeout(100)
+        assert await page.evaluate('navigator.clipboard.readText()') == 'copied-by-zellij ü'
+
+        await type_in_terminal(page, 'fixture:mouse')
+        await rows.get_by_text('mouse-on').wait_for()
+        await page.wait_for_function("""() => document.querySelector('.terminal-container .xterm')
+            .classList.contains('enable-mouse-events')""")
+        box = await page.locator('.terminal-container').bounding_box()
+        x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+        cdp = await context.new_cdp_session(page)
+        await cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]})
+        for step in range(1, 9):
+            await cdp.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': [{'x': x, 'y': y + step * 15}]})
+        await cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+        await rows.get_by_text(re.compile(r'\[<64;')).first.wait_for()  # a swipe down reaches zellij as wheel up
+        await browser.close()
+
+
+async def test_vm_terminal_stays_a_plain_shell_in_every_tab(browser_app):
+    """The lasting agent session must not change VM terminals: no command, no takeover, no agent-only browser handling."""
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        pages = []
+        for _ in range(2):
+            page = await context.new_page()
+            if not pages:
+                await login(page, url)
+            await page.goto(url + '/?vm=00000000-0000-0000-0000-000000000004&mode=ssh')
+            await wait_ready(page)
+            await page.locator('.terminal-container .xterm-rows').get_by_text('vm-shell-ready command=None').wait_for()
+            pages.append(page)
+        for page in pages:
+            pane = page.locator('.terminal-pane')
+            await playwright.expect(pane.get_by_text('Connected: research-vm', exact=True)).to_be_visible()
+            await playwright.expect(pane.get_by_text('This terminal was opened elsewhere.')).to_be_hidden()
+            await playwright.expect(page.locator('.terminal-container[data-ds-agent]')).to_have_count(0)
+            await type_in_terminal(page, 'still-typing')
+            await page.locator('.terminal-container .xterm-rows').get_by_text(re.compile('still-typing')).wait_for()
+        await browser.close()
+
+
 async def test_configure_shows_shell_image_source_and_owner_edit_saves(browser_app):
     url, _ = browser_app
     async with playwright.async_playwright() as p:

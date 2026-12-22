@@ -1799,6 +1799,13 @@ class Service:
                     pass
                 self._terminal_sessions.pop(sid, None)
 
+    def close_agent_terminal_sessions(self, agent_id, reason, keep=None):
+        """End the other hub views of an agent's lasting session (never a VM terminal) and tell each why."""
+        for sid, session in list(self._terminal_sessions.items()):
+            if session is not keep and getattr(session, 'agent', False) and session.vm_id == agent_id:
+                self._terminal_sessions.pop(sid, None)
+                session.end(reason)
+
     def close_all_terminal_sessions(self):
         for sid, session in list(self._terminal_sessions.items()):
             try:
@@ -2040,7 +2047,7 @@ class Service:
             raise ValueError('No agent shell host is configured')
         self.store.audit(identity['userid'], 'open-agent-shell', agent_id)
         address, _ = await self.vm_address(await self.agent(record['owner_agent']), host)
-        conn = await self.ssh_connect(address, record)
+        conn = await self.ssh_connect(address, record, keepalive_interval=15, keepalive_count_max=3)  # notice a dead link
         try:
             await self.ensure_agent_shell(conn, agent, progress=progress, created_by=identity['userid'])
             await self.shell_tunnel.follow(host)
@@ -2049,7 +2056,7 @@ class Service:
         except BaseException:
             conn.close()
             raise
-        return conn, f'sudo -n docker exec -it -u dev -w /home/dev ws-{agent_id} bash -l'
+        return conn, f'sudo -n docker exec -it -u dev -w /home/dev ws-{agent_id} bash -lc {shlex.quote(shell_image.ATTACH)}'
 
     async def ensure_agent_shell(self, conn, agent, key_id=None, token=None, progress=None, *, created_by=None):
         """Idempotently build the agent's image, create or start its container; the token travels only over SSH stdin.
@@ -2115,6 +2122,8 @@ class Service:
                 await self._prune_shell_images(docker, agent['id'], image)
             return
         if state:
+            if state[0] == 'true':
+                progress('New session: the shell image or its settings changed')
             await docker('rm', '-f', name)
         progress('Preparing home…')
         await self._ensure_shell_home(docker, agent['id'], gib, progress)
@@ -2125,6 +2134,7 @@ class Service:
         created = written if written.returncode else await docker(
             'run', '-d', '--name', name, '--hostname', slug, '--restart', 'unless-stopped', '--network', SHELL_NETWORK,
             '--label', 'dirigentenstab.key=' + key_id, '--label', 'dirigentenstab.config=' + config, '--env-file', env_file,
+            '--label', 'dirigentenstab.grants=' + ','.join(shell_image.grants(marks, share)),
             '-v', f"ws-home-{agent['id']}:/home/dev",
             *(['-v', f'{SHELL_LOGINS_VOLUME}:/home/dev/.logins', '-e', 'DIRIGENTENSTAB_SHARED_LOGINS=1'] if share else []),
             image)

@@ -5,11 +5,17 @@ Fields in APPROVAL_FIELDS reach outside the Ubuntu archive and the fixed catalog
 """
 
 import hashlib
+import json
 import re
 import shlex
 from urllib.parse import urlparse
 
 BASE_IMAGE = 'dirigentenstab-shell:latest'
+# The one command of an agent's Terminal view (no user-controlled parts): attach to the container's lasting zellij
+# session. An image from before that script existed gets the plain login shell and says why.
+ATTACH = ('command -v dirigentenstab-terminal >/dev/null && exec dirigentenstab-terminal; '
+          'echo "No lasting session: this shell image is outdated (closing the tab ends the shell). '
+          'Rebuild it: Platform settings, re-run the agent shell setup."; exec bash -l')
 # Exact install commands live here; nothing in a spec chooses how a harness is installed.
 HARNESSES = {'gemini': ('npm', '@google/gemini-cli'), 'qwen': ('npm', '@qwen-code/qwen-code'), 'aider': ('pipx', 'aider-chat')}
 FIELDS = ('harnesses', 'apt', 'apt_repos', 'npm', 'pip', 'urls')
@@ -159,6 +165,11 @@ def tag(agent_id, dockerfile, base_id):
     """`dirigentenstab-shell-<agent>:<12 hex>`; the hash covers the Dockerfile and the base image id, so a base rebuild invalidates it."""
     digest = hashlib.sha256(f'{base_id}\n{dockerfile}'.encode()).hexdigest()[:12]
     return f'dirigentenstab-shell-{agent_id.lower()}:{digest}'
+
+
+def grants(marks, share_logins):
+    """What a container holds that can be withdrawn: one hash per granted secret version, and the shared logins."""
+    return [hashlib.sha256(json.dumps(mark).encode()).hexdigest()[:16] for mark in marks] + (['logins'] if share_logins else [])
 
 
 def describe(additions):
