@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -26,6 +27,8 @@ TTL_SECONDS = 3600  # an unreachable phone hears about it for this long
 RETRY_SECONDS = 60
 GIVE_UP_SECONDS = 86400  # an approval this old is no longer announced
 SEND_SECONDS = 15
+# The contact VAPID asks for: the same for every installation, so it tells a push service nothing about this one.
+CONTACT = 'https://github.com/candlelightner/dirigentenstab'
 GLOBAL_UNICAST = ipaddress.ip_network('2000::/3')
 
 
@@ -52,12 +55,17 @@ def vapid_key(store):
     return ec.derive_private_key(store.open(row['value']), ec.SECP256R1())
 
 
-def authorization(key, audience, contact):
+def authorization(key, audience):
     """VAPID header (RFC 8292): an ES256 JWT for one push service."""
     unsigned = '.'.join(b64(json.dumps(part, separators=(',', ':')).encode()) for part in (
-        {'typ': 'JWT', 'alg': 'ES256'}, {'aud': audience, 'exp': int(time.time()) + 12 * 3600, 'sub': contact}))
+        {'typ': 'JWT', 'alg': 'ES256'}, {'aud': audience, 'exp': int(time.time()) + 12 * 3600, 'sub': CONTACT}))
     r, s = decode_dss_signature(key.sign(unsigned.encode(), ec.ECDSA(hashes.SHA256())))
     return f'vapid t={unsigned}.{b64(r.to_bytes(32) + s.to_bytes(32))}, k={b64(public_point(key))}'
+
+
+def topic(key, agent_id):
+    """Stable per agent, so a newer message replaces the older one; keyed, because the root agents' ids are the same everywhere."""
+    return hmac.new(key.private_numbers().private_value.to_bytes(32), agent_id.encode(), hashlib.sha256).hexdigest()[:32]
 
 
 def encrypt(plaintext, p256dh, auth, *, salt=None, key=None):
@@ -200,9 +208,9 @@ async def _send(service, key, row):
                              (time.time(), claim[1], claim[0])):
             return
         status = await post(url, addresses, {
-            'Authorization': authorization(key, 'https://' + host, service.settings.origin),
+            'Authorization': authorization(key, 'https://' + host),
             'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', 'TTL': str(TTL_SECONDS),
-            'Urgency': 'high', 'Topic': hashlib.sha256(row['agent_id'].encode()).hexdigest()[:32]}, body)
+            'Urgency': 'high', 'Topic': topic(key, row['agent_id'])}, body)
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         status = type(exc).__name__
     except (OSError, ValueError, httpx.HTTPError) as exc:  # not claimed yet, or possibly delivered

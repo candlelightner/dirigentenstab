@@ -125,19 +125,28 @@ def test_vapid_token_is_signed_by_the_sealed_hub_key(hub):
     number = key.private_numbers().private_value
     assert hub.store.open(stored) == number and str(number) not in stored
     assert push.vapid_key(hub.store).private_numbers().private_value == number  # stable: subscriptions depend on it
-    scheme, token, public = push.authorization(key, 'https://push.example.net', 'https://hub.example:3000').split(' ')
+    scheme, token, public = push.authorization(key, 'https://push.example.net').split(' ')
     assert scheme == 'vapid' and public == 'k=' + push.b64(push.public_point(key))
     unsigned, signature = token.removeprefix('t=').removesuffix(',').rsplit('.', 1)
     header, claims = (json.loads(push.unb64(part)) for part in unsigned.split('.'))
     assert header == {'typ': 'JWT', 'alg': 'ES256'}
     assert claims.pop('exp') - time.time() <= 86400
-    assert claims == {'aud': 'https://push.example.net', 'sub': 'https://hub.example:3000'}
+    assert claims == {'aud': 'https://push.example.net', 'sub': 'https://github.com/candlelightner/dirigentenstab'}
     raw = push.unb64(signature)
     assert len(raw) == 64
     der = encode_dss_signature(int.from_bytes(raw[:32]), int.from_bytes(raw[32:]))
     key.public_key().verify(der, unsigned.encode(), ec.ECDSA(hashes.SHA256()))
     with pytest.raises(InvalidSignature):
         key.public_key().verify(der, unsigned.encode() + b'x', ec.ECDSA(hashes.SHA256()))
+
+
+def test_topics_are_stable_per_agent_and_differ_between_hubs(hub, tmp_path):
+    (tmp_path / 'other').mkdir()
+    other = Store(str(tmp_path / 'other' / 'state.db'), str(tmp_path / 'key'))
+    topics = [push.topic(push.vapid_key(store), agent) for store in (hub.store, other)
+              for agent in (APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT)]
+    assert len(set(topics)) == 4 and all(len(topic) == 32 for topic in topics)
+    assert push.topic(push.vapid_key(hub.store), APP_ROOT_AGENT) == topics[0]
 
 
 async def test_push_names_only_the_agent_and_is_sent_once_per_device_across_restarts(hub):
@@ -154,7 +163,11 @@ async def test_push_names_only_the_agent_and_is_sent_once_per_device_across_rest
     for request in e.sent:
         browser = next(b for b in (phone, laptop) if request.url.path == httpx.URL(b.url).path)
         assert json.loads(browser.read(request.content)) == {'agent': 'Main Agent'}
-        assert 'PRIVATE' not in str(request.headers) + str(request.url)
+        token = request.headers['authorization'].split(' ')[1].removeprefix('t=')
+        claims = b''.join(push.unb64(part) for part in token.split('.')[:2]).decode()
+        visible = str(request.url) + str(request.headers.raw) + str(request.extensions) + claims
+        for private in ('PRIVATE', e.service.settings.origin, httpx.URL(e.service.settings.origin).host, 'Main Agent'):
+            assert private not in visible and private.encode() not in request.content
         assert request.headers['ttl'] == '3600' and len(request.headers['topic']) == 32
         assert request.headers['content-encoding'] == 'aes128gcm'
         # Connected to the address that was checked, verified as the host that was named.

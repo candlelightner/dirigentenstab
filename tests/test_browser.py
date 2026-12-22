@@ -2708,8 +2708,11 @@ async def test_browser_push_switch_and_tapped_notification(browser_app, size):
     async with playwright.async_playwright() as p:
         browser = await p.chromium.launch(args=['--ignore-certificate-errors'])  # or no service worker registers
         context = await browser.new_context(ignore_https_errors=True, viewport=size, permissions=['notifications'])
-        await context.add_init_script('''window.__asked = 0; window.__answer = 'denied';
-            Notification.requestPermission = async () => { window.__asked++; return window.__answer; };
+        await context.add_init_script('''window.__asked = 0; window.__answer = 'denied'; window.__notes = [];
+            window.Notification = class { constructor(title) { window.__notes.push(title); } close() {}
+              static get permission() { return window.__answer; }
+              static async requestPermission() { window.__asked++; return window.__answer; } };
+            Object.defineProperty(document, 'hidden', {get: () => !!window.__hidden});
             const subscription = () => localStorage.getItem('stub-push') && ({endpoint: 'https://9.9.9.9/push/browser',
               toJSON() { return {endpoint: this.endpoint, keys: {
                 p256dh: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4',
@@ -2727,6 +2730,17 @@ async def test_browser_push_switch_and_tapped_notification(browser_app, size):
             await open_sidebar(page)
             await click_settled(page.get_by_role('button', name='Settings', exact=True))
             await switch.wait_for()
+
+        store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                      ('push', 'research', '00000000-0000-0000-0000-000000000003', 'Push', 1, store.seal([])))
+        store.execute('INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) VALUES(?,?,?,?,?,?,?)',
+                      ('push', 'push', 'completed', 'research', 1, 1, store.seal([])))
+
+        async def file_request(count):
+            store.execute('INSERT INTO escalation_requests(id,agent_id,conversation_id,run_id,call_id,human_id,command,description,'
+                          "reason,params,status,created,updated) SELECT ?,agent_id,id,id,?,human_id,'x','x','x',?,'pending',?,? "
+                          "FROM conversations WHERE id='push'", (f'push-{count}', str(count), store.seal({}), count, count))
+            await page.get_by_label(f'Escalation requests: {count} pending', exact=True).wait_for(state='attached')
 
         await open_settings()
         await playwright.expect(switch).to_have_attribute('aria-checked', 'false')
@@ -2750,6 +2764,12 @@ async def test_browser_push_switch_and_tapped_notification(browser_app, size):
             await page.wait_for_timeout(100)
         assert store.open(row['sealed'])['endpoint'] == 'https://9.9.9.9/push/browser'
         assert len(await page.evaluate("localStorage.getItem('stub-push')")) == 87  # the hub's public key
+        await click_settled(page.get_by_role('switch', name='Desktop notifications', exact=True))
+        await page.wait_for_function("localStorage.getItem('dirigentenstab.notifications') === '1'")
+        await page.evaluate('window.__hidden = true')
+        await file_request(1)
+        await page.wait_for_timeout(1500)
+        assert await page.evaluate('window.__notes') == []  # push already told this device
 
         await page.reload()
         await wait_ready(page)
@@ -2760,6 +2780,11 @@ async def test_browser_push_switch_and_tapped_notification(browser_app, size):
         await page.wait_for_function("!localStorage.getItem('stub-push')")
         await playwright.expect(switch).to_have_attribute('aria-checked', 'false')
         assert not store.all('SELECT * FROM push_subscriptions')
+        await page.evaluate("window.__answer = 'granted'; window.__hidden = true")
+        await file_request(2)
+        await page.wait_for_function("window.__notes.includes('Escalation request waiting')")  # the page tells again
+        for table, column in (('escalation_requests', 'run_id'), ('chat_runs', 'id'), ('conversations', 'id')):
+            store.execute(f"DELETE FROM {table} WHERE {column}='push'")
 
         # A delivered message shows the agent only; tapping it opens the hub for that agent's request.
         worker = context.service_workers[0]
