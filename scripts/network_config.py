@@ -16,6 +16,10 @@ DEFAULTS = {
     'APP_NETWORK': '172.30.253.0/24',
     'APP_ADDRESS': '172.30.253.2',
     'TAILSCALE_INTERFACE': 'tailscale0',
+    # Limits of the platform watchdog; empty chooses a default for the size of the host.
+    'HOST_MIN_AVAILABLE_MEMORY_MB': '',
+    'HOST_MIN_FREE_DISK_GB': '',
+    'HOST_MAX_SWAP_USED_PCT': '',
 }
 
 
@@ -33,6 +37,9 @@ def load_network(path=None):
                     raise ValueError(f'{key} must be one literal network value')
                 values[key] = tokens[0]
     values.update({key: os.environ[key] for key in values if key in os.environ})
+    for key in ('HOST_MIN_AVAILABLE_MEMORY_MB', 'HOST_MIN_FREE_DISK_GB', 'HOST_MAX_SWAP_USED_PCT'):
+        if values[key] and not re.fullmatch(r'[0-9]+', values[key]):
+            raise ValueError(f'{key} must be a whole number')
     for key in ('CLOUDSTACK_BRIDGE', 'TAILSCALE_INTERFACE'):
         if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}', values[key]):
             raise ValueError(f'{key} must be a Linux interface name')

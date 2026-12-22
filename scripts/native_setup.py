@@ -240,6 +240,11 @@ def gpu_control():
         raise RuntimeError('GPU controller setup incomplete; no policy was granted. Resolve the reported prerequisite and retry.')
 
 
+def platform_watchdog():
+    if subprocess.run([sys.executable, str(ROOT / 'scripts/install_platform_watchdog.py')], check=False).returncode:
+        raise RuntimeError('Platform watchdog installation failed; resolve the reported problem and rerun setup.')
+
+
 def database():
     save('/etc/mysql/mysql.conf.d/dirigentenstab.cnf',
          '[mysqld]\nbind-address=127.0.0.1\nmysqlx-bind-address=127.0.0.1\n'
@@ -370,6 +375,11 @@ def main():
         verify_existing() if args.existing else verify()
     elif args.existing:
         print('Existing mode: CloudStack services and networking are not modified.')
+        # The watchdog also repairs the agent it was set up with, so only our own native installation gets it unasked.
+        if (STATE / 'services.done').exists():
+            platform_watchdog()
+        else:
+            print('Platform watchdog not installed: on the KVM host itself run sudo python3 scripts/install_platform_watchdog.py.')
         prepare_application()
         gpu_control()
     else:
@@ -381,6 +391,7 @@ def main():
         if result.returncode:
             raise RuntimeError('Zone setup incomplete; safe to retry after resolving the reported prerequisite.')
         verify()
+        platform_watchdog()  # before the app starts: it creates the status directory the container mounts
         prepare_application()
         guest_ssh()
         gpu_control()

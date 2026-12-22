@@ -773,11 +773,34 @@ guest licensing service, or development-workload orchestration to V1.
 ## Platform status
 
 - A host-side watchdog writes a read-only, secret-free `status.json` (hosts,
-  management API, system VMs, capacity, `issues`, owner-only `actions`, and an
+  management API, system VMs, capacity, host `resources`, `issues`, owner-only `actions`, and an
   `updated` timestamp). Compose mounts `/var/lib/dirigentenstab/platform` read-only
   at `/platform`; `PLATFORM_STATUS_FILE` overrides the path. A missing file, invalid
   JSON, or a status older than 300 seconds is "unknown/stale" and never blocks work.
   Create the host directory before `docker compose up` (otherwise Docker creates it as root).
+- Native setup installs the watchdog's service and timer (idempotent; `--existing`
+  only on a host this installer set up natively, otherwise the operator runs its
+  installer), and `dirigentenstab update` keeps an installed one current.
+- The watchdog also reports available memory, swap use and the free space of the
+  VM storage, database and Docker file systems. A value past its limit is listed
+  first in `issues` and makes the status unhealthy. It only observes and warns: it
+  never kills processes, stops VMs or frees memory. Default limits: available
+  memory below a tenth of the host's (at least 2 GB, a quarter on hosts under
+  8 GB; at most 8 GB), swap more than 75% used, free disk space below a tenth of
+  the file system (at most 20 GB). `HOST_MIN_AVAILABLE_MEMORY_MB`,
+  `HOST_MAX_SWAP_USED_PCT` and `HOST_MIN_FREE_DISK_GB` in `.env` override them
+  once the watchdog installer has run again.
+- The hub refuses, before anything is sent, an agent, MCP export or owner-approved
+  request that would take more host memory than the memory limit leaves: deploy
+  (also from a backup or as a VNF appliance) unless `startvm=false`, start of a
+  stopped VM, scale up of a running VM, and revert to a memory snapshot of a
+  stopped VM. The VM's size (offering or custom memory) counts when it is known,
+  as do operations admitted since the last measurement. The message names the
+  available memory, the VM's need and the limit. Only memory refuses; swap and
+  disk space warn. Stop, delete, reads, reboot and reinstall always pass. The
+  refusal applies only when the VM is certain to land on the watchdog's host (every
+  `Up` and `Enabled` host is that one, or the request or VM names it). A missing,
+  invalid or older than 300 seconds status never refuses; the hub logs a warning.
 - The watchdog also flags `cloudstack-agent`/`cloudstack-management` whose JVM runs
   JDK files deleted by an upgrade (unhealthy; they cannot spawn processes, which
   CloudStack reports as insufficient capacity) and restarts them, only while no

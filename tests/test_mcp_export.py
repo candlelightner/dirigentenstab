@@ -1,4 +1,5 @@
 import json
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -144,6 +145,35 @@ async def test_tool_call_is_durable_redacted_and_recorded_in_a_hub_conversation_
     restarted._launch = lambda run, on_event=None: started.append(run)
     await restarted.start()
     assert started == []
+
+
+async def test_mcp_execute_api_refuses_a_vm_the_host_has_no_memory_for_and_still_stops(e, tmp_path):
+    status = tmp_path / 'status.json'
+    status.write_text(json.dumps({'updated': time.time(), 'resources': {
+        'memory': {'available_mb': 1024, 'min_available_mb': 2048}, 'only_local_host': True, 'local_host_ids': []}}))
+    e.service.settings.platform_status = str(status)
+    sent = []
+
+    class Cloud:
+        async def raw(self, command, params):
+            return {'virtualmachine': [{'id': 'vm', 'state': 'Stopped', 'memory': 4096}]}
+
+        async def execute(self, command, params):
+            sent.append(command)
+            return {'ok': command}
+
+    async def cloud_client(agent):
+        return Cloud()
+
+    e.service.cloud_client = cloud_client
+    e.service.execute = Service.execute.__get__(e.service)  # the real dispatch instead of the fixture's recorder
+    token = await mcp_export.create_key(e.service, OWNER, 'child', 'laptop')
+    result = await call(e, token, 'execute_api', {'command': 'startVirtualMachine', 'params': {'id': 'vm'}})
+    assert 'Host memory is low: 1.0 GB available, this VM needs 4.0 GB more, and the limit is to keep 2.0 GB' in \
+        result['content'][0]['text']
+    assert sent == []
+    result = await call(e, token, 'execute_api', {'command': 'stopVirtualMachine', 'params': {'id': 'vm'}})
+    assert sent == ['stopVirtualMachine'] and not result.get('isError')
 
 
 async def test_escalation_request_over_mcp_is_queued_and_never_delivered_to_an_llm(e):

@@ -14,7 +14,7 @@ NOW = 1_000_000.0
 
 
 def data(status='Up', resource='Enabled', api=True, vm='Running', agent_host=None, nfsd=(8, 8, 0), stale=(), jobs=0):
-    return {'hosts': [{'name': 'kvm-host', 'status': status, 'resource_state': resource, 'address': '10.253.80.1'}],
+    return {'hosts': [{'name': 'kvm-host', 'status': status, 'resource_state': resource, 'address': '10.253.80.1', 'id': 'host-uuid'}],
             'system_vms': [{'name': 's-1-VM', 'type': 'SecondaryStorageVm', 'state': vm}],
             'capacity': {'cpu_allocated_pct': 50.0, 'memory_allocated_pct': 40.0, 'local_storage_used_pct': None,
                          'cpu_threshold_pct': 85.0, 'memory_threshold_pct': 85.0},
@@ -33,7 +33,17 @@ def paths(tmp_path, monkeypatch):
     monkeypatch.setattr(wd, 'PROPERTIES', props)
     (tmp_path / 'nfsd-threads').write_text('8\n')
     monkeypatch.setattr(wd, 'write_threads', lambda count: (tmp_path / 'nfsd-threads').write_text(f'{count}\n'))
+    # A fixed, comfortable machine instead of the one running the tests.
+    monkeypatch.setattr(wd, 'MEMINFO', tmp_path / 'meminfo')
+    meminfo(tmp_path)
+    monkeypatch.setattr(wd, 'storage_paths', lambda: ())
     return tmp_path
+
+
+def meminfo(directory, total=32768, available=20000, swap=8192, swap_free=8192):
+    (directory / 'meminfo').write_text(''.join(
+        f'{key}:  {value * 1024} kB\n' for key, value in (('MemTotal', total), ('MemAvailable', available),
+                                                          ('SwapTotal', swap), ('SwapFree', swap_free))))
 
 
 def run(d, now=NOW, dry_run=False, restarts=None):
@@ -45,7 +55,7 @@ def run(d, now=NOW, dry_run=False, restarts=None):
 def test_collect_parses_queries_and_shape(monkeypatch):
     def query(sql):
         if 'FROM host ' in sql:
-            return [['kvm-host', 'Up', 'Enabled', '10.253.80.1']]
+            return [['kvm-host', 'Up', 'Enabled', '10.253.80.1', 'host-uuid']]
         if 'vm_instance' in sql:
             return [['v-2-VM', 'ConsoleProxy', 'Running']]
         if 'async_job' in sql:
@@ -73,7 +83,7 @@ def test_status_shape_and_file_modes(paths):
     on_disk = json.loads((paths / 'status.json').read_text())
     assert on_disk == status
     assert set(status) == {'version', 'updated', 'healthy', 'hosts', 'management_api', 'system_vms',
-                           'capacity', 'secondary_nfs', 'issues', 'actions'}
+                           'capacity', 'secondary_nfs', 'issues', 'actions', 'resources'}
     assert set(status['hosts'][0]) == {'name', 'status', 'resource_state', 'since'}
     assert status['version'] == 1 and status['management_api'] == {'reachable': True}
     assert (paths / 'status.json').stat().st_mode & 0o777 == 0o644
@@ -310,3 +320,90 @@ def test_a_remote_host_being_down_never_restarts_the_local_agent(monkeypatch):
     steps = dict(wd.plan(remote, down, NOW))
     assert set(steps) == {'fix-agent-host', 'restart-cloudstack-agent'}
     assert steps['restart-cloudstack-agent'].endswith(': here')
+
+
+def test_memory_limit_default_fits_small_and_large_hosts(paths):
+    for total, limit in ((4096, 1024), (8192, 2048), (16384, 2048), (32768, 3276), (262144, 8192)):
+        meminfo(paths, total=total, available=total)
+        usage, low = wd.resources()
+        assert usage['memory']['min_available_mb'] == limit and low == []
+
+
+def test_memory_and_swap_thresholds_and_overrides(paths, monkeypatch):
+    meminfo(paths, available=3276, swap_free=2048)  # exactly at both limits
+    assert wd.resources()[1] == []
+    meminfo(paths, available=3275, swap_free=2047)
+    assert wd.resources()[1] == ['Host memory low: 3.2 GB available, limit 3.2 GB',
+                                 'Host swap high: 6.0 GB of 8.0 GB used, limit 75%']
+    meminfo(paths, swap=0, swap_free=0)
+    assert wd.resources()[1] == []
+    monkeypatch.setitem(wd.CONFIG, 'HOST_MIN_AVAILABLE_MEMORY_MB', '30000')
+    monkeypatch.setitem(wd.CONFIG, 'HOST_MAX_SWAP_USED_PCT', '0')
+    meminfo(paths, swap_free=8000)
+    assert [issue.split(':')[0] for issue in wd.resources()[1]] == ['Host memory low', 'Host swap high']
+
+
+def test_disk_thresholds_report_each_file_system_once(paths, monkeypatch):
+    names = ('VM storage', 'database', 'Docker')
+    folders = [paths / name for name in names]
+    for folder in folders:
+        folder.mkdir()
+    monkeypatch.setattr(wd, 'storage_paths', lambda: [*zip(names, map(str, folders), strict=True), ('gone', str(paths / 'gone'))])
+    free = [10 * 2**30]
+    monkeypatch.setattr(wd.shutil, 'disk_usage', lambda path: wd.shutil._ntuple_diskusage(4096 * 2**30, 0, free[0]))
+    usage, low = wd.resources()
+    assert usage['disks'] == [{'name': 'VM storage, database, Docker', 'free_mb': 10240, 'total_mb': 4194304,
+                               'min_free_mb': 20480}]
+    assert low == ['Disk space low (VM storage, database, Docker): 10.0 GB free, limit 20.0 GB']
+    monkeypatch.setitem(wd.CONFIG, 'HOST_MIN_FREE_DISK_GB', '10')
+    assert wd.resources()[1] == []
+    monkeypatch.setitem(wd.CONFIG, 'HOST_MIN_FREE_DISK_GB', '')
+    monkeypatch.setattr(wd.shutil, 'disk_usage', lambda path: wd.shutil._ntuple_diskusage(50 * 2**30, 0, 6 * 2**30))
+    assert wd.resources()[0]['disks'][0]['min_free_mb'] == 5120 and wd.resources()[1] == []
+
+
+def test_storage_paths_follow_the_agent_and_docker_configuration(tmp_path, monkeypatch):
+    real = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real)
+    monkeypatch.setattr(real, 'PROPERTIES', tmp_path / 'agent.properties')
+    monkeypatch.setattr(real, 'DOCKER_CONFIG', tmp_path / 'daemon.json')
+    assert dict(real.storage_paths()) == {'VM storage': '/var/lib/libvirt/images', 'database': '/var/lib/mysql',
+                                          'Docker': '/var/lib/docker'}
+    (tmp_path / 'agent.properties').write_text('local.storage.path=/srv/vms\n')
+    (tmp_path / 'daemon.json').write_text('{"data-root": "/srv/docker"}')
+    assert [path for _, path in real.storage_paths()] == ['/srv/vms', '/var/lib/mysql', '/srv/docker']
+
+
+def test_low_resources_are_reported_first_and_change_nothing_on_the_host(paths):
+    meminfo(paths, available=500)
+    status, restarts = run(data(agent_host='10.0.0.1@static', api=False))
+    assert status['healthy'] is False and status['issues'][0].startswith('Host memory low: 0.5 GB')
+    assert status['issues'][1].startswith('Management API')
+    assert restarts == [] and status['actions'] == [] and nfs_threads(paths) == 8
+    assert json.loads((paths / 'status.json').read_text())['resources']['memory']['available_mb'] == 500
+
+
+def test_resources_are_reported_without_the_database_and_optional(paths):
+    def broken():
+        raise OSError('disk full')
+    meminfo(paths, available=500)
+    status = wd.main(now=NOW, collector=broken)
+    assert status['issues'][0].startswith('Host memory low') and 'database unreadable' in status['issues'][1]
+    assert status['resources']['only_local_host'] is False and status['resources']['local_host_ids'] == []
+    (paths / 'meminfo').unlink()
+    status, _ = run(data())
+    assert 'resources' not in status and status['healthy'] is True
+    assert json.loads((paths / 'status.json').read_text()) == status
+
+
+def test_status_says_whether_new_vms_land_on_this_host(paths):
+    def resources(*hosts):
+        d = data()
+        d['hosts'] = [{'name': name, 'status': state, 'resource_state': 'Enabled', 'address': address, 'id': name + '-id'}
+                      for name, state, address in hosts]
+        return run(d)[0]['resources']
+    local, remote = ('kvm-host', 'Up', wd.ADDRESS), ('other', 'Up', '10.0.0.9')
+    assert resources(local) == resources(local) | {'local_host_ids': ['kvm-host-id'], 'only_local_host': True}
+    assert resources(local, remote)['only_local_host'] is False
+    assert resources(local, ('other', 'Disconnected', '10.0.0.9'))['only_local_host'] is True
+    assert resources(remote) == resources(remote) | {'local_host_ids': [], 'only_local_host': False}

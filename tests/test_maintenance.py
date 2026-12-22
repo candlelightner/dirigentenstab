@@ -655,6 +655,14 @@ def test_doctor_reports_failures_and_goes_on(host, call, network, monkeypatch):
         assert line in output, output
 
 
+def test_doctor_reports_low_resources(host, call, network, monkeypatch):
+    install_helpers(host)
+    monkeypatch.setattr(maintenance, 'latest_release', lambda: '0.1.1')
+    low = 'Host memory low: 1.0 GB available, limit 3.2 GB'
+    (host.base / 'status.json').write_text(json.dumps({'updated': time.time(), 'healthy': False, 'issues': [low]}))
+    assert f'warn  Platform watchdog: reports: {low}' in call('doctor')[1]
+
+
 def test_doctor_works_when_everything_is_missing(host, call, monkeypatch):
     (host.root / '.env').unlink()
     host.fail = {'docker'}

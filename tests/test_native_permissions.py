@@ -298,7 +298,8 @@ async def test_generic_service_creation_preserves_native_request_and_identity(mo
     service = SimpleNamespace(agent=agent, cloud_client=cloud_client, store=store,
                               settings=SimpleNamespace(max_output=65536), redact=lambda value: value,
                               _deploy_managed=forbidden, _create_private_template=forbidden,
-                              forget_domains=lambda: None)
+                              forget_domains=lambda: None,
+                              gpu_local=False, platform_status=lambda: None)  # no watchdog: nothing refused
     monkeypatch.setattr(service_module, 'helper_call', forbidden, raising=False)
     if denied:
         with pytest.raises(CloudError, match='403') as result:
