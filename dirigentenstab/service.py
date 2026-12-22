@@ -133,6 +133,7 @@ class Service:
         self._secrets = set()
         self._terminal_sessions = {}
         self._visible_domains = {}
+        self._escalation_lists = {}
         self.gpu_local = False
         self.gpu_deployment_id = None
         for row in store.all('SELECT credentials FROM agents UNION ALL SELECT credentials FROM legacy_agent_credentials'):
@@ -1560,10 +1561,16 @@ class Service:
             # Polled every second per tab; keep the TTL equal to the native session re-check interval.
             cached = self._visible_domains[session] = (now + NATIVE_POLL_SECONDS, {domain['id'] for domain in domains})
         visible = cached[1]
-        return [self._escalation_request(row, owner=True) for row in self.store.all(
-            'SELECT r.*,a.name AS agent_name,a.domain_id FROM escalation_requests r '
-            'JOIN agents a ON a.id=r.agent_id WHERE r.human_id=? ORDER BY r.created DESC',
-            (identity['userid'],)) if row['domain_id'] in visible]
+        # Every tab asks every second: decrypt the history again only when a row or the visible domains changed.
+        key = (self.store.one('SELECT n FROM escalation_version')['n'], frozenset(visible), len(self._secrets))
+        known = self._escalation_lists.get(identity['userid'])
+        if not known or known[0] != key:
+            known = self._escalation_lists[identity['userid']] = (key, [
+                self._escalation_request(row, owner=True) for row in self.store.all(
+                    'SELECT r.*,a.name AS agent_name,a.domain_id FROM escalation_requests r '
+                    'JOIN agents a ON a.id=r.agent_id WHERE r.human_id=? ORDER BY r.created DESC',
+                    (identity['userid'],)) if row['domain_id'] in visible])
+        return list(known[1])
 
     async def decide_escalation(self, identity, request_id, approve):
         from .auth import Auth
