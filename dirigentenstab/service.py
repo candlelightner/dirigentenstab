@@ -27,7 +27,8 @@ from .shell_tunnel import SHELL_TUNNEL_PORT, ShellTunnel
 from .limits import (APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, RUN_SLOTS, check_host_memory, check_vm_policy, gpu_count,
                      run_slots)
 from .auth import NATIVE_POLL_SECONDS
-from .gpu import FLAGS, GPU_COMMANDS, GPU_CONTEXT, effective_policy, helper_call, policy_gain, validate_policy
+from .gpu import (FLAGS, GPU_COMMANDS, GPU_CONTEXT, effective_policy, helper_call, overview, policy_gain,
+                  validate_policy)
 from .gpu_control import Controller
 from . import platform_status
 
@@ -62,6 +63,7 @@ _CONFIGURING = ContextVar('configuring_agents', default=frozenset())
 # Set for agent runs only: people, approvals and the MCP export always ask CloudStack itself.
 SHARE_DOMAIN_READS = ContextVar('share_domain_reads', default=False)
 DOMAIN_READ_SECONDS = 5
+GPU_STATUS_SECONDS = 15  # for the Resources card; a GPU operation itself may take minutes
 READ_COMMANDS = ('list', 'get')  # not queryAsyncJobResult: it can report that a domain change is done
 DEFAULT_SUMMARY_PROMPT = 'Summarize the user request into a concise 3-6 word conversation title. Return only the title text without quotes or punctuation.'
 DEFAULT_INSTRUCTIONS = '''\
@@ -552,6 +554,18 @@ class Service:
             raise PermissionError('GPU policy administration requires a human platform administrator')
         return await helper_call(self.settings, action, session=identity['_session'], **payload)
 
+    async def gpu_overview(self, identity):
+        """GPUs, slices and unfinished operations for any signed-in administrator, without names they may not see."""
+        if identity.get('_agent_id') or identity.get('type') not in {1, 2}:
+            raise PermissionError('A CloudStack administrator account is required')
+        async with asyncio.timeout(GPU_STATUS_SECONDS):
+            data, agents, vms = await asyncio.gather(
+                helper_call(self.settings, 'status', session=identity['_session']), self.visible_agents(identity),
+                self.human_call(identity, 'listVirtualMachines', {'listall': 'true'}))
+        return overview(data, {vm['id']: vm.get('name') or vm.get('displayname') for vm in vms.get('virtualmachine', [])},
+                        {agent['id']: agent for agent in agents},
+                        {row['vm_id']: row['owner_agent'] for row in self.store.all('SELECT vm_id,owner_agent FROM vm_access')})
+
     async def _gpu_view(self, identity, agent_id):
         agent = await self.authorize(identity, agent_id)
         data = await self.gpu_admin(identity)
@@ -575,10 +589,12 @@ class Service:
             parent = {'name': data['label'](chain[-2]), 'max_allocations': allowed['max_allocations'],
                       'profiles': sorted(data['names'].get(p, p) for p in allowed['profiles'])}
         owners = {pool['uuid'] for pool in data['pools']}
+        # The helper manages one GPU; slices of the host's other GPUs cannot be assigned.
+        other = {s['uuid'] for gpu in data.get('gpus', []) if not gpu['managed'] for s in gpu['slices']}
         return {'profiles': data['names'], 'policy': self._gpu_current(data, chain[-1]), 'parent': parent,
                 'owned': [pool for pool in data['pools'] if pool['domain_id'] == agent['domain_id']],
                 'free': {d['busaddress']: d.get('vgpuprofilename', '') + ' · ' + d['busaddress']
-                         for d in data['devices'] if d.get('state') == 'Free' and d['busaddress'] not in owners}}
+                         for d in data['devices'] if d.get('state') == 'Free' and d['busaddress'] not in owners | other}}
 
     async def gpu_policy_plan(self, identity, agent_id, policy):
         """Ancestor policies (top-down) that must widen before `policy` can be saved for this agent's domain."""

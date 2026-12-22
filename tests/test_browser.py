@@ -3197,6 +3197,73 @@ async def test_browser_resources_panel_persists_state_and_shows_domain_usage(bro
 
 
 @pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_gpu_card_shows_slices_and_closes_a_stuck_operation(browser_app, width, height):
+    url, state = browser_app
+    vm, hidden = '00000000-0000-0000-0000-000000000004', '00000000-0000-0000-0000-0000000000ff'
+
+    def gpu(address, name, managed, slices):
+        return {'address': address, 'name': name, 'managed': managed, 'memory': 24576,
+                'slices': [{'uuid': i, 'profile': p, 'memory': m} for i, p, m in slices]}
+
+    def device(identifier, holder=None):
+        return {'busaddress': identifier, 'gpudevicetype': 'MDEV', 'managedstate': 'Managed',
+                'state': 'Allocated' if holder else 'Free', **({'virtualmachineid': holder} if holder else {})}
+    status = json.dumps({
+        'gpus': [gpu('0000:07:00.0', 'NVIDIA Corporation GP102GL [Tesla P40]', True,
+                     [(i, 'GRID P40-8Q', 8192) for i in ('a1', 'a2', 'a3')]),
+                 gpu('0000:41:00.0', 'NVIDIA Corporation GP102GL [Tesla P40]', False,
+                     [('b1', 'GRID P40-12Q', 12288), ('b2', 'GRID P40-2Q', 2048)]),
+                 gpu('0000:81:00.0', 'NVIDIA Corporation GP102GL [Tesla P40]', False, [])],
+        'devices': [device('a1', vm), device('a2'), device('b1', hidden)], 'profiles': [],
+        'pools': [{'uuid': 'a2', 'domain_id': 'main-domain', 'profile': 'nvidia-51'}],
+        'operations': [{'id': 'stuck-operation', 'phase': 'preparing', 'updated': time.time() - 35 * 86400,
+                        'command': 'startVirtualMachine', 'agent_id': 'research', 'vm_id': vm, 'vm_name': None}]})
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': width, 'height': height})
+        await login(page, url)
+        await ensure_navigation_open(page)
+        panel = page.locator('.q-expansion-item').first
+        await panel.get_by_text('Resources', exact=True).click()
+        await playwright.expect(panel).to_contain_text('The GPU helper or CloudStack is not reachable.', timeout=15000)
+        await playwright.expect(panel).to_contain_text('Domain Agents')  # the rest of the panel works without the helper
+        (state / 'gpu-status.json').write_text(status)
+        await page.reload()
+        await wait_ready(page)
+        await ensure_navigation_open(page)
+        blocks = panel.get_by_role('group')
+        await playwright.expect(blocks).to_have_count(3, timeout=15000)
+        first = panel.get_by_role('group', name='Tesla P40 · 07:00.0', exact=True)
+        await playwright.expect(first).to_contain_text('8.0 GB of 24.0 GB in use')
+        await playwright.expect(first).to_contain_text('GRID P40-8Q · 8.0 GB · research-vm (Research Admin)')
+        await playwright.expect(first).to_contain_text('GRID P40-8Q · 8.0 GB · free for Agents')
+        await playwright.expect(blocks.nth(1)).to_contain_text('GRID P40-12Q · 12.0 GB · in use')
+        await playwright.expect(blocks.nth(2)).to_contain_text('No slices yet')
+        await playwright.expect(panel).to_contain_text('Start VM research-vm (Research Admin)')
+        await playwright.expect(panel).to_contain_text('preparing for 35 d')
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        overflow = "els => els.filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.innerText)"
+        assert await panel.locator('div').evaluate_all(overflow) == []
+        await panel.get_by_text('GPUs', exact=True).scroll_into_view_if_needed()
+        await page.screenshot(path=str(state / f'gpu-card-{width}.png'))
+        await blocks.last.scroll_into_view_if_needed()
+        await page.screenshot(path=str(state / f'gpu-card-{width}-end.png'))
+        resume = panel.get_by_role('button', name='Resume: Start VM research-vm', exact=True)
+        await resume.focus()
+        await page.keyboard.press('Enter')
+        await page.get_by_text('Resume the saved GPU plan?', exact=True).wait_for()
+        await page.wait_for_timeout(300)
+        await page.screenshot(path=str(state / f'gpu-resume-{width}.png'))
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await page.get_by_role('button', name='Cancel', exact=True).click()
+        await playwright.expect(resume).to_be_visible()
+        await panel.get_by_role('button', name='Reconcile: Start VM research-vm', exact=True).click()
+        await page.get_by_text('GPU operation closed', exact=True).wait_for()
+        await playwright.expect(panel).not_to_contain_text('Start VM research-vm')
+        await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
 async def test_browser_quick_switcher_filters_and_navigates_to_agent_and_vm(browser_app, width, height):
     url, state = browser_app
     async with playwright.async_playwright() as p:

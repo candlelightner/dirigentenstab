@@ -34,7 +34,7 @@ Every hub agent run receives three ordered layers:
 - Never resubmit a GPU deploy/start/stop/scale after a lost response or timeout.
 - Call `execution_state`: for GPU operations it queries the host controller for `gpu_operation_id` and updates completed/failed outcomes automatically.
 - If still unresolved, call `recover_operation(gpu_operation_id)` to resume/bind the saved operation.
-- Only call `recover_operation(gpu_operation_id, abandon=true)` after `listVirtualMachines` proves no usable VM exists; platform admins can also reconcile or resume saved GPU plans in **Platform settings → GPU → GPU operation recovery**.
+- Only call `recover_operation(gpu_operation_id, abandon=true)` after `listVirtualMachines` proves no usable VM exists; platform admins can also reconcile or resume saved GPU plans in **Platform settings → GPU → GPU operation recovery** or in the GPU card of **Resources**.
 
 ## 5. Local Inference: Timeouts & Tool Calling
 

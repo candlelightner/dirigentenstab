@@ -1,9 +1,11 @@
+import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
 from cryptography.fernet import Fernet
 
-from dirigentenstab.gpu import describe_plan, validate_policy
+from dirigentenstab.gpu import describe_plan, overview, validate_policy
 from dirigentenstab.service import Service
 from dirigentenstab.store import Store
 
@@ -237,3 +239,115 @@ async def test_device_dismissal_changes_nothing(environment):
     e = environment
     decided = await e.service.decide_escalation(e.owner, (await devices(e, UUIDS))['id'], False)
     assert decided['status'] == 'deferred' and not [c for c in e.calls if c[0] in {'release', 'claim'}]
+
+
+def gpu(address, name, managed, memory, *slices):
+    return {'address': address, 'name': name, 'managed': managed, 'memory': memory,
+            'slices': [{'uuid': i, 'profile': profile, 'memory': size} for i, profile, size in slices]}
+
+
+def device(identifier, profile, state='Free', vm=None, **extra):
+    return {'busaddress': identifier, 'vgpuprofilename': profile, 'state': state, 'managedstate': 'Managed',
+            **({'virtualmachineid': vm, 'virtualmachinename': 'leak-' + vm} if vm else {}), **extra}
+
+
+def gpu_status(gpus, devices, pools=(), operations=(), **extra):
+    return {'gpus': gpus, 'devices': devices, 'pools': list(pools), 'operations': list(operations),
+            'profiles': [{'id': 'nvidia-51', 'name': 'GRID P40-8Q', 'memory': 8192}], **extra}
+
+
+THREE = gpu_status(
+    [gpu('0000:07:00.0', 'Tesla P40', True, 24576, ('b', 'GRID P40-8Q', 8192), ('a', 'GRID P40-8Q', 8192), ('c', 'GRID P40-8Q', 8192)),
+     gpu('0000:41:00.0', 'Tesla P40', False, 24576, ('d', 'GRID P40-12Q', 12288), ('e', 'GRID P40-2Q', 2048)),
+     gpu('0000:81:00.0', None, False, 49152)],
+    [device('a', 'GRID P40-8Q', 'Allocated', 'vm-1'), device('b', 'GRID P40-8Q'),
+     device('c', 'GRID P40-8Q', managedstate='Unmanaged'), device('d', 'GRID P40-12Q', 'Allocated', 'vm-2')],
+    [{'uuid': 'b', 'domain_id': 'child', 'profile': 'nvidia-51'}],
+    [{'id': 'op-1', 'phase': 'preparing', 'updated': 1, 'command': 'startVirtualMachine', 'agent_id': 'child',
+      'vm_id': 'vm-1', 'vm_name': None},
+     {'id': 'op-2', 'phase': 'dispatching', 'updated': 1, 'command': 'deployVirtualMachine', 'agent_id': 'sibling',
+      'vm_id': None, 'vm_name': 'secret-name'},
+     {'id': 'op-3', 'phase': 'completed', 'updated': 1}])
+AGENTS = {'child': {'name': 'Child Agent', 'domain_id': 'child'}}
+
+
+def rows(block):
+    return [(s['profile'], s['state'], s['vm'], s['agent']) for s in block['slices']]
+
+
+def test_overview_without_and_with_several_gpus():
+    empty = overview(gpu_status([], []), {}, {}, {})
+    assert empty == {'gpus': [], 'operations': [], 'outdated': False}
+    result = overview(THREE, {'vm-1': 'web-1'}, AGENTS, {'vm-1': 'child', 'vm-2': 'sibling'})
+    first, second, third = result['gpus']
+    assert [(g['name'], g['address'], g['managed'], g['used'], g['memory']) for g in result['gpus']] == [
+        ('Tesla P40', '07:00.0', True, 8192, 24576), ('Tesla P40', '41:00.0', False, 12288, 24576),
+        ('GPU', '81:00.0', False, 0, 49152)]
+    assert rows(first) == [('GRID P40-8Q', 'in use', 'web-1', 'Child Agent'), ('GRID P40-8Q', 'free', None, 'Child Agent'),
+                           ('GRID P40-8Q', 'reserved', None, None)]
+    # Not in CloudStack's list: reserved. Mixed profiles stay apart.
+    assert rows(second) == [('GRID P40-12Q', 'in use', None, None), ('GRID P40-2Q', 'reserved', None, None)]
+    assert third['slices'] == []
+    stale = overview(gpu_status([gpu('0000:07:00.0', 'P40', True, 24576)], [device('x', 'GRID P40-8Q')]), {}, {}, {})
+    assert [rows(block) for block in stale['gpus']] == [[], [('GRID P40-8Q', 'missing on the host', None, None)]]
+
+
+def test_overview_never_carries_hidden_names():
+    result = overview(THREE, {}, {}, {'vm-1': 'child', 'vm-2': 'sibling'})
+    text = json.dumps(result)
+    assert not any(hidden in text for hidden in ('leak', 'secret-name', 'Child', 'sibling', 'vm-1', 'vm-2'))
+    assert [o['id'] for o in result['operations']] == ['op-1', 'op-2']
+    visible = overview(THREE, {'vm-1': 'web-1'}, AGENTS, {})['operations']
+    assert [(o['vm'], o['agent']) for o in visible] == [('web-1', 'Child Agent'), (None, None)]
+
+
+def test_overview_from_an_older_helper():
+    old = gpu_status([], [device('a', 'GRID P40-8Q', 'Allocated', 'vm-1', gpucardname='Tesla P40', parentgpudeviceid='1'),
+                          device('b', 'GRID V100-16Q', gpucardname='Tesla V100', parentgpudeviceid='2')],
+                     operations=[{'id': 'op-1', 'phase': 'preparing', 'updated': 1}])
+    del old['gpus']
+    result = overview(old, {'vm-1': 'web-1'}, {}, {})
+    assert result['outdated'] and [(g['name'], g['address'], g['memory'], g['used']) for g in result['gpus']] == [
+        ('Tesla P40', None, None, 8192), ('Tesla V100', None, None, 0)]
+    assert result['operations'][0]['command'] is None and result['operations'][0]['id'] == 'op-1'
+
+
+async def test_overview_service_uses_the_viewers_own_vm_list(environment, monkeypatch):
+    e, asked = environment, []
+
+    async def helper_call(settings, action, **payload):
+        asked.append((action, payload))
+        return THREE
+
+    async def human_call(identity, command, params=None):
+        return {'listDomains': {'domain': [d for d in DOMAINS if identity['type'] == 1 or d['id'] == 'sibling']},
+                'listVirtualMachines': {'virtualmachine': [{'id': 'vm-1', 'name': 'web-1'}] if identity['type'] == 1 else []}}[command]
+    monkeypatch.setattr('dirigentenstab.service.helper_call', helper_call)
+    e.service.human_call = human_call
+    e.store.execute('INSERT INTO vm_access(vm_id,owner_agent,username,private_key) VALUES(?,?,?,?)', ('vm-1', 'child', 'u', b''))
+    owner = await e.service.gpu_overview(e.owner)
+    assert rows(owner['gpus'][0])[0] == ('GRID P40-8Q', 'in use', 'web-1', 'Child Agent')
+    limited = await e.service.gpu_overview({**e.owner, 'type': 2})
+    assert rows(limited['gpus'][0])[0] == ('GRID P40-8Q', 'in use', None, None)
+    assert 'web-1' not in json.dumps(limited) and 'Child' not in json.dumps(limited)
+    assert asked == [('status', {'session': 'session'})] * 2
+    with pytest.raises(PermissionError):
+        await e.service.gpu_overview({**e.owner, '_agent_id': 'child'})
+
+    async def slow(settings, action, **payload):
+        await asyncio.sleep(5)
+    monkeypatch.setattr('dirigentenstab.service.helper_call', slow)
+    monkeypatch.setattr('dirigentenstab.service.GPU_STATUS_SECONDS', .01)
+    with pytest.raises(TimeoutError):
+        await e.service.gpu_overview(e.owner)
+
+
+async def test_only_slices_of_the_managed_gpu_can_be_assigned(environment, monkeypatch):
+    status = gpu_status([gpu('0000:07:00.0', 'P40', True, 24576, ('a', 'GRID P40-8Q', 8192)),
+                         gpu('0000:41:00.0', 'P40', False, 24576, ('b', 'GRID P40-8Q', 8192))],
+                        [device('a', 'GRID P40-8Q'), device('b', 'GRID P40-8Q')], domains=DOMAINS, policies={})
+
+    async def helper_call(settings, action, **payload):
+        return status
+    monkeypatch.setattr('dirigentenstab.service.helper_call', helper_call)
+    assert set((await environment.service.gpu_agent_settings(environment.owner, 'main'))['free']) == {'a'}
