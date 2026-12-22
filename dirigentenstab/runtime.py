@@ -155,6 +155,66 @@ def repeat_notice(tool, args):
     return f'{start}; no new {thing} was created. To create another {thing} on purpose, use a different name.'
 
 
+def _clip(value, size):
+    if isinstance(value, str):
+        return value if len(value) <= size else value[:size] + '… [truncated]'
+    if isinstance(value, dict):
+        return {key: _clip(item, size) for key, item in value.items()}
+    return [_clip(item, size) for item in value] if isinstance(value, list) else value
+
+
+def _one_line(*parts):
+    return ' '.join(' '.join(str(part) for part in parts if part).split())[:200]
+
+
+def _action_line(item):
+    args, result = item.get('args') or [], item.get('result')
+    native = item.get('tool') == 'execute' and len(args) > 2
+    if isinstance(result, dict):  # keep the created resource's id: it is what a later step needs
+        result = next((value['id'] for value in (result, *result.values())
+                       if isinstance(value, dict) and value.get('id')), None)
+    return _one_line(item.get('tool'), args[1] if native else '', json.dumps(args[2])[:80] if native else '',
+                     '->', item.get('status'), f'id={result}' if isinstance(result, str) else '')
+
+
+def bounded_state(actions, activity, escalations, escalation_limit, limit):
+    """execution_state within the tool output limit: open and recent entries in full, older ones as one line.
+
+    Running or uncertain actions and undecided escalations are never left out; only their long values shrink."""
+    open_actions = {key for key, item in actions.items() if item.get('status') in {'running', 'uncertain'}}
+    waiting = [row for row in escalations if row['status'] in {'pending', 'applying'}]
+    decided = [row for row in escalations if row not in waiting]  # newest first
+    done = [key for key in actions if key not in open_actions]  # oldest first
+
+    def build(recent, size, older):
+        full = set(done[len(done) - recent:]) if recent else set()
+        shown = {key: _clip(item, size) for key, item in actions.items() if key in open_actions or key in full}
+        lines = {
+            'older_actions': [_action_line(actions[key]) for key in done if key not in full],
+            'older_tool_activity': [_one_line(e['type'], e.get('name'), e.get('target'), 'failed' if e.get('failed') else '')
+                                    for e in activity[:len(activity) - recent]],
+            'older_escalation_requests': [_one_line(row['id'], row['command'], row['status'])
+                                          for row in reversed(decided[recent:])],
+        }
+        result = {'actions': shown, 'tool_activity': _clip(activity[len(activity) - recent:], size) if recent else [],
+                  'escalation_requests': _clip([*waiting, *decided[:recent]], size),
+                  'escalation_limit': escalation_limit}
+        for name, entries in lines.items():
+            kept = entries if older is None else entries[len(entries) - older:] if older else []
+            if kept:
+                result[name] = kept
+            if len(kept) < len(entries):
+                result.setdefault('omitted', {})[name] = len(entries) - len(kept)
+        return result
+
+    for recent, size, older in ((10, 8000, None), (5, 2000, None), (2, 1000, None), (2, 1000, 100), (1, 500, 30),
+                                (0, 500, 10), (0, 200, 0), (0, 60, 0)):
+        result = build(recent, size, older)
+        if len(json.dumps(result, default=str)) <= limit:
+            break
+    return result
+
+
 def load_history(value, *, close_pending=True):
     """Recover usage metadata damaged by v0.1.2's token-name secret redaction."""
     for message in value:
@@ -1369,16 +1429,14 @@ class Runtime:
                 "ORDER BY (status IN ('pending', 'applying')) DESC, created DESC LIMIT 20",
                 (agent_id,),
             )
-            result = {
-                'actions': state.get('mutations', {}),
-                'tool_activity': [e for e in budget.get('events', []) if e['type'] in {'tool_call', 'tool_result'}],
-                'escalation_requests': [
+            return bounded_state(
+                self.service.redact(state.get('mutations', {})),
+                self.service.redact([e for e in budget.get('events', []) if e['type'] in {'tool_call', 'tool_result'}]),
+                self.service.redact([
                     {key: row[key] for key in ('id', 'command', 'description', 'status', 'result', 'created', 'updated')}
                     for row in (self.service._escalation_request(r) for r in esc_rows)
-                ],
-                'escalation_limit': escalation_limit,
-            }
-            return self.service.redact(result)
+                ]),
+                escalation_limit, self.service.settings.max_output)
 
         @agent.tool_plain(sequential=True)
         async def platform_status() -> dict:

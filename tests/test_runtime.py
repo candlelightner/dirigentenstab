@@ -3045,3 +3045,27 @@ async def test_checkpoints_do_not_rewrite_an_unchanged_history(service, monkeypa
     kinds = [p['part_kind'] for m in restored['messages'] for p in m['parts']]
     assert kinds == ['user-prompt', 'tool-call', 'tool-return', 'text']
     assert [e['type'] for e in restored['runs'][0]['events']][-1] == 'run_end'
+
+
+def test_execution_state_stays_within_the_output_limit_and_keeps_what_recovery_needs():
+    actions = {f'key{n}': {'status': 'complete', 'tool': 'execute', 'call_id': f'c{n}',
+                           'args': ['parent', 'deployVirtualMachine', {'name': f'vm{n}'}],
+                           'result': {'virtualmachine': {'id': f'id{n}', 'note': 'x' * 4096}}} for n in range(150)}
+    lost = {'status': 'uncertain', 'tool': 'execute', 'call_id': 'lost', 'deployment_id': 'deployment-7',
+            'args': ['parent', 'deployVirtualMachine', {'name': 'lost', 'userdata': 'u' * 100000}]}
+    actions = {'lost': lost, **actions}
+    activity = [{'type': 'tool_result', 'name': 'execute_api', 'target': f't{n}', 'content': 'y' * 4096} for n in range(300)]
+    escalations = [{'id': f'e{n}', 'command': 'x', 'description': 'd', 'status': 'pending' if n == 19 else 'approved',
+                    'result': 'r' * 4096, 'created': n, 'updated': n} for n in range(20)]
+    for limit in (65536, 4000):
+        state = runtime.bounded_state(actions, activity, escalations, 3, limit)
+        assert len(json.dumps(state)) <= limit
+        assert state['actions']['lost']['status'] == 'uncertain'
+        assert state['actions']['lost']['deployment_id'] == 'deployment-7'
+        assert state['actions']['lost']['args'][2]['name'] == 'lost'
+        assert any(row['id'] == 'e19' for row in state['escalation_requests'])
+    full = runtime.bounded_state(actions, activity, escalations, 3, 65536)
+    assert full['actions']['key149']['result']['virtualmachine']['id'] == 'id149'
+    assert any('vm100' in line and 'id=id100' in line for line in full['older_actions'])
+    small = runtime.bounded_state({'a': lost}, [], [], 3, 65536)
+    assert 'omitted' not in small and 'older_actions' not in small
