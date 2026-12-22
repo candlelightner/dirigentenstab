@@ -45,6 +45,28 @@ async def test_browser_accepts_the_fixture_certificate_without_retrying(browser_
         await browser.close()
 
 
+@pytest.mark.parametrize('engine', ['chromium', 'firefox'])
+async def test_browser_click_held_across_a_server_update_still_selects(browser_app, engine):
+    # NiceGUI before 3.19 rebuilt every template slot (the tree labels) on each update, so a click that spanned one
+    # was lost. The sidebar status line ("updated N s ago") is updated every few seconds.
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await getattr(p, engine).launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        await login(page, url)
+        await page.get_by_label('Search agents and domains', exact=True).fill('Research Admin')
+        await tree_settled(page)
+        label = page.locator('.q-tree').get_by_text('Research Admin', exact=True)
+        await label.hover()
+        status = page.locator('.q-drawer').get_by_text('CloudStack connected')
+        before = await status.inner_text()
+        await page.mouse.down()
+        await playwright.expect(status).not_to_have_text(before, timeout=15000)  # status is refreshed every 5 s
+        await page.mouse.up()
+        await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
+        await browser.close()
+
+
 def start_fixture(tmp_path):
     """Start the fixture on a free port. A port freed by bind(0) can be taken by another xdist worker before the
     server binds it, so retry on a new port when the server dies with 'address already in use'."""
