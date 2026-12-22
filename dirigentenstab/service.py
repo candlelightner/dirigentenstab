@@ -24,7 +24,7 @@ from .diagnostics import OperationError
 from .hierarchy import validate_child
 from . import shell_image
 from .shell_tunnel import SHELL_TUNNEL_PORT, ShellTunnel
-from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, check_vm_policy, gpu_count
+from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, RUN_SLOTS, check_vm_policy, gpu_count, run_slots
 from .auth import NATIVE_POLL_SECONDS
 from .gpu import FLAGS, GPU_COMMANDS, GPU_CONTEXT, effective_policy, helper_call, policy_gain, validate_policy
 from .gpu_control import Controller
@@ -1528,6 +1528,20 @@ class Service:
         self.store.execute("INSERT INTO platform_settings VALUES('escalation_request_limit',?) "
                            'ON CONFLICT(name) DO UPDATE SET value=excluded.value', (str(value),))
         self.store.audit(identity['userid'], 'configure-escalation-request-limit')
+
+    def run_slots(self):
+        return run_slots(self.store)
+
+    def save_run_slots(self, identity, value):
+        if identity.get('_agent_id') or identity.get('type') != 1:
+            raise PermissionError('Platform administrator required')
+        if type(value) is not int or not RUN_SLOTS[0] <= value <= RUN_SLOTS[1]:
+            raise ValueError(f'Runs at the same time must be a whole number from {RUN_SLOTS[0]} to {RUN_SLOTS[1]}')
+        self.store.execute("INSERT INTO platform_settings VALUES('run_slots',?) "
+                           'ON CONFLICT(name) DO UPDATE SET value=excluded.value', (str(value),))
+        if runtime := getattr(self, 'runtime', None):
+            runtime.resize_slots(value)
+        self.store.audit(identity['userid'], 'configure-run-slots')
 
     async def escalation_access(self, agent):
         chain = await self.agent_chain(agent)

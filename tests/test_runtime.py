@@ -1422,7 +1422,7 @@ async def test_escalation_tool_queues_then_agent_can_pause_without_holding_execu
     assert request['status'] == 'pending' and request['run_id'] == result['operation_id']
     assert service.store.open(request['params']) == {'name': 'Requested offering'}
     assert request['command'] == 'createVgpuProfile'
-    assert manager.slots._value == 4
+    assert manager.slots.used == 0
 
 
 @pytest.mark.parametrize('disabled_before_dispatch', [False, True])
@@ -3203,7 +3203,7 @@ async def test_waiting_for_the_provider_is_interrupted_at_once(service, monkeypa
             break
         await asyncio.sleep(0.01)
     assert waiting['attempt'] == 1 and 'rate limit' in waiting['message']
-    assert not manager.slots.locked() and manager.slots._value == 4  # no run slot is held while waiting
+    assert manager.slots.used == 0  # no run slot is held while waiting
     healthy.append(1)
     async with asyncio.timeout(3):
         if interrupt == 'stop':

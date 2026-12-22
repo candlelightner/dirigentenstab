@@ -13,6 +13,8 @@ from pathlib import Path
 
 import asyncssh
 
+from .limits import GUEST_COMMANDS_PER_SLOT, RUN_SLOTS, Slots
+
 
 MAX_FILE = 8 * 1024 * 1024
 MAX_ASSET = 512 * 1024 * 1024
@@ -71,7 +73,7 @@ def clipped(output, redact):
 class Guest:
     def __init__(self, service):
         self.service = service
-        self.slots = asyncio.Semaphore(4)
+        self.slots = Slots(RUN_SLOTS[2] * GUEST_COMMANDS_PER_SLOT)  # the runtime follows the platform setting
 
     async def approved_assets(self, agent_id):
         """Operator-staged metadata only; binary contents and host paths never enter model context."""

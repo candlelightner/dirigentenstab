@@ -616,6 +616,9 @@ async def test_cloudstack_dashboard_header_mobile_and_platform_configuration(bro
         limit = page.get_by_label('Open escalation requests per agent', exact=True)
         await playwright.expect(limit).to_have_value('3')
         await limit.fill('2')
+        slots = page.get_by_label('Runs at the same time', exact=True)
+        await playwright.expect(slots).to_have_value('4')
+        await slots.fill('6')
         await page.get_by_label('CloudStack Dashboard URL', exact=True).fill('https://another.tailnet.invalid/client')
         await page.get_by_role('button', name='Save', exact=True).click()
         await page.get_by_role('dialog').wait_for(state='hidden')
@@ -628,6 +631,7 @@ async def test_cloudstack_dashboard_header_mobile_and_platform_configuration(bro
         await page.get_by_role('button', name='Settings', exact=True).click()
         await page.get_by_role('button', name='Platform settings', exact=True).click()
         await playwright.expect(limit).to_have_value('2')
+        await playwright.expect(slots).to_have_value('6')
         await browser.close()
 
 

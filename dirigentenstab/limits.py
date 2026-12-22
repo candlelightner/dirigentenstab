@@ -1,9 +1,83 @@
-"""GPU preflight checks; CloudStack retains atomic quota accounting and permissions."""
+"""GPU preflight checks; CloudStack retains atomic quota accounting and permissions. Also the hub's own run slots."""
+import asyncio
+from collections import deque
+from contextlib import suppress
 
 APP_ROOT_AGENT = '00000000000000000000000000000001'
 GLOBAL_ADMIN_AGENT = '00000000000000000000000000000002'
 VM_POLICY_COMMANDS = frozenset({'deployVirtualMachine', 'startVirtualMachine', 'rebootVirtualMachine', 'scaleVirtualMachine',
                                 'restoreVirtualMachine', 'recoverVirtualMachine', 'changeServiceForVirtualMachine'})
+
+RUN_SLOTS = (1, 32, 4)  # min, max, default: runs that may use their model at the same time
+GUEST_COMMANDS_PER_SLOT = 4  # a run waiting for a guest command holds no slot, so more commands than runs can be active
+
+
+def run_slots(store):
+    row = store.one("SELECT value FROM platform_settings WHERE name='run_slots'")
+    return int(row['value']) if row else RUN_SLOTS[2]
+
+
+class Slots:
+    """A semaphore served strictly in order whose limit can change while others wait."""
+
+    def __init__(self, limit):
+        self.limit, self.used, self._waiting = limit, 0, deque()
+
+    def locked(self):
+        return self.used >= self.limit
+
+    def resize(self, limit):
+        """A lower limit takes nothing away: slots are not given out again until enough have come back."""
+        self.limit = limit
+        self._grant()
+
+    def _grant(self):
+        while self._waiting and self.used < self.limit:
+            place = self._waiting.popleft()
+            if not place.done():
+                self.used += 1
+                place.set_result(None)
+
+    async def acquire(self):
+        place = asyncio.get_running_loop().create_future()
+        self._waiting.append(place)
+        self._grant()
+        try:
+            await place
+        except asyncio.CancelledError:
+            if place.cancelled():
+                with suppress(ValueError):
+                    self._waiting.remove(place)
+            else:  # stopped in the moment the slot was given
+                self.release()
+            raise
+
+    def release(self):
+        self.used -= 1
+        self._grant()
+
+    async def __aenter__(self):
+        await self.acquire()
+
+    async def __aexit__(self, *exc):
+        self.release()
+
+
+class RunSlot:
+    """The slot of one run. Taking it twice or giving it back twice changes nothing, so any wait may give it back."""
+
+    def __init__(self, slots):
+        self.slots, self.held = slots, False
+
+    async def take(self):
+        if not self.held:
+            await self.slots.acquire()
+            self.held = True
+
+    def release(self):
+        if self.held:
+            self.held = False
+            self.slots.release()
 
 
 def gpu_count(offering):

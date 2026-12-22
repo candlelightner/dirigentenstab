@@ -11,6 +11,7 @@ from .runtime import provider_models, test_provider
 from .diagnostics import diagnose
 from .gpu import describe_plan
 from .health import load_provider_usage, usage_rows
+from .limits import RUN_SLOTS
 from .service import SHELL_HOME_GIB
 from .web_mcp_export import keys_panel
 from .web_resources import ago
@@ -263,6 +264,10 @@ def setup_admin_dialogs(ctx):
             request_limit = ui.number('Open escalation requests per agent', value=service.escalation_request_limit(),
                                       min=1, step=1, precision=0).classes('w-full')
             ui.label('Global limit across all conversations. Pending requests and commands being applied count as open.').classes('text-sm')
+            slots = ui.number('Runs at the same time', value=service.run_slots(), min=RUN_SLOTS[0], max=RUN_SLOTS[1],
+                              step=1, precision=0).classes('w-full').mark('run-slots')
+            ui.label('How many runs of all agents may use their model at once; others queue. A run waiting for a long command '
+                     'does not count. Applies at once.').classes('text-sm')
             hosts = set(service.agent_shell_hosts())
             names = {vm['id']: vm.get('displayname') or vm['name'] for vm in ctx.state['data'].get('vms', []) if vm['id'] in hosts}
             saved = service.store.one("SELECT value FROM platform_settings WHERE name='agent_shell_host'")
@@ -348,10 +353,13 @@ def setup_admin_dialogs(ctx):
                     if (type(request_limit.value) not in {int, float} or not math.isfinite(request_limit.value)
                             or request_limit.value < 1 or int(request_limit.value) != request_limit.value):
                         raise ValueError('Open escalation requests per agent must be a positive whole number')
+                    if type(slots.value) not in {int, float} or slots.value not in range(RUN_SLOTS[0], RUN_SLOTS[1] + 1):
+                        raise ValueError(f'Runs at the same time must be a whole number from {RUN_SLOTS[0]} to {RUN_SLOTS[1]}')
                     await service.save_owner_ssh_key(actor_identity, owner_key.value or '')
                     if dialog.is_deleted:
                         return
                     service.save_escalation_request_limit(actor_identity, int(request_limit.value))
+                    service.save_run_slots(actor_identity, int(slots.value))
                     service.save_dashboard_url(actor_identity, url.value or '')
                     service.save_agent_shell_host(actor_identity, shell_host.value or '')
                     if (type(home_gib.value) not in {int, float} or not math.isfinite(home_gib.value)

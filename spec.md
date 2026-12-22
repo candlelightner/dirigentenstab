@@ -294,7 +294,14 @@ account or registration system; roles come solely from CloudStack.
   conversation in the selector carries a compact running, queued, blocked/paused,
   or unread-output marker, and the sidebar tree dots agents with unread or
   blocked/paused conversations. Opening a conversation marks it seen (tracked per
-  human). A run waiting for one of the 4 global run slots shows as Queued.
+  human). A run waiting for one of the global run slots shows as Queued.
+  The platform setting "Runs at the same time" (1-32, default 4, effective at once)
+  sets how many runs of all agents may use their model together. Slots are given in
+  the order runs asked. A run keeps its slot across short tool calls, gives it back
+  when a tool takes longer than 2 seconds (guest commands, CloudStack jobs) or its
+  provider fails and it waits to retry, and takes one again before its next model
+  step. Stop, Send now and configuration changes work while it waits. Up to four
+  guest commands per slot run at once.
   The page title carries the unread count, e.g. `(2) Dirigentenstab`. An opt-in
   "Desktop notifications" switch in Settings (stored per browser in
   localStorage, asks for Notification permission when turned on) shows a Web
