@@ -953,7 +953,7 @@ def setup_chat(ctx):
                 events = [{'tag': f'run:{row["operation_id"]}:{row["status"]}', 'title': 'Run ' + ('paused' if row['status'] == 'interrupted' else row['status']),
                            'body': row['title'], 'agent': row['agent_id'], 'conversation': row['id']}
                           for row in rows if row['status'] in ('completed', 'failed', 'interrupted') and runs[row['id']] != notified['runs'].get(row['id'])]
-                if len(pending) > len(notified['pending']):
+                if len(pending) > len(notified['pending']) and not ctx.push_device:  # push already tells this device
                     events.append({'tag': 'escalation:' + ','.join(pending), 'title': 'Escalation request waiting',
                                    'body': f'{len(pending)} pending', 'agent': None, 'conversation': None})
             unread = sum(activity_marker(row) in ('unread', 'blocked') for row in rows)

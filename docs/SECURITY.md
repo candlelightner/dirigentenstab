@@ -60,6 +60,14 @@ MCP server instructions, model sampling and elicitation are disabled. Tool descr
 
 Generic external tools may have side effects even when their metadata claims otherwise. Every MCP call therefore uses durable mutation tracking and its tool-call identity. Completed results are reused; ambiguous failures are not automatically replayed and require administrator review. Disabling an endpoint prevents new calls but cannot undo a request already accepted remotely.
 
+## Push notifications
+
+Push notifications are off until a root administrator switches them on for a browser. The hub then sends one HTTPS request per escalation request and device to the push service that browser's vendor runs. The message is encrypted for that browser (RFC 8291) and contains only the agent's displayed name. The push service still learns the hub's address on the internet, the time of each message, its approximate size and an opaque topic per agent, derived with the hub's signing key so that nobody else can recognise the agent. It does not learn `PUBLIC_ORIGIN` or the hub's host name: the contact the VAPID standard asks for is this project's public address, the same for every installation. The name is visible on the lock screen according to the device's own settings, also after signing out of the hub: switch push off on a device you give away.
+
+Endpoint, browser keys and the hub's signing key are sealed with the master key. The endpoint is supplied by the browser and requested by the server, so it is treated as hostile: HTTPS on port 443 only, no credentials in it, no redirects, no proxy, bounded time, and the response body is not read. The host name is resolved once per message, refused if any answer is a private, loopback, link-local, tailnet, multicast or otherwise non-public address, and the connection goes to exactly the checked address while TLS verifies the name.
+
+Only the human whose conversation raised the request is told, after CloudStack confirms through Global Admin's identity that this human is still an enabled root administrator and that the agent's domain exists for them. If CloudStack cannot be asked, nothing is sent. Lost authority deletes all of that human's subscriptions; a 404 or 410 from the push service deletes that device's. The notification itself grants nothing: opening the request and deciding it need a valid session.
+
 ## Operations
 
 Keep `.env`, `secrets/`, databases and host setup state outside Git. Host setup logs and bootstrap identities are root-private. Never paste them into issues or model chats. Debug logging in CloudStack can contain sensitive API information; use INFO logging and revoke keys if diagnostic output exposes them.

@@ -5,7 +5,7 @@ import inspect
 import logging
 import secrets
 import time
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 
 import httpx
 from fastapi import Request
@@ -34,6 +34,11 @@ RETRY_PAGE = '''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Dirigentenstab</title></head>
 <body style="font:16px system-ui,sans-serif;margin:2rem"><h1>CloudStack unreachable, retrying</h1>
 <p role="status">You are still signed in. This page reloads every few seconds.</p></body></html>'''
+
+
+def with_approval(path, approval):
+    """Carry a tapped push notification's target through the sign-in page."""
+    return path + ('&' if '?' in path else '?') + urlencode({'approval': approval}) if approval else path
 
 
 def transient(exc):
@@ -205,7 +210,8 @@ class SessionGuard:
         path = scope['path']
         if scope['type'] == 'http' and (path == '/mcp' or path.startswith('/mcp/')):
             return await self.app(scope, receive, send)  # Bearer-only MCP export: no cookies, no browser Origin
-        public = path in {'/login', '/auth/login', '/healthz', '/readyz', '/metrics', '/signet.svg'}
+        public = path in {'/login', '/auth/login', '/healthz', '/readyz', '/metrics', '/signet.svg',
+                          '/icon.png', '/manifest.webmanifest'}  # the browser fetches a manifest without cookies
         headers = Headers(scope=scope)
         unsafe = scope['type'] == 'websocket' or scope.get('method') not in {'GET', 'HEAD', 'OPTIONS'}
         if unsafe and headers.get('origin') != self.origin:
@@ -221,7 +227,8 @@ class SessionGuard:
                             scope, receive, send)
                     return await self.reject(scope, receive, send, 503)
                 if landing:
-                    return await RedirectResponse('/login', status_code=303)(scope, receive, send)
+                    return await RedirectResponse(with_approval('/login', request.query_params.get('approval')),
+                                                  status_code=303)(scope, receive, send)
                 return await self.reject(scope, receive, send, 401)
         async def secure_send(message):
             if message['type'] == 'http.response.start':
@@ -257,6 +264,7 @@ def attach(app, auth, settings):
 
     @app.post('/auth/login')
     async def login(request: Request):
+        form = {}
         try:
             form = await fields(request)
             # request.client honours X-Forwarded-For only from the peers in FORWARDED_ALLOW_IPS (uvicorn).
@@ -265,17 +273,17 @@ def attach(app, auth, settings):
             old = request.cookies.get(COOKIE)
             if old:
                 await auth.revoke(old)
-            response = RedirectResponse('/', status_code=303)
+            response = RedirectResponse(with_approval('/', form.get('approval')), status_code=303)
             # No max_age: a browser-session cookie. The sliding server-side `expires` is the only authority, and
             # websocket-driven activity cannot refresh a cookie, so a fixed max_age would cut active sessions short.
             response.set_cookie(COOKIE, token, httponly=True, secure=True, samesite='strict', path='/')
             return response
         except TooManyAttempts:
-            return RedirectResponse('/login?failed=limit', status_code=303)
+            return RedirectResponse(with_approval('/login?failed=limit', form.get('approval')), status_code=303)
         except (httpx.HTTPError, CloudError):
-            return RedirectResponse('/login?failed=unreachable', status_code=303)
+            return RedirectResponse(with_approval('/login?failed=unreachable', form.get('approval')), status_code=303)
         except (PermissionError, ValueError):
-            return RedirectResponse('/login?failed=1', status_code=303)
+            return RedirectResponse(with_approval('/login?failed=1', form.get('approval')), status_code=303)
 
     @app.post('/auth/logout')
     async def logout(request: Request):

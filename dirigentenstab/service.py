@@ -149,6 +149,7 @@ class Service:
         self._visible_domains = {}
         self._domain_reads = {}
         self._escalation_lists = {}
+        self.push_wake = asyncio.Event()
         self.gpu_local = False
         self.memory_admitted = []  # (time, MB) of VM operations admitted by check_host_memory
         self.gpu_deployment_id = None
@@ -1643,6 +1644,7 @@ class Service:
                              (request_id, agent_id, conversation_id, run_id, call_id, run['human_id'], command,
                               description, reason, self.store.seal(params), now, now))
                 row = dict(conn.execute('SELECT * FROM escalation_requests WHERE id=?', (request_id,)).fetchone())
+                self.push_wake.set()  # the push task runs once this request is committed
         if (row['command'], row['description'], row['reason'], self.store.open(row['params'])) != (command, description, reason, params):
             raise ValueError('Tool call already requested a different escalation')
         return self._escalation_request(row)

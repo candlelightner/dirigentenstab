@@ -101,6 +101,7 @@ def service(tmp_path):
         def __init__(self):
             self.store = store
             self.executions = []
+            self.push_wake = asyncio.Event()
 
         def forget_domains(self):
             pass

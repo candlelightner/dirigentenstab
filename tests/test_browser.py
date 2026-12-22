@@ -2932,6 +2932,137 @@ async def test_browser_desktop_notification_fires_on_run_completion_while_hidden
         assert await page.evaluate('window.__notes.length') == 1
 
 @pytest.mark.parametrize('size', [{'width': 1440, 'height': 900}, {'width': 390, 'height': 844}])
+async def test_browser_push_switch_and_tapped_notification(browser_app, size):
+    """The push service is a stub in the page and the fixture never sends; the service worker is the real one."""
+    url, state = browser_app
+    from dirigentenstab.store import Store
+
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch(args=['--ignore-certificate-errors'])  # or no service worker registers
+        context = await browser.new_context(ignore_https_errors=True, viewport=size, permissions=['notifications'])
+        await context.add_init_script('''window.__asked = 0; window.__answer = 'denied'; window.__notes = [];
+            window.Notification = class { constructor(title) { window.__notes.push(title); } close() {}
+              static get permission() { return window.__answer; }
+              static async requestPermission() { window.__asked++; return window.__answer; } };
+            Object.defineProperty(document, 'hidden', {get: () => !!window.__hidden});
+            const subscription = () => localStorage.getItem('stub-push') && ({endpoint: 'https://9.9.9.9/push/browser',
+              toJSON() { return {endpoint: this.endpoint, keys: {
+                p256dh: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4',
+                auth: 'BTBZMqHH6r4Tts7J_aSIgg'}} },
+              async unsubscribe() { localStorage.removeItem('stub-push'); return true }});
+            PushManager.prototype.getSubscription = async () => subscription() || null;
+            PushManager.prototype.subscribe = async options => {
+              if (!options.userVisibleOnly) throw new Error('silent push');
+              localStorage.setItem('stub-push', options.applicationServerKey); return subscription() };''')
+        page = await context.new_page()
+        await login(page, url)
+        switch = page.get_by_role('switch', name='Push notifications on this device', exact=True)
+
+        async def open_settings():
+            await open_sidebar(page)
+            await click_settled(page.get_by_role('button', name='Settings', exact=True))
+            await switch.wait_for()
+
+        store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                      ('push', 'research', '00000000-0000-0000-0000-000000000003', 'Push', 1, store.seal([])))
+        store.execute('INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) VALUES(?,?,?,?,?,?,?)',
+                      ('push', 'push', 'completed', 'research', 1, 1, store.seal([])))
+
+        async def file_request(count):
+            store.execute('INSERT INTO escalation_requests(id,agent_id,conversation_id,run_id,call_id,human_id,command,description,'
+                          "reason,params,status,created,updated) SELECT ?,agent_id,id,id,?,human_id,'x','x','x',?,'pending',?,? "
+                          "FROM conversations WHERE id='push'", (f'push-{count}', str(count), store.seal({}), count, count))
+            await page.get_by_label(f'Escalation requests: {count} pending', exact=True).wait_for(state='attached')
+
+        await open_settings()
+        await playwright.expect(switch).to_have_attribute('aria-checked', 'false')
+        await page.get_by_text(re.compile('iPhone and iPad: first add this page to the Home Screen')).wait_for()
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await page.screenshot(path=str(state / f'push-switch-{size["width"]}.png'), animations='disabled')
+        assert await page.evaluate('window.__asked') == 0  # only a click asks
+        await click_settled(switch)
+        await page.get_by_text(re.compile('Notifications for this page are blocked')).wait_for()
+        await playwright.expect(switch).to_have_attribute('aria-checked', 'false')
+        assert await page.evaluate('window.__asked') == 1
+        assert not store.all('SELECT * FROM push_subscriptions')
+
+        await page.evaluate("window.__answer = 'granted'")
+        await switch.press('Space')  # the keyboard asks as well
+        await page.wait_for_function("!!localStorage.getItem('stub-push')")
+        await playwright.expect(switch).to_have_attribute('aria-checked', 'true')
+        for _ in range(50):
+            if row := store.one('SELECT * FROM push_subscriptions'):
+                break
+            await page.wait_for_timeout(100)
+        assert store.open(row['sealed'])['endpoint'] == 'https://9.9.9.9/push/browser'
+        assert len(await page.evaluate("localStorage.getItem('stub-push')")) == 87  # the hub's public key
+        await click_settled(page.get_by_role('switch', name='Desktop notifications', exact=True))
+        await page.wait_for_function("localStorage.getItem('dirigentenstab.notifications') === '1'")
+        await page.evaluate('window.__hidden = true')
+        await file_request(1)
+        await page.wait_for_timeout(1500)
+        assert await page.evaluate('window.__notes') == []  # push already told this device
+
+        await page.reload()
+        await wait_ready(page)
+        await open_settings()
+        await playwright.expect(switch).to_have_attribute('aria-checked', 'true')
+        assert await page.evaluate('window.__asked') == 0
+        await click_settled(switch)
+        await page.wait_for_function("!localStorage.getItem('stub-push')")
+        await playwright.expect(switch).to_have_attribute('aria-checked', 'false')
+        assert not store.all('SELECT * FROM push_subscriptions')
+        await page.evaluate("window.__answer = 'granted'; window.__hidden = true")
+        await file_request(2)
+        await page.wait_for_function("window.__notes.includes('Escalation request waiting')")  # the page tells again
+        for table, column in (('escalation_requests', 'run_id'), ('chat_runs', 'id'), ('conversations', 'id')):
+            store.execute(f"DELETE FROM {table} WHERE {column}='push'")
+
+        # A delivered message shows the agent only; tapping it opens the hub for that agent's request.
+        worker = context.service_workers[0]
+        shown = await worker.evaluate("""async () => {
+            const opened = [], notes = [];
+            self.clients.openWindow = async target => { opened.push(target) };
+            self.registration.showNotification = async (title, options) => { notes.push([title, options.data, options.tag]) };
+            self.dispatchEvent(new PushEvent('push', {data: JSON.stringify({agent: 'Research Admin'})}));
+            const event = new ExtendableEvent('notificationclick');
+            event.notification = {data: 'Research Admin', close() {}};
+            self.dispatchEvent(event);
+            return {opened, notes}; }""")
+        assert shown == {'opened': ['/?approval=Research%20Admin'],
+                         'notes': [['Research Admin needs your decision', 'Research Admin', 'approval:Research Admin']]}
+        await page.goto(url)
+        await wait_ready(page)
+        await select_agent(page, 'Research Admin')
+        await page.get_by_label('Message', exact=True).fill('escalation fixture')
+        await page.get_by_role('button', name='Send', exact=True).click()
+        await page.get_by_role('button', name='Escalation requests: 1 pending', exact=True).wait_for()
+
+        async def expect_request():
+            dialog = page.get_by_role('dialog').last
+            await dialog.get_by_text(re.compile('^Goal: Rename the research VM')).wait_for()
+            await dialog.get_by_role('button', name='Approve', exact=True).wait_for()
+            assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await page.goto(url + shown['opened'][0])
+        await expect_request()
+        await context.clear_cookies()  # the session ended while the phone was locked
+        await page.goto(url + shown['opened'][0])
+        await page.get_by_label('Username', exact=True).fill('alice')
+        await page.get_by_label('Password', exact=True).fill('wrong')
+        await page.get_by_role('button', name='Sign in', exact=True).click()
+        await page.get_by_role('alert').wait_for()
+        await page.get_by_label('Username', exact=True).fill('alice')
+        await page.get_by_label('Password', exact=True).fill('browser-fixture-password')
+        await page.get_by_role('button', name='Sign in', exact=True).click()
+        await expect_request()
+        manifest = await context.request.get(url + '/manifest.webmanifest', headers={'Cookie': ''})
+        assert manifest.headers['content-type'].startswith('application/manifest+json')
+        assert (await manifest.json())['display'] == 'standalone'
+        await browser.close()
+
+
+@pytest.mark.parametrize('size', [{'width': 1440, 'height': 900}, {'width': 390, 'height': 844}])
 async def test_browser_message_actions_copy_retry_edit_and_code_copy(browser_app, size):
     url, _ = browser_app
     async with playwright.async_playwright() as p:
