@@ -7,7 +7,8 @@ Install the locked application dependencies and test tools:
 ```sh
 python3.12 -m venv .venv
 . .venv/bin/activate
-python -m pip install -r requirements.lock -e '.[test]'
+python -m pip install --require-hashes -r requirements.lock -r requirements-test.lock
+python -m pip install --no-deps --no-build-isolation -e .
 python -m pytest -q -m 'not browser and not live'
 ruff check .
 ```
@@ -23,7 +24,6 @@ Guest forwarding tests verify native security-group references, source-IP checks
 ## Real browser checks
 
 ```sh
-python -m pip install -e '.[browser]'
 python -m playwright install --with-deps --only-shell --no-remove chromium
 python -m pytest -q -m browser tests/test_browser.py -n 2 --timeout=120 --basetemp=browser-results
 ```
@@ -54,9 +54,13 @@ container:
 ```
 
 - **Image composition**: `Dockerfile.test-runner` bakes Python 3.12, CloudMonkey 6.6.0, locked dependencies, and Playwright Chromium and Firefox browser binaries (`/ms-playwright`) into `/opt/venv`.
-- **Manifest & invalidation**: `scripts/test_runner.py` computes a sha256 manifest of `Dockerfile.test-runner`, `requirements.lock`, and `pyproject.toml` dependencies/requires-python (excluding application `[project].version` bumps). Any modification triggers `.github/workflows/test-runner.yaml` to build, verify offline, and publish a new immutable tag to GHCR.
+- **Manifest & invalidation**: `scripts/test_runner.py` computes a sha256 manifest of `Dockerfile.test-runner`, `requirements.lock`, `requirements-test.lock`, and `pyproject.toml` dependencies/requires-python (excluding application `[project].version` bumps). Any modification triggers `.github/workflows/test-runner.yaml` to build, verify offline, and publish a new immutable tag to GHCR.
 - **Workflow preparation**: Each CI job runs `python scripts/test_runner.py prepare`. This verifies that installed packages and workflow image pins match the computed manifest, then executes an offline editable installation (`pip install --no-deps --no-build-isolation --no-index -e .`) and `pip check` without network access.
 - **Security rebuilds**: `.github/workflows/test-runner.yaml` provides a manual `workflow_dispatch` trigger with `security_rebuild=true` to refresh base OS packages without dependency changes.
+
+### Updating locked dependencies
+
+`requirements.lock` (application image and native setup) and `requirements-test.lock` (test tools, never in the production image) pin every package with the hashes of its release files. To change a pin, edit the version and replace its `--hash` lines with the `sha256` digests listed at `https://pypi.org/pypi/<name>/<version>/json`; `pip install --require-hashes` rejects a missing dependency or digest. Dependabot does not update these two files. A push to a `fix/**` or `implementation/**` branch publishes the new runner image; then update the pins in both workflows.
 
 ### CI performance comparison
 
