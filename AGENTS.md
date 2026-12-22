@@ -18,12 +18,13 @@ Guidelines and conventions for AI assistants working in this repository.
   5. Merge PR into `main` via GitHub MCP. Merging does not deploy.
   6. Deploy only a published release, never a bare merge:
      a. Merge a version-bump PR. `release.yaml` then publishes `ghcr.io/candlelightner/dirigentenstab:<version>` and the tag `v<version>`; wait for that workflow to succeed.
-     b. Pull `origin/main` in `/home/emil/dirigentenstab`. If the release changed `dirigentenstab/gpu_control.py`, `dirigentenstab/gpu.py` or `scripts/gpu_helper.py` and the GPU helper is installed, restart it (`sudo systemctl restart dirigentenstab-gpu.service`) while no GPU operation is in progress (Platform settings → GPU operation recovery lists none pending).
+     b. Pull `origin/main` in `/home/emil/dirigentenstab`.
      c. Back up `.env` under `.work/env-backup-<UTC timestamp>`, and note the running `IMAGE`. The app itself copies the database (`dirigentenstab.db.backup-<UTC>-v<schema>` in `dirigentenstab_data`) before it applies a migration.
      d. Pull the release image and set only `IMAGE` in `.env` to `ghcr.io/candlelightner/dirigentenstab:<version>`. Never deploy locally built or SHA-tagged images.
      e. Restart the `dirigentenstab` Docker Compose service preserving active env/secrets/`dirigentenstab_data`.
      f. Verify `/healthz` via `PUBLIC_ORIGIN`. `127.0.0.1:<port>/healthz` can return an empty reply on this host because the port is shared with tailscale serve.
-     g. If health fails, roll back to the previous `IMAGE`. If the release added a migration (a new file in `dirigentenstab/migrations/`), also restore the pre-migration copy with the app stopped, as in `docs/RECOVERY.md` (Rolling back an upgrade), before starting the previous image.
+     g. Once healthy, if the GPU helper is installed, re-run its installer on every release (`sudo .venv/bin/python scripts/install_gpu_helper.py --auto`) while no GPU operation is in progress (Platform settings → GPU operation recovery lists none pending); it refreshes the root-owned copy in `/usr/local/libexec/dirigentenstab-gpu/` and restarts a running `dirigentenstab-gpu.service`. Check `systemctl is-active dirigentenstab-gpu.socket`. Never do this before the app update: the helper would migrate the database under the old app.
+     h. If health fails, roll back to the previous `IMAGE`. If the release added a migration (a new file in `dirigentenstab/migrations/`), also restore the pre-migration copy with the app stopped, as in `docs/RECOVERY.md` (Rolling back an upgrade), before starting the previous image. If the GPU installer already ran, re-run it from the checkout of the previous release.
   7. Afterwards remove the merged worktree and its local branch, and delete the merged branch on the remote (`git push origin --delete <branch>`) if GitHub has not already done so. Never touch `main` or tags. Before deleting anything that was not merged through its own PR, confirm its work landed in `main` and archive it first; keep branches with unlanded work.
 
 ## 3. Implementation & UI Principles (`ponytail` + `spec.md`)

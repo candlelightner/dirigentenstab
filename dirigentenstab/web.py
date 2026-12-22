@@ -85,8 +85,11 @@ def build_ui(service, auth, runtime=None):
 
     @app.get('/login', response_class=HTMLResponse)
     async def login_page(request: Request):
-        error = '<p role="alert">Sign-in failed. Check your account details and try again.</p>' \
-            if request.query_params.get('error') or request.query_params.get('failed') else ''
+        reason = request.query_params.get('failed') or request.query_params.get('error')
+        message = {'unreachable': 'CloudStack is unreachable. Your details were not checked; try again shortly.',
+                   'limit': 'Too many sign-in attempts. Wait 15 minutes and try again.'}.get(
+                       reason, 'Sign-in failed. Check your account details and try again.')
+        error = f'<p role="alert">{message}</p>' if reason else ''
         return HTMLResponse('''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · Dirigentenstab</title>
 <link rel="icon" href="/signet.svg" type="image/svg+xml">

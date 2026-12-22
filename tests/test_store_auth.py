@@ -5,8 +5,8 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet, InvalidToken
 
-from dirigentenstab.auth import (GLOBAL_LOGIN_ATTEMPTS, KEEPALIVE_SECONDS, TRANSIENT_GRACE_SECONDS, USER_LOGIN_ATTEMPTS,
-                                 Auth)
+from dirigentenstab.auth import (GLOBAL_LOGIN_ATTEMPTS, KEEPALIVE_SECONDS, TRANSIENT_GRACE_SECONDS, CLIENT_LOGIN_ATTEMPTS,
+                                 Auth, TooManyAttempts)
 from dirigentenstab.cloud import CloudError
 from dirigentenstab.store import Store
 
@@ -234,19 +234,14 @@ async def test_native_revalidation_is_cached_for_thirty_seconds(store, monkeypat
         await auth.identity('tok')
 
 
-async def test_session_expiration_and_persistent_login_rate_limit(store):
+async def test_session_expiration(store):
     app = SimpleNamespace(store=store)
     auth = Auth(app)
     store.execute('INSERT INTO sessions VALUES(?,?,?,?)',
                   (auth.digest('expired'), 'csrf', store.seal({}), time.time() - 1))
     with pytest.raises(PermissionError, match='expired'):
         await auth.identity('expired')
-    for _ in range(8):
-        with pytest.raises(PermissionError, match='Invalid login'):
-            await auth.login('', '', '/')
-    restarted = Auth(app)
-    with pytest.raises(PermissionError, match='Too many'):
-        await restarted.login('', '', '/')
+
 
 
 @pytest.mark.parametrize('raw,expected', [(None, 3600), ('43200', 43200), ('0', None),
@@ -509,59 +504,77 @@ async def test_tab_woken_after_one_failed_keepalive_still_has_grace(store, monke
     assert (await auth.identity('live'))['userid'] == 'person'
 
 
-async def test_failed_logins_lock_out_per_user_not_per_client(store):
-    auth = Auth(SimpleNamespace(store=store))
-    for _ in range(USER_LOGIN_ATTEMPTS):
-        with pytest.raises(PermissionError, match='Invalid login'):
-            await auth.login('', '', '/')
-    with pytest.raises(PermissionError, match='Too many'):
-        await auth.login('', '', '/')
-    with pytest.raises(PermissionError, match='Invalid login'):  # another user is unaffected
-        await auth.login('', 'x', 'other')
-
-
-async def test_global_login_cap_limits_spread_guessing(store):
-    auth = Auth(SimpleNamespace(store=store))
-    for n in range(GLOBAL_LOGIN_ATTEMPTS):
-        with pytest.raises(PermissionError, match='Invalid login'):
-            await auth.login('', '', 'd%d' % n)
-    with pytest.raises(PermissionError, match='Too many'):
-        await auth.login('', '', 'fresh')
-
-
-async def test_successful_logins_do_not_consume_global_lockout_and_failed_attempts_persist(store, monkeypatch):
+def _login_auth(store, monkeypatch, answer=None):
+    """Auth against a fake CloudStack login: the password 'pw' is right, everything else is rejected."""
     from dirigentenstab import auth as auth_module
 
     def cloud_login(request):
+        if answer:
+            return answer(request)
+        if b'password=pw&' not in request.content:
+            return httpx.Response(531, json={'loginresponse': {'errorcode': 531}})
         return httpx.Response(200, json={'loginresponse': {
             'userid': 'person', 'username': 'admin', 'domainid': 'root', 'account': 'admin',
             'type': 1, 'sessionkey': 's'}})
 
     client_type = httpx.AsyncClient
     monkeypatch.setattr(auth_module.httpx, 'AsyncClient',
-                        lambda **kwargs: client_type(transport=httpx.MockTransport(cloud_login), **kwargs))
-    monkeypatch.setattr(auth_module.time, 'time', lambda: 1000.0)  # identical timestamps must not remove other attempts
-    auth = Auth(SimpleNamespace(store=store, settings=SimpleNamespace(
+                        lambda **kwargs: client_type(**{'transport': httpx.MockTransport(cloud_login), **kwargs}))
+    return Auth(SimpleNamespace(store=store, settings=SimpleNamespace(
         cloudstack_url='https://cloud.invalid/client/api', session_seconds=3600)))
-    # Seed one failed global attempt first, then run 40+ successful logins; the failed row stays, successes clear theirs.
-    with pytest.raises(PermissionError, match='Invalid login'):
-        await auth.login('', '', 'd0')
-    for n in range(GLOBAL_LOGIN_ATTEMPTS + 5):
-        token, _ = await auth.login(f'user{n}', 'pw', '/')
-        assert token
-    assert store.one('SELECT COUNT(*) AS n FROM login_attempts WHERE bucket=?', (auth.digest('all'),))['n'] == 1
 
 
-@pytest.mark.parametrize('variants', [
-    [('', 'Admin'), ('/', 'admin'), (' / ', ' ADMIN ')],
-    [('ROOT', 'Alice'), ('root', 'alice'), ('/Root/', ' ALICE ')],
-])
-async def test_login_rate_limit_normalizes_domain_and_username_casing(store, variants):
-    auth = Auth(SimpleNamespace(store=store))
-    for i in range(USER_LOGIN_ATTEMPTS):
-        domain, user = variants[i % len(variants)]
-        with pytest.raises(PermissionError, match='Invalid login'):
-            await auth.login(user, '', domain)
-    for domain, user in variants:
-        with pytest.raises(PermissionError, match='Too many'):
-            await auth.login(user, '', domain)
+async def test_rejected_passwords_are_counted_per_client_and_never_per_user(store, monkeypatch):
+    auth = _login_auth(store, monkeypatch)
+    for _ in range(CLIENT_LOGIN_ATTEMPTS):
+        with pytest.raises(PermissionError, match='Invalid CloudStack login'):
+            await auth.login('admin', 'wrong', '/', '100.64.0.1')
+    with pytest.raises(TooManyAttempts):
+        await auth.login('admin', 'pw', '/', '100.64.0.1')
+    assert (await auth.login('admin', 'pw', '/', '100.64.0.2'))[0]  # the named account is not locked out
+    with pytest.raises(TooManyAttempts):  # persisted
+        await Auth(SimpleNamespace(store=store)).login('admin', 'pw', '/', '100.64.0.1')
+
+
+async def test_global_login_cap_limits_spread_guessing(store, monkeypatch):
+    auth = _login_auth(store, monkeypatch)
+    for n in range(GLOBAL_LOGIN_ATTEMPTS):
+        with pytest.raises(PermissionError, match='Invalid CloudStack login'):
+            await auth.login('u%d' % n, 'wrong', '/', 'client-%d' % n)
+    with pytest.raises(TooManyAttempts):
+        await auth.login('fresh', 'pw', '/', 'fresh-client')
+
+
+async def test_successful_logins_are_not_counted_and_do_not_reset_failures(store, monkeypatch):
+    monkeypatch.setattr('dirigentenstab.auth.time.time', lambda: 1000.0)  # identical timestamps must not remove other attempts
+    auth = _login_auth(store, monkeypatch)
+    with pytest.raises(PermissionError):
+        await auth.login('admin', 'wrong', '/', 'one')
+    for _ in range(GLOBAL_LOGIN_ATTEMPTS + 5):
+        assert (await auth.login('admin', 'pw', '/', 'one'))[0]
+    assert store.one('SELECT COUNT(*) AS n FROM login_attempts WHERE bucket=?', (auth.digest('client:one'),))['n'] == 1
+
+
+@pytest.mark.parametrize('answer', ['down', 502, 503, 'html'])
+async def test_cloudstack_outage_is_not_counted_and_is_named_on_the_login_page(store, monkeypatch, answer):
+    from fastapi import FastAPI
+
+    from dirigentenstab import auth as auth_module
+
+    def reply(request):
+        if answer == 'down':
+            raise httpx.ConnectError('down')
+        return httpx.Response(200 if answer == 'html' else answer, text='<html>proxy</html>',
+                              headers={'content-type': 'text/html'})
+
+    auth = _login_auth(store, monkeypatch, reply)
+    monkeypatch.setattr(auth_module, 'bind_sockets', lambda auth: None)
+    application = FastAPI()
+    auth_module.attach(application, auth, SimpleNamespace(origin='https://hub.invalid'))
+    async with auth_module.httpx.AsyncClient(transport=httpx.ASGITransport(app=application),
+                                             base_url='https://hub.invalid') as client:
+        for _ in range(CLIENT_LOGIN_ATTEMPTS + 1):
+            response = await client.post('/auth/login', data={'username': 'admin', 'password': 'pw'},
+                                         headers={'origin': 'https://hub.invalid'})
+            assert response.headers['location'] == '/login?failed=unreachable'
+    assert not store.all('SELECT * FROM login_attempts')

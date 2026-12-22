@@ -115,8 +115,9 @@ async def test_real_asyncssh_client_pins_host_key_and_bounds_output(guest, monke
             process.stderr.write('assert 1 == 2\n')
             process.exit(1)
         elif process.command == 'many-output':
-            process.stdout.write('x' * 1024)
-            process.exit(0)
+            process.stdout.write('first line\n' + 'x' * 100_000 + '\nlast line: boom\n')
+            process.stderr.write('warn\n')
+            process.exit(3)
         elif process.command == 'slow':
             await asyncio.sleep(2)
             process.exit(0)
@@ -138,7 +139,10 @@ async def test_real_asyncssh_client_pins_host_key_and_bounds_output(guest, monke
         result = await guest.run_vm_command('agent', 'vm', 'failing-test')
         assert result['exit_code'] == 1 and result['stderr'] == 'assert 1 == 2\n'
         result = await guest.run_vm_command('agent', 'vm', 'many-output')
-        assert len(result['stdout']) <= 64 and 'size limit' in result['error']
+        # The command finishes: real exit code, both ends of the output, the cut explained.
+        assert result['exit_code'] == 3 and result['error'] is None and result['stderr'] == 'warn\n'
+        assert result['stdout'].startswith('first line\n') and result['stdout'].endswith('\nlast line: boom\n')
+        assert 'bytes cut from the middle' in result['stdout'] and len(result['stdout']) < 33 * 1024
         result = await guest.run_vm_command('agent', 'vm', 'slow', timeout=1)
         assert result['timeout']
         record['host_key'] = asyncssh.generate_private_key('ssh-ed25519').export_public_key().decode()
@@ -448,3 +452,29 @@ async def test_asset_size_limit_error_reports_asset_limit_not_8_mib(guest, tmp_p
         monkeypatch.setattr(guest, '_target', target)
         with pytest.raises(ValueError, match='32 B transfer limit'):
             await guest.transfer_vm_file('agent', 'vm', 'asset:driver', '/out', 'upload')
+
+
+def test_output_clip_is_bounded_utf8_safe_and_shared_between_streams():
+    from dirigentenstab.cloud import redact
+
+    def clip(stdout, stderr=b'', secrets=()):
+        output = {'stdout': guest_module.Clip(), 'stderr': guest_module.Clip()}
+        for name, data in (('stdout', stdout), ('stderr', stderr)):
+            for start in range(0, len(data), 8192):
+                output[name].feed(data[start:start + 8192])
+        assert all(len(value.head) <= 12 * 1024 and len(value.tail) <= 28 * 1024 for value in output.values())
+        return guest_module.clipped(output, lambda value: redact(value, secrets))
+
+    exact = 'ä' * (16 * 1024)
+    assert clip(exact.encode()) == {'stdout': exact, 'stderr': ''}
+    cut = clip(('a' + '€' * 100_000).encode())['stdout']
+    assert '\ufffd' not in cut
+    assert '267,234 bytes cut' in cut
+    both = clip(b'o' * 100_000, b'e' * 100_000)
+    assert all(15 * 1024 < len(value) < 17 * 1024 for value in both.values())
+    assert clip(b'o' * 100_000, b'short')['stderr'] == 'short'
+    secret = 'S3CRET-' + 'k' * 60
+    for position in (8192 - 30, 100_000 - 24 * 1024 - 30):  # across the head cut and the tail cut
+        data = ('.' * position + secret).encode()
+        text = clip(data + b'.' * (100_000 - len(data)), secrets=(secret,))['stdout']
+        assert 'S3CRET' not in text and 'kkkk' not in text

@@ -17,7 +17,7 @@ from urllib.parse import quote, quote_plus, urlparse
 
 import httpx
 
-from .cloud import Cloud, CloudError, NAME, error_detail, redact, validate, wait_for_job
+from .cloud import Cloud, CloudError, NAME, error_detail, redact, validate, wait_for_job, job_status
 from .headers import APP_VERSION, validate_headers
 from .settings import endpoint, dashboard_endpoint
 from .diagnostics import OperationError
@@ -119,6 +119,15 @@ def merge_activity(events, audits, limit, redact=lambda value: value):
                                     else f"{row['operation']} {row['actor']}")})
     rows.sort(key=lambda row: row['time'], reverse=True)
     return rows[:limit], len(rows) > limit
+
+
+async def require_key_pairs(call):
+    """Ask CloudStack for the native key-pair API itself (new in 4.23) instead of guessing from a version number."""
+    missing = {'registerUserKeys', 'listUserKeys', 'deleteUserKeys'} - {
+        api.get('name') for api in (await call('listApis')).get('api', [])}
+    if missing:
+        raise RuntimeError('CloudStack lacks the native key-pair API (CloudStack 4.23 or later) or this account may not '
+                           'use it: missing ' + ', '.join(sorted(missing)) + '; no identities were created')
 
 
 class Service:
@@ -836,7 +845,7 @@ class Service:
             if result.get('jobid'):
                 deadline = time.monotonic() + 600
                 while time.monotonic() < deadline:
-                    status = await cloud.raw('queryAsyncJobResult', {'jobid': result['jobid']})
+                    status = await job_status(cloud.raw, result['jobid'], deadline)
                     if status.get('jobstatus') == 2:
                         # Failed deployment jobs can retain a Stopped VM and its already-injected SSH identity.
                         self.store.execute("UPDATE vm_deployments SET phase='failed',updated=? "
@@ -904,7 +913,7 @@ class Service:
                                (self.store.seal({'request': request, 'result': result}), op_id))
             if result.get('jobid'):
                 while time.monotonic() < deadline:
-                    job = await cloud.raw('queryAsyncJobResult', {'jobid': result['jobid']})
+                    job = await job_status(cloud.raw, result['jobid'], deadline)
                     if job.get('jobstatus') == 1:
                         break
                     if job.get('jobstatus') == 2:
@@ -2729,9 +2738,7 @@ class Service:
 
     async def bootstrap(self, credentials):
         cloud = self.client(credentials)
-        version = (await cloud.raw('listCapabilities')).get('capability', {}).get('cloudstackversion', '')
-        if not re.fullmatch(r'4\.23\.\d+\.\d+', version):
-            raise RuntimeError('CloudStack 4.23.x is required for native key pairs; no identities were created')
+        await require_key_pairs(cloud.raw)
         root = next(d for d in (await cloud.raw('listDomains', {'listall': True})).get('domain', [])
                     if d.get('level') == 0)
         op_id = APP_ROOT_AGENT
@@ -2754,9 +2761,7 @@ class Service:
                 async def raw(self, command, params=None):
                     return await service.human_call(identity, command, params)
             cloud = HumanCloud()
-        version = (await cloud.raw('listCapabilities')).get('capability', {}).get('cloudstackversion', '')
-        if not re.fullmatch(r'4\.23\.\d+\.\d+', version):
-            raise RuntimeError('CloudStack 4.23.x is required for native key pairs; no identities were created')
+        await require_key_pairs(cloud.raw)
         if root is None:
             root = next((d for d in (await cloud.raw('listDomains', {'listall': True})).get('domain', [])
                          if d.get('level') == 0), None)
