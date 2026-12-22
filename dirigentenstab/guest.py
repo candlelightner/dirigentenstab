@@ -17,10 +17,55 @@ import asyncssh
 MAX_FILE = 8 * 1024 * 1024
 MAX_ASSET = 512 * 1024 * 1024
 ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
+# Command output kept for the model: the beginning and the end, counted across stdout and stderr.
+OUTPUT_HEAD = 8 * 1024
+OUTPUT_TAIL = 24 * 1024
+OUTPUT_MARGIN = 4 * 1024  # Extra bytes kept so a secret crossing a cut is still redacted as a whole.
 
 
-class OutputLimit(Exception):
-    pass
+class Clip:
+    """Constant memory: only the first and last bytes of one stream, however much it prints."""
+
+    def __init__(self):
+        self.head, self.tail, self.total = bytearray(), bytearray(), 0
+
+    def feed(self, data):
+        self.total += len(data)
+        self.head += data[:max(OUTPUT_HEAD + OUTPUT_MARGIN - len(self.head), 0)]
+        self.tail += data
+        del self.tail[:-(OUTPUT_TAIL + OUTPUT_MARGIN)]
+
+    def text(self, share, redact):
+        overlap = len(self.head) + len(self.tail) - self.total
+        whole = bytes(self.head + self.tail[overlap:]) if overlap >= 0 else None
+
+        def clean(data):
+            return redact(data.decode('utf-8', errors='replace')).encode()
+
+        if whole is not None:
+            start = end = clean(whole)
+            if len(start) <= share:
+                return start.decode()
+        else:
+            start, end = clean(bytes(self.head)), clean(bytes(self.tail))
+        head = share * OUTPUT_HEAD // (OUTPUT_HEAD + OUTPUT_TAIL)
+        # errors='ignore' drops only the character that the cut would split.
+        first = start[:head].decode(errors='ignore')
+        last = end[-(share - head):].decode(errors='ignore') if share > head else ''
+        cut = max(self.total - len(first.encode()) - len(last.encode()), 1)
+        return (f'{first}\n[... {cut:,} bytes cut from the middle: output exceeded '
+                f'{(OUTPUT_HEAD + OUTPUT_TAIL) // 1024} KiB. The command was not stopped for its output. '
+                'Redirect to a file and read parts with grep, head, tail or sed -n if you need the rest ...]\n'
+                f'{last}')
+
+
+def clipped(output, redact):
+    """Share the budget fairly: each stream gets up to half, and whatever the other leaves unused."""
+    budget = OUTPUT_HEAD + OUTPUT_TAIL
+    out, err = output['stdout'].total, output['stderr'].total
+    err_share = min(err, max(budget // 2, budget - out))
+    out_share = min(out, budget - err_share)
+    return {'stdout': output['stdout'].text(out_share, redact), 'stderr': output['stderr'].text(err_share, redact)}
 
 
 class Guest:
@@ -119,17 +164,13 @@ class Guest:
                     or not isinstance(value, str) or '\0' in value or len(value) > 65536
                     for key, value in env.items())):
                 raise ValueError('env must map up to 32 variable names to strings without NUL')
-        output = {'stdout': bytearray(), 'stderr': bytearray()}
+        output = {'stdout': Clip(), 'stderr': Clip()}
         result = {'exit_code': None, 'stdout': '', 'stderr': '', 'timeout': False, 'error': None, 'executed': False}
-        limit = self.service.settings.max_output
         stdin_bytes = 0
 
         async def drain(reader, name):
             while data := await reader.read(8192):
-                remaining = limit - len(output[name])
-                output[name].extend(data[:remaining])
-                if len(data) > remaining:
-                    raise OutputLimit()
+                output[name].feed(data)
 
         try:
             async with self.slots, asyncio.timeout(seconds):
@@ -169,14 +210,12 @@ class Guest:
                                 process.close()
         except TimeoutError:
             result.update(timeout=True, error='Guest command timed out')
-        except OutputLimit:
-            result['error'] = 'Guest output exceeded the size limit; command stopped'
         except (PermissionError, ValueError):
             self.service.store.audit(agent_id, 'run_vm_command', vm_id, 'denied')
             raise
         except (asyncssh.Error, OSError):
             result['error'] = 'SSH connection or guest execution failed; verify access and host key'
-        result.update({name: value.decode('utf-8', errors='replace') for name, value in output.items()})
+        result.update(clipped(output, self.service.redact))
         self.service.store.audit(agent_id, 'run_vm_command', vm_id, 'error' if result['error'] else 'ok')
         return self.service.redact(result), stdin_bytes
 

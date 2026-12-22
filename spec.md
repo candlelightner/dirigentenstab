@@ -165,7 +165,9 @@ account or registration system; roles come solely from CloudStack.
   individual transport failures still exist; they are not artificial task budgets.
 - Retain practical output bounds, network timeouts, and finite simultaneous
   request capacity. These protect the application and cause waiting or recoverable
-  errors, not termination because an overall task budget expired.
+  errors, not termination because an overall task budget expired. A guest command
+  is never stopped for printing too much: the hub keeps the first 8 KiB and the last
+  24 KiB across stdout and stderr, cuts the middle and says so in the result.
 - A message sent while its conversation is running is queued, not interrupting (default; Settings
   switch **Queue messages while agent works**, per user, persisted like **Chat autoscroll**). The
   queue is stored encrypted per conversation, so it survives reloads, other tabs and restarts. When
