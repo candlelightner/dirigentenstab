@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 9
     container:
-      image: ghcr.io/candlelightner/dirigentenstab:test-runner-py3.12-pw1.64.1-afbd04bc2c9fe745@sha256:dab8447633e731e1c50977ed67eace55ed6417df5b351dc0d0060534e377f4f7
+      image: ghcr.io/candlelightner/dirigentenstab:test-runner-py3.12-pw1.64.1-afbd04bc2c9fe745@sha256:fd138d39cab2deb8a655a2224e87be4428f0d1bcf781a9047b185fcfd8bdd1e8
       options: --shm-size=1g
     env:
       HOME: /root
