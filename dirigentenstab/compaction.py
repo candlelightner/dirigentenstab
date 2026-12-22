@@ -250,7 +250,8 @@ class CompactionModel(WrapperModel):
         output_text = ''
         for index, candidate in enumerate(candidates):
             try:
-                output_limit = min(4096, self.response_reserve) if self.summary_model is self.wrapped else 4096
+                conversation_model = getattr(self.wrapped, 'wrapped', self.wrapped)  # without the hub-state wrapper
+                output_limit = min(4096, self.response_reserve) if self.summary_model is conversation_model else 4096
                 output_text = await summarize_compaction_slice(
                     self.summary_model, previous_summary=summary, messages=messages, covered=covered,
                     candidate=candidate, unresolved_items=unresolved_items, max_tokens=output_limit,

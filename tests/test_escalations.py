@@ -354,3 +354,22 @@ def test_filter_escalations_by_agent_command_and_age():
     assert [r['id'] for r in filter_escalations(rows, age='1h', now=now)] == ['r2', 'r3']
     assert [r['id'] for r in filter_escalations(rows, age='24h', now=now)] == ['r3']
     assert [r['id'] for r in filter_escalations(rows, agent='a1', command='createServiceOffering', age='1h', now=now)] == ['r2']
+
+
+async def test_the_owner_list_is_decrypted_only_after_a_change(environment, monkeypatch):
+    e = environment
+    row = await request(e)
+    opened = []
+    original = e.service.store.open
+    monkeypatch.setattr(e.service.store, 'open', lambda value: opened.append(1) or original(value))
+    first = await e.service.list_escalation_requests(e.owner)
+    assert [item['id'] for item in first] == [row['id']] and opened
+    opened.clear()
+    assert await e.service.list_escalation_requests(e.owner) == first
+    assert opened == []
+    e.store.execute("UPDATE escalation_requests SET status='deferred' WHERE id=?", (row['id'],))
+    assert [item['status'] for item in await e.service.list_escalation_requests(e.owner)] == ['deferred']
+    e.store.execute("UPDATE agents SET name='Renamed' WHERE id='child'")
+    assert (await e.service.list_escalation_requests(e.owner))[0]['agent_name'] == 'Renamed'
+    e.store.execute('DELETE FROM escalation_requests')
+    assert await e.service.list_escalation_requests(e.owner) == []

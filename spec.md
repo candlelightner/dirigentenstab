@@ -183,6 +183,7 @@ account or registration system; roles come solely from CloudStack.
   is the interrupt-by-sending path: it removes the item, cancels the current execution, preserves its
   progress, and sends that message as the next instruction. With the switch off, every message sent
   to a running conversation interrupts it that way. Interruption never affects any other conversation.
+  A message holds at most 32,768 characters, in the message field as on the server.
   Ctrl+Enter (Cmd+Enter on macOS) in the message field sends, like Send; plain
   Enter inserts a newline.
   The unsent message text is kept in the browser's localStorage per user and conversation (or per
@@ -209,6 +210,16 @@ account or registration system; roles come solely from CloudStack.
   run error), shown as thumbnails in the transcript that open larger in a dialog, and appear as an
   `[image]` placeholder in compaction input and the token estimate. An image-only conversation is
   titled `Image`.
+- A failed model call is retried after timeouts, connection errors, HTTP 408, 429 (honouring
+  `Retry-After`) and 5xx/overload answers, with growing jittered pauses for up to ten minutes; the
+  chat shows the waiting state and Stop, Send now and configuration changes end the wait at once.
+  Authentication, invalid requests and context-length errors are not retried. Completed tool calls
+  are not run again and a cut-off reply is replaced. An unreachable model-list address alone does
+  not fail a run: the last known list is used.
+- A failed run states its reason in the conversation, also after a reload, with **Retry** and,
+  when a setting is wrong, **Open settings**. The reason is redacted and never quotes provider
+  response bodies or headers. Retry continues the same run without repeating the message or
+  completed actions; a cut-off reply is replaced.
 - Keep an explicit Stop control. It stops only the current conversation and
   preserves completed work. It does not stop the agent's other conversations.
 - The owner can permanently delete a conversation of their own (including a read-only
@@ -229,8 +240,9 @@ account or registration system; roles come solely from CloudStack.
   viewer when a summary exists, and "Search messages", a server-side
   case-insensitive substring search over the signed-in human's own conversations
   with this agent or across all visible agents when "All visible agents" is
-  checked (titles and message text, decrypted one conversation at a time, newest
-  200 scanned, at most 20 results); choosing a result opens that conversation (and
+  checked (titles and message text, all conversations, decrypted in batches without blocking the
+  hub, matches shown as they arrive with the number of conversations searched, stopped at 20
+  results or when the query changes or the dialog closes); choosing a result opens that conversation (and
   switches agents when needed). An empty new conversation lists the agent's five
   most recent conversations as quick links; it never suggests prompts.
 - The Run details menu also shows a compact trace built from the run's recorded events: the latest
@@ -261,10 +273,16 @@ account or registration system; roles come solely from CloudStack.
 - If the outcome remains uncertain, the agent decides whether to investigate
   further, continue where possible, or pause and ask the owner. Do not impose a
   universal manual-review gate merely because an operation was interrupted.
+- Within one run an identical creation (same VM, template or subgroup request) is not executed
+  twice: the earlier result is returned, marked as repeated, saying that nothing new was created
+  and that another one needs a different name.
 - The runtime does not silently replay uncertain actions. Give the agent saved
   action details, known outcomes, and inspection tools so it can decide whether
   to retry, continue, or pause. Do not build a universal recovery framework for
   every possible SSH command or external service; agents handle those situations.
+- `execution_state` stays within the tool output limit: running or uncertain actions and
+  undecided escalations are always included, the latest entries in full, older ones as one
+  line each, and a count states what was left out.
 - Show completion, unread activity, and blocked/paused status in the hub: each
   conversation in the selector carries a compact running, queued, blocked/paused,
   or unread-output marker, and the sidebar tree dots agents with unread or
@@ -300,7 +318,10 @@ skill lock-down, plus conditional GPU request clauses) and supplies cache-friend
 environment state (`date_utc`, `app_version`, `agent`, `cloudstack`
 domain/account/`zones`/`quotas` limits, `available_api_count`, dynamic
 `tools`, `skills` metadata, `secret_names`, `owner_ssh_public_key`, active-conversation
-count, pending/uncertain `Saved execution state`, and `Execution recovery`).
+count, pending/uncertain `Saved execution state`, and `Execution recovery`). The last three
+change often, so they follow the history as a runtime note on the latest request (only when other
+conversations are active or something is open; never saved in the history) to keep the provider's
+prompt cache valid.
 A migration upgrades untouched shipped defaults and leaves customized prompts untouched.
 
 Throughout, "owner" means a human root administrator. Domain administrators sign
@@ -402,7 +423,15 @@ Each of those is refused for a domain administrator and for every agent identity
   Stop further dispatches during the transition and account for already-submitted
   remote actions. Do not start idle conversations or restart work explicitly
   stopped by the owner. Apply this behavior to agents affected by inherited
-  access changes as well.
+  access changes as well. Saving a model provider or MCP server without changing what
+  running agents use (address, protocol, credential, headers, timeout, default model,
+  enabled state) interrupts nothing, so **Discover models** and **Test tool calling**
+  do not restart runs; a name change alone does not either.
+- Each agent has an optional **Response limit** (tokens per answer, including reasoning;
+  owner or parent agent, inherited by new subgroups). Empty means the model's own limit from the
+  model list; if it reports none, the parameter is left out. When the context window is known,
+  the request carries the response reserve instead: the limit capped at half the window for a
+  chosen value and a quarter otherwise (8,192 when nothing is known).
 - Retain existing model-capability discovery and thinking-level configuration;
   no new model-management platform is required.
 

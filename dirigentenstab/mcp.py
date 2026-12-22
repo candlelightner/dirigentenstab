@@ -109,7 +109,7 @@ class MCP:
         if token is not None and (not isinstance(token, str) or token and not 8 <= len(token) <= 4096
                                   or any(c.isspace() or ord(c) < 33 or ord(c) > 126 for c in token)):
             raise ValueError('Use a bearer credential without whitespace or control characters')
-        existing = self.store.one('SELECT token FROM mcp_servers WHERE id=?', (server_id,)) if server_id else None
+        existing = self.store.one('SELECT url,token,enabled FROM mcp_servers WHERE id=?', (server_id,)) if server_id else None
         if server_id and not existing:
             raise ValueError('MCP server is unavailable')
         encrypted = existing['token'] if existing and token is None else self.store.seal(token or '')
@@ -118,11 +118,17 @@ class MCP:
         if secret:
             self.service._remember('Bearer ' + secret)
         server_id = server_id or str(uuid.uuid4())
-        async with self.service.configuration_change([row['id'] for row in self.store.all('SELECT id FROM agents')]):
+        # An unchanged endpoint keeps its version and leaves running agents alone; the name is only a label.
+        unchanged = bool(existing and existing['url'] == url and bool(existing['enabled']) == enabled
+                         and self.store.open(existing['token']) == secret)
+        if unchanged:
+            encrypted = existing['token']
+        affected = [] if unchanged else [row['id'] for row in self.store.all('SELECT id FROM agents')]
+        async with self.service.configuration_change(affected):
             self.store.execute('INSERT INTO mcp_servers(id,name,url,token,enabled) VALUES(?,?,?,?,?) '
                                'ON CONFLICT(id) DO UPDATE SET name=excluded.name,url=excluded.url,'
-                               'token=excluded.token,enabled=excluded.enabled,version=mcp_servers.version+1',
-                               (server_id, name.strip(), url, encrypted, enabled))
+                               'token=excluded.token,enabled=excluded.enabled,version=mcp_servers.version+?',
+                               (server_id, name.strip(), url, encrypted, enabled, int(not unchanged)))
         self.store.audit(identity['userid'], 'configure-mcp-server', server_id)
         return server_id
 

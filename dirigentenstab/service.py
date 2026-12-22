@@ -142,6 +142,7 @@ class Service:
         self._secrets = set()
         self._terminal_sessions = {}
         self._visible_domains = {}
+        self._escalation_lists = {}
         self.gpu_local = False
         self.gpu_deployment_id = None
         for row in store.all('SELECT credentials FROM agents UNION ALL SELECT credentials FROM legacy_agent_credentials'):
@@ -1569,10 +1570,16 @@ class Service:
             # Polled every second per tab; keep the TTL equal to the native session re-check interval.
             cached = self._visible_domains[session] = (now + NATIVE_POLL_SECONDS, {domain['id'] for domain in domains})
         visible = cached[1]
-        return [self._escalation_request(row, owner=True) for row in self.store.all(
-            'SELECT r.*,a.name AS agent_name,a.domain_id FROM escalation_requests r '
-            'JOIN agents a ON a.id=r.agent_id WHERE r.human_id=? ORDER BY r.created DESC',
-            (identity['userid'],)) if row['domain_id'] in visible]
+        # Every tab asks every second: decrypt the history again only when a row or the visible domains changed.
+        key = (self.store.one('SELECT n FROM escalation_version')['n'], frozenset(visible), len(self._secrets))
+        known = self._escalation_lists.get(identity['userid'])
+        if not known or known[0] != key:
+            known = self._escalation_lists[identity['userid']] = (key, [
+                self._escalation_request(row, owner=True) for row in self.store.all(
+                    'SELECT r.*,a.name AS agent_name,a.domain_id FROM escalation_requests r '
+                    'JOIN agents a ON a.id=r.agent_id WHERE r.human_id=? ORDER BY r.created DESC',
+                    (identity['userid'],)) if row['domain_id'] in visible])
+        return list(known[1])
 
     async def decide_escalation(self, identity, request_id, approve):
         from .auth import Auth
@@ -2279,7 +2286,8 @@ class Service:
             owner_key = (self.store.one("SELECT value FROM platform_settings WHERE name='owner_ssh_public_key'")
                          if key_access['enabled'] else None)
             return {'agent': {key: target[key] for key in ('id', 'name', 'provider_id', 'model', 'instructions',
-                    'thinking', 'compaction_provider_id', 'compaction_model', 'auto_compact_percent', 'context_window')},
+                    'thinking', 'compaction_provider_id', 'compaction_model', 'auto_compact_percent', 'context_window',
+                    'max_output_tokens')},
                     'enabled_providers': providers['selected'], 'allowed_providers': providers['allowed'],
                     'providers': providers['providers'], 'mcp_servers': mcp['servers'],
                     'secrets': await self.secret_configuration(identity, target),
@@ -2288,7 +2296,7 @@ class Service:
         if not isinstance(settings, dict) or not settings:
             raise ValueError('Supply agent settings')
         allowed = {'provider_id', 'model', 'instructions', 'thinking', 'compaction_provider_id',
-                   'compaction_model', 'auto_compact_percent', 'context_window', 'enabled_providers', 'enabled_mcp_servers', 'enabled_secrets', 'mcp_tools', 'owner_ssh_key_enabled', 'escalation_requests_enabled'}
+                   'compaction_model', 'auto_compact_percent', 'context_window', 'max_output_tokens', 'enabled_providers', 'enabled_mcp_servers', 'enabled_secrets', 'mcp_tools', 'owner_ssh_key_enabled', 'escalation_requests_enabled'}
         if set(settings) - allowed:
             raise ValueError('Unsupported agent setting')
         if actor_id == target_id and set(settings) != {'instructions'}:
@@ -2331,8 +2339,10 @@ class Service:
         provider_id = provider_id or str(uuid.uuid4())
         base_url = endpoint(base_url)
         self._remember(key)
-        existing = self.store.one('SELECT api_key,extra_headers,timeout_seconds FROM providers WHERE id=?', (provider_id,))
-        encrypted = existing['api_key'] if existing and not key else self.store.seal(key)
+        existing = self.store.one('SELECT protocol,base_url,api_key,default_model,extra_headers,timeout_seconds '
+                                  'FROM providers WHERE id=?', (provider_id,))
+        unchanged_key = existing and (not key or self.store.open(existing['api_key']) == key)
+        encrypted = existing['api_key'] if unchanged_key else self.store.seal(key)
         extra = existing['extra_headers'] if existing else None
         if timeout_seconds is _UNSET:
             timeout_val = existing['timeout_seconds'] if existing else None
@@ -2347,8 +2357,13 @@ class Service:
             # A blank value keeps the saved secret for that header; the editor never receives it back.
             merged = validate_headers({name: value.strip() or saved.get(name, '') if isinstance(value, str) else value
                                        for name, value in (headers or {}).items()})
-            extra = self.store.seal(merged) if merged else None
-        affected = [row['id'] for row in self.store.all(
+            if merged != saved:
+                extra = self.store.seal(merged) if merged else None
+        # Running agents are only interrupted by what their requests use; the name alone does not.
+        unchanged = existing and all(existing[column] == value for column, value in (
+            ('protocol', protocol), ('base_url', base_url), ('api_key', encrypted), ('default_model', default_model),
+            ('extra_headers', extra), ('timeout_seconds', timeout_val)))
+        affected = [] if unchanged else [row['id'] for row in self.store.all(
             'SELECT id FROM agents WHERE provider_id=? OR compaction_provider_id=?', (provider_id, provider_id))]
         async with self.configuration_change(affected):
             self.store.execute(
@@ -2362,7 +2377,7 @@ class Service:
 
     async def update_agent(self, identity, agent_id, provider_id, model, instructions,
                            *, thinking=None, compaction_provider_id=_UNSET, compaction_model=_UNSET,
-                           auto_compact_percent=_UNSET, context_window=_UNSET, enabled_providers=_UNSET, enabled_mcp_servers=_UNSET, enabled_secrets=_UNSET, owner_ssh_key_enabled=_UNSET, escalation_requests_enabled=_UNSET):
+                           auto_compact_percent=_UNSET, context_window=_UNSET, max_output_tokens=_UNSET, enabled_providers=_UNSET, enabled_mcp_servers=_UNSET, enabled_secrets=_UNSET, owner_ssh_key_enabled=_UNSET, escalation_requests_enabled=_UNSET):
         agent = await self.authorize(identity, agent_id)
         if provider_id and not self.store.one('SELECT id FROM providers WHERE id=?', (provider_id,)):
             raise ValueError('Provider missing')
@@ -2397,11 +2412,15 @@ class Service:
         window = compaction['context_window']
         if window is not None and (type(window) is not int or not 2 <= window <= 2147483647):
             raise ValueError('Context window must be a whole token count from 2 to 2147483647')
+        output = agent.get('max_output_tokens') if max_output_tokens is _UNSET else max_output_tokens
+        if output is not None and (type(output) is not int or not 1 <= output <= 2147483647):
+            raise ValueError('Response limit must be a whole token count from 1 to 2147483647')
         chain = await self.agent_chain(agent)
         actor_id = identity.get('_agent_id')
         if actor_id == agent_id and (provider_id != agent['provider_id'] or model != agent['model'] or
                 thinking is not None or enabled_providers is not _UNSET or enabled_mcp_servers is not _UNSET or enabled_secrets is not _UNSET or owner_ssh_key_enabled is not _UNSET or escalation_requests_enabled is not _UNSET or any(
-                    value is not _UNSET for value in (compaction_provider_id, compaction_model, auto_compact_percent, context_window))):
+                    value is not _UNSET for value in (compaction_provider_id, compaction_model, auto_compact_percent, context_window,
+                                                      max_output_tokens))):
             raise PermissionError('An agent may only edit its own system prompt')
         if actor_id and actor_id != agent_id and actor_id != GLOBAL_ADMIN_AGENT and actor_id not in {member['id'] for member in chain[:-1]}:
             raise PermissionError('Only an ancestor agent may configure descendants')
@@ -2474,10 +2493,10 @@ class Service:
         affected = await self.affected_agents(agent_id) if inherited_changed else [agent_id]
         async with self.configuration_change(affected):
             self.store.execute('UPDATE agents SET provider_id=?,model=?,instructions=?,thinking=COALESCE(?,thinking),'
-                               'compaction_provider_id=?,compaction_model=?,auto_compact_percent=?,context_window=?,'
+                               'compaction_provider_id=?,compaction_model=?,auto_compact_percent=?,context_window=?,max_output_tokens=?,'
                                'enabled_providers=?,enabled_mcp_servers=?,enabled_secrets=?,owner_ssh_key_enabled=?,escalation_requests_enabled=? WHERE id=?',
                                (provider_id or None, model, instructions, thinking, compaction['compaction_provider_id'],
-                                compaction['compaction_model'], percentage, window,
+                                compaction['compaction_model'], percentage, window, output,
                                 json.dumps(sorted(selection)) if enabled_providers is not _UNSET else agent.get('enabled_providers'),
                                 json.dumps(sorted(selected_servers)) if enabled_mcp_servers is not _UNSET else agent.get('enabled_mcp_servers'),
                                 json.dumps(sorted(secrets)) if enabled_secrets is not _UNSET else agent.get('enabled_secrets'),
@@ -2692,7 +2711,7 @@ class Service:
             if op['parent_id']:
                 parent = await self.agent(op['parent_id'])
                 inherited = (parent['thinking'], parent['compaction_provider_id'], parent['compaction_model'],
-                             parent['auto_compact_percent'], parent['context_window'],
+                             parent['auto_compact_percent'], parent['context_window'], parent['max_output_tokens'],
                              json.dumps(sorted(await self.effective_providers(parent))), parent.get('enabled_mcp_servers'), op_id)
             with self.store.connect() as conn:
                 conn.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials,'
@@ -2703,13 +2722,15 @@ class Service:
                 inserted = conn.execute('SELECT changes()').fetchone()[0]
                 if inserted and op_id == GLOBAL_ADMIN_AGENT:
                     conn.execute('UPDATE agents SET (thinking,compaction_provider_id,compaction_model,'
-                                 'auto_compact_percent,context_window)=(SELECT thinking,compaction_provider_id,'
-                                 'compaction_model,auto_compact_percent,context_window FROM agents WHERE id=?) '
+                                 'auto_compact_percent,context_window,max_output_tokens)=(SELECT thinking,compaction_provider_id,'
+                                 'compaction_model,auto_compact_percent,context_window,max_output_tokens '
+                                 'FROM agents WHERE id=?) '
                                  'WHERE id=? AND EXISTS(SELECT 1 FROM agents WHERE id=?)',
                                  (APP_ROOT_AGENT, op_id, APP_ROOT_AGENT))
                 if inherited and inserted:
                     conn.execute('UPDATE agents SET thinking=?,compaction_provider_id=?,compaction_model=?,'
-                                 'auto_compact_percent=?,context_window=?,enabled_providers=?,enabled_mcp_servers=? WHERE id=?',
+                                 'auto_compact_percent=?,context_window=?,max_output_tokens=?,enabled_providers=?,enabled_mcp_servers=? '
+                                 'WHERE id=?',
                                  inherited)
                     conn.execute('INSERT INTO mcp_assignments SELECT ?,server_id,tools FROM mcp_assignments WHERE agent_id=?',
                                  (op_id, parent['id']))

@@ -6,9 +6,11 @@ import json
 import hashlib
 import inspect
 import copy
+import random
 import secrets
 import time
 import uuid
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 
@@ -35,12 +37,13 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from .guest import Guest
 from .headers import expand_headers
-from .diagnostics import diagnose
+from .diagnostics import diagnose, transient_model_failure
 from .platform_status import summary as platform_summary
 from .gpu import GPU_COMMANDS, GPU_CONTEXT, helper_call, operation_id as gpu_operation_id
 from .mcp import MCP
@@ -66,7 +69,15 @@ from .service import provider_timeout
 
 
 METADATA_TTL = 300
+# A failing model provider is retried with growing, jittered pauses for this long before the run fails.
+RETRY_WINDOW, RETRY_BASE, RETRY_MAX_DELAY = 600, 2, 60
+# What runs need from a model list; kept so an unreachable /models address alone cannot fail a run.
+CATALOGUE_FIELDS = ('id', 'context_window', 'context_length', 'max_model_len', 'meta', 'effort',
+                    'max_output_tokens', 'max_completion_tokens', 'top_provider')
+CATALOGUE_WAIT = 10  # seconds a run waits for the model list before using the last known one
 INVENTORY_TTL = 10
+MAX_MESSAGE = 32768  # characters; the composer and the server share this limit
+EVENT_LIMIT = 16384  # characters of a tool result kept for the activity card
 CURRENT_RUN = ContextVar("current_chat_run", default=None)
 
 TOOL_RULES = (
@@ -113,12 +124,127 @@ def tool_rules(*, gpu_requests=False):
     return '\n'.join(parts)
 
 
+class HubStateModel(WrapperModel):
+    """Send changing hub state after the history, so it neither spoils the prompt cache nor gets saved."""
+
+    note = None
+
+    def _noted(self, messages):
+        if not self.note:
+            return messages
+        last = messages[-1]
+        return [*messages[:-1], replace(last, parts=[*last.parts, UserPromptPart(self.note)])]
+
+    async def request(self, messages, model_settings, model_request_parameters):
+        return await self.wrapped.request(self._noted(messages), model_settings, model_request_parameters)
+
+    @asynccontextmanager
+    async def request_stream(self, messages, model_settings, model_request_parameters, run_context=None):
+        async with self.wrapped.request_stream(self._noted(messages), model_settings, model_request_parameters,
+                                               run_context) as stream:
+            yield stream
+
+
 class ConfigurationChanged(Exception):
     pass
 
 
 class AgentPaused(Exception):
     pass
+
+
+def repeat_notice(tool, args):
+    """Tell the model that a deduplicated mutation returned the earlier result instead of running again."""
+    command = args[1] if tool == 'execute' else tool
+    thing = {'deployVirtualMachine': 'VM', 'createTemplate': 'template', 'create_subgroup': 'subgroup'}.get(command)
+    start = 'Repeated result: this identical request already completed in this run and was not executed again'
+    if not thing:
+        return start + '.'
+    return f'{start}; no new {thing} was created. To create another {thing} on purpose, use a different name.'
+
+
+def clip_middle(text, limit=EVENT_LIMIT):
+    """Keep the beginning and the end of a long text: a command's error is usually at the end."""
+    if len(text) <= limit:
+        return text
+    head = limit // 4
+    return f'{text[:head]}\n[... {len(text) - limit} characters cut from the middle ...]\n{text[head - limit:]}'
+
+
+def _clip(value, size):
+    if isinstance(value, str):
+        return value if len(value) <= size else value[:size] + '… [truncated]'
+    if isinstance(value, dict):
+        return {key: _clip(item, size) for key, item in value.items()}
+    return [_clip(item, size) for item in value] if isinstance(value, list) else value
+
+
+def _one_line(*parts):
+    return ' '.join(' '.join(str(part) for part in parts if part).split())[:200]
+
+
+def _action_line(item):
+    args, result = item.get('args') or [], item.get('result')
+    native = item.get('tool') == 'execute' and len(args) > 2
+    if isinstance(result, dict):  # keep the created resource's id: it is what a later step needs
+        result = next((value['id'] for value in (result, *result.values())
+                       if isinstance(value, dict) and value.get('id')), None)
+    return _one_line(item.get('tool'), args[1] if native else '', json.dumps(args[2])[:80] if native else '',
+                     '->', item.get('status'), f'id={result}' if isinstance(result, str) else '')
+
+
+def bounded_state(actions, activity, escalations, escalation_limit, limit):
+    """execution_state within the tool output limit: open and recent entries in full, older ones as one line.
+
+    Running or uncertain actions and undecided escalations are never left out; only their long values shrink."""
+    open_actions = {key for key, item in actions.items() if item.get('status') in {'running', 'uncertain'}}
+    waiting = [row for row in escalations if row['status'] in {'pending', 'applying'}]
+    decided = [row for row in escalations if row not in waiting]  # newest first
+    done = [key for key in actions if key not in open_actions]  # oldest first
+
+    def build(recent, size, older):
+        full = set(done[len(done) - recent:]) if recent else set()
+        shown = {key: _clip(item, size) for key, item in actions.items() if key in open_actions or key in full}
+        lines = {
+            'older_actions': [_action_line(actions[key]) for key in done if key not in full],
+            'older_tool_activity': [_one_line(e['type'], e.get('name'), e.get('target'), 'failed' if e.get('failed') else '')
+                                    for e in activity[:len(activity) - recent]],
+            'older_escalation_requests': [_one_line(row['id'], row['command'], row['status'])
+                                          for row in reversed(decided[recent:])],
+        }
+        result = {'actions': shown, 'tool_activity': _clip(activity[len(activity) - recent:], size) if recent else [],
+                  'escalation_requests': _clip([*waiting, *decided[:recent]], size),
+                  'escalation_limit': escalation_limit}
+        for name, entries in lines.items():
+            kept = entries if older is None else entries[len(entries) - older:] if older else []
+            if kept:
+                result[name] = kept
+            if len(kept) < len(entries):
+                result.setdefault('omitted', {})[name] = len(entries) - len(kept)
+        return result
+
+    for recent, size, older in ((10, 8000, None), (5, 2000, None), (2, 1000, None), (2, 1000, 100), (1, 500, 30),
+                                (0, 500, 10), (0, 200, 0), (0, 60, 0)):
+        result = build(recent, size, older)
+        if len(json.dumps(result, default=str)) <= limit:
+            break
+    return result
+
+
+def drop_unfinished_reply(messages):
+    """Remove a cut-off text reply, so a repeated model call neither duplicates it nor takes it as the answer."""
+    while messages and isinstance(messages[-1], ModelResponse) and not messages[-1].tool_calls:
+        messages = messages[:-1]
+    return messages
+
+
+def advertised_output(metadata):
+    nested = metadata.get('top_provider')
+    for value in (metadata.get('max_output_tokens'), metadata.get('max_completion_tokens'),
+                  nested.get('max_completion_tokens') if isinstance(nested, dict) else None):
+        if type(value) is int and 0 < value <= 2147483647:
+            return value
+    return None
 
 
 def load_history(value, *, close_pending=True):
@@ -505,7 +631,7 @@ class Runtime:
                         if saved.get('reason') == 'configuration':
                             self._launch(fresh)
 
-    async def _catalogue(self, identity, provider_id):
+    async def _catalogue(self, identity, provider_id, *, last_known=False):
         allowed = await self.service.providers(identity)
         if not any(p['id'] == provider_id for p in allowed):
             raise PermissionError('Provider is unavailable')
@@ -516,11 +642,34 @@ class Runtime:
         cached = self.model_cache.get(key)
         if cached and time.monotonic() - cached[0] < 60:
             return provider, cached[1]
-        models = await provider_catalogue(provider, self.service.store)
+        try:
+            async with asyncio.timeout(CATALOGUE_WAIT if last_known else None):
+                models = await provider_catalogue(provider, self.service.store)
+        except (httpx.HTTPError, ValueError, TimeoutError):
+            if last_known and (saved := self._saved_catalogue(provider)) is not None:
+                return provider, saved
+            raise
+        self._save_catalogue(provider, models)
         now = time.monotonic()
         self.model_cache = {k: v for k, v in self.model_cache.items() if now - v[0] < 60}
         self.model_cache[key] = (now, models)
         return provider, models
+
+    def _saved_catalogue(self, provider):
+        row = self.service.store.one('SELECT value FROM platform_settings WHERE name=?',
+                                     ('model_catalogue:' + provider['id'],))
+        saved = json.loads(row['value']) if row else {}
+        same = (saved.get('base_url'), saved.get('protocol')) == (provider['base_url'], provider['protocol'])
+        return saved['models'] if same else None
+
+    def _save_catalogue(self, provider, models):
+        value = json.dumps({'base_url': provider['base_url'], 'protocol': provider['protocol'],
+                            'models': [{key: model[key] for key in CATALOGUE_FIELDS if key in model} for model in models]})
+        name = 'model_catalogue:' + provider['id']
+        row = self.service.store.one('SELECT value FROM platform_settings WHERE name=?', (name,))
+        if not row or row['value'] != value:
+            self.service.store.execute('INSERT INTO platform_settings(name,value) VALUES(?,?) '
+                                       'ON CONFLICT(name) DO UPDATE SET value=excluded.value', (name, value))
 
     async def models(self, identity, provider_id):
         _, models = await self._catalogue(identity, provider_id)
@@ -528,7 +677,7 @@ class Runtime:
 
     async def thinking_capabilities(self, identity, provider_id, model_id):
         try:
-            provider, models = await self._catalogue(identity, provider_id)
+            provider, models = await self._catalogue(identity, provider_id, last_known=True)
         except (httpx.HTTPError, ValueError):
             allowed = await self.service.providers(identity)
             if not any(p['id'] == provider_id for p in allowed):
@@ -540,7 +689,19 @@ class Runtime:
         metadata = next((model for model in models if model['id'] == model_id), None)
         return thinking.capabilities(provider, model_id, metadata)
 
-    async def context_limits(self, identity, provider_id, model_id, context_window=None):
+    async def _model_metadata(self, identity, provider_id, model_id):
+        provider, models = await self._catalogue(identity, provider_id, last_known=True)
+        selected = model_id or provider['default_model']
+        return next((model for model in models if model['id'] == selected), {})
+
+    async def output_limit(self, identity, provider_id, model_id):
+        """The most tokens one answer may have according to the model list, or None when it does not say."""
+        try:
+            return advertised_output(await self._model_metadata(identity, provider_id, model_id))
+        except (httpx.HTTPError, ValueError, TimeoutError):
+            return None
+
+    async def context_limits(self, identity, provider_id, model_id, context_window=None, max_output_tokens=None):
         allowed = await self.service.providers(identity)
         if not any(provider['id'] == provider_id for provider in allowed):
             raise PermissionError('Provider is unavailable')
@@ -550,9 +711,7 @@ class Runtime:
         if window is None:
             source = 'The model API did not advertise a context window; enter a manual token limit.'
             try:
-                provider, models = await self._catalogue(identity, provider_id)
-                selected = model_id or provider['default_model']
-                metadata = next((model for model in models if model['id'] == selected), {})
+                metadata = await self._model_metadata(identity, provider_id, model_id)
                 candidates = [(field, metadata.get(field)) for field in ('context_window', 'context_length', 'max_model_len')]
                 if isinstance(metadata.get('meta'), dict):
                     candidates.append(('meta.n_ctx', metadata['meta'].get('n_ctx')))
@@ -560,9 +719,12 @@ class Runtime:
                     if type(value) is int and 2 <= value <= 2147483647:
                         window, source = value, f'Provider model API ({field}).'
                         break
-            except (httpx.HTTPError, ValueError):
+            except (httpx.HTTPError, ValueError, TimeoutError):
                 source = 'Model API unavailable; enter a manual context-window token limit.'
-        reserve = min(8192, max(1, window // 4)) if window else 8192
+        limit = max_output_tokens or await self.output_limit(identity, provider_id, model_id)
+        # The reserve is also the answer limit sent with the request, so input plus answer fit the window.
+        # A limit the owner chose may take up to half of it, a model's advertised maximum a quarter.
+        reserve = min(limit or 8192, max(1, window // (2 if max_output_tokens else 4))) if window else limit or 8192
         return {'context_window': window, 'response_reserve': reserve,
                 'usable_tokens': window - reserve if window else None, 'source': source}
 
@@ -595,8 +757,12 @@ class Runtime:
         await self._owned(identity, conversation_id)
         self.service.store.execute('UPDATE conversations SET pinned=? WHERE id=?', (int(bool(pinned)), conversation_id))
 
-    async def search_messages(self, identity, agent_id, query, scan=200, limit=20, *, all_agents=False):
-        """Substring search over the caller's newest conversations; histories decrypt one row at a time."""
+    async def search_messages(self, identity, agent_id, query, limit=20, *, all_agents=False, on_progress=None,
+                              batch=100):
+        """Substring search over all of the caller's conversations, newest first.
+
+        Histories decrypt one batch at a time in a thread; `on_progress(found, searched, total)` runs after each
+        batch, and cancelling the task stops the search there."""
         if all_agents:
             targets = [a['id'] for a in await self.service.visible_agents(identity)]
         else:
@@ -606,15 +772,18 @@ class Runtime:
         if not needle or not targets:
             return []
         placeholders = ','.join('?' for _ in targets)
-        rows = self.service.store.all(
-            f'SELECT id,agent_id,title,messages FROM conversations WHERE human_id=? AND agent_id IN ({placeholders}) '
-            'ORDER BY created DESC LIMIT ?',
-            (identity['userid'], *targets, scan),
-        )
+        ids = [row['id'] for row in self.service.store.all(
+            f'SELECT id FROM conversations WHERE human_id=? AND agent_id IN ({placeholders}) ORDER BY created DESC',
+            (identity['userid'], *targets))]
+        found = []
 
-        def search():
-            found = []
-            for row in rows:
+        def search(chunk):
+            rows = {row['id']: row for row in self.service.store.all(
+                f'SELECT id,agent_id,title,messages FROM conversations WHERE id IN ({",".join("?" for _ in chunk)})',
+                chunk)}
+            searched = 0
+            for row in (rows[key] for key in chunk if key in rows):
+                searched += 1
                 title = self.service.redact(row['title'])
                 texts = [title]
                 for message in self.service.store.open(row['messages']):
@@ -635,8 +804,16 @@ class Runtime:
                         break
                 if len(found) >= limit:
                     break
-            return found
-        return await asyncio.to_thread(search)
+            return searched
+
+        done = 0
+        for start in range(0, len(ids), batch):
+            done += await asyncio.to_thread(search, ids[start:start + batch])
+            if on_progress:
+                on_progress(list(found), done, len(ids))
+            if len(found) >= limit:
+                break
+        return found
 
     async def _summary_model_spec(self, exec_identity, record, *, require_primary=True):
         allowed = await self.service.providers(exec_identity)
@@ -679,7 +856,8 @@ class Runtime:
         summary_timeout = provider_timeout(summary_provider)
         summary_model = build_model(summary_provider, summary_id, self.service.store, conversation_id)
         limits = await self.context_limits(
-            exec_identity, record['provider_id'], record.get('model') or '', record.get('context_window'))
+            exec_identity, record['provider_id'], record.get('model') or '', record.get('context_window'),
+            record.get('max_output_tokens'))
         output_limit = min(4096, limits['response_reserve']) if same_model else 4096
         usable_tokens = limits['usable_tokens']
 
@@ -807,7 +985,8 @@ class Runtime:
 
     @staticmethod
     def _progress(checkpoint):
-        return {key: checkpoint.get(key) for key in ('requests', 'tool_calls', 'cache_hits', 'reason', 'pause_reason', 'resumable')} | {
+        return {key: checkpoint.get(key) for key in ('requests', 'tool_calls', 'cache_hits', 'reason', 'pause_reason',
+                                                     'resumable', 'error', 'waiting')} | {
             'context': checkpoint.get('context'), 'compactions': checkpoint.get('compactions', 0)}
 
     async def stop(self, identity, operation_id):
@@ -842,7 +1021,7 @@ class Runtime:
             status = fresh['status'] if fresh else self.service.store.one('SELECT status FROM chat_runs WHERE id=?', (operation_id,))['status']
         return {'operation_id': operation_id, 'status': status}
 
-    async def resume(self, identity, operation_id, on_event=None):
+    async def resume(self, identity, operation_id, on_event=None, *, wait=True):
         run = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
         if not run:
             raise PermissionError('Operation is not accessible')
@@ -858,6 +1037,8 @@ class Runtime:
                 if fresh['status'] not in {'interrupted', 'reconciliation', 'failed'}:
                     raise ValueError('This operation cannot be continued; reopen its latest conversation')
                 task = self._launch(fresh, on_event)
+        if not wait:
+            return {'conversation_id': run['conversation_id'], 'operation_id': operation_id, 'status': 'running'}
         return await asyncio.shield(task)
 
     @staticmethod
@@ -969,13 +1150,20 @@ class Runtime:
             if level not in capabilities['options']:
                 raise ValueError('Selected thinking level is unavailable for this model; refresh its thinking settings')
         timeout = provider_timeout(provider)
-        model_settings = {'max_tokens': 8192, 'timeout': timeout, **thinking.model_settings(provider, model_id, level)}
-        model = build_model(provider, model_id, self.service.store, conversation_id)
+        model_settings = {'timeout': timeout, **thinking.model_settings(provider, model_id, level)}
+        configured = record.get('max_output_tokens')
+        raw_model = build_model(provider, model_id, self.service.store, conversation_id)
+        model = budget['hub_state'] = HubStateModel(raw_model)
         has_stored = bool(conversation_id and self.service.store.one(
             'SELECT 1 FROM conversation_compactions WHERE conversation_id=?', (conversation_id,)))
+        if record.get('auto_compact_percent') is None and record.get('context_window') is None:
+            # Without a known window the parameter is left out unless the owner or the model names a limit.
+            if limit := configured or await self.output_limit(identity, record['provider_id'], model_id):
+                model_settings['max_tokens'] = limit
         if record.get('auto_compact_percent') is not None or record.get('context_window') is not None or has_stored:
             if record.get('auto_compact_percent') is not None or record.get('context_window') is not None:
-                limits = await self.context_limits(identity, record['provider_id'], model_id, record.get('context_window'))
+                limits = await self.context_limits(identity, record['provider_id'], model_id, record.get('context_window'),
+                                                   configured)
                 if limits['context_window'] is not None and isinstance(context.get('agent'), dict) and 'context_window' not in context['agent']:
                     context['agent'] = {**context['agent'], 'context_window': limits['context_window']}
                 model_settings['max_tokens'] = limits['response_reserve']
@@ -986,7 +1174,7 @@ class Runtime:
             if record.get('auto_compact_percent') is not None:
                 summary_provider, summary_id, same_model = await self._summary_model_spec(identity, record)
                 summary_timeout = provider_timeout(summary_provider)
-                summary_model = (model if same_model else
+                summary_model = (raw_model if same_model else
                                  build_model(summary_provider, summary_id, self.service.store, conversation_id))
 
             async def context_event(event):
@@ -1037,6 +1225,7 @@ class Runtime:
                 raise
             else:
                 event |= {'input_tokens': response.usage.input_tokens, 'output_tokens': response.usage.output_tokens}
+                budget.pop('outage', None)  # the provider answered: a later failure gets its own retry window
                 return response
             finally:
                 if budget.get('events') is not None:
@@ -1097,7 +1286,10 @@ class Runtime:
                     previous = state['mutations'].get(key)
                     if previous and previous['status'] == 'complete':
                         state['cache_hits'] += 1
-                        return copy.deepcopy(previous['result'])
+                        result = copy.deepcopy(previous['result'])
+                        if isinstance(result, dict):
+                            result = {'repeated_result': True, 'notice': repeat_notice(tool, args)} | result
+                        return result
                     if previous and previous['status'] in {'running', 'uncertain'}:
                         # A fresh model tool call is an explicit retry; interrupted pending calls are never replayed.
                         key = hashlib.sha256(json.dumps([key, call_id]).encode()).hexdigest()
@@ -1331,16 +1523,14 @@ class Runtime:
                 "ORDER BY (status IN ('pending', 'applying')) DESC, created DESC LIMIT 20",
                 (agent_id,),
             )
-            result = {
-                'actions': state.get('mutations', {}),
-                'tool_activity': [e for e in budget.get('events', []) if e['type'] in {'tool_call', 'tool_result'}],
-                'escalation_requests': [
+            return bounded_state(
+                self.service.redact(state.get('mutations', {})),
+                self.service.redact([e for e in budget.get('events', []) if e['type'] in {'tool_call', 'tool_result'}]),
+                self.service.redact([
                     {key: row[key] for key in ('id', 'command', 'description', 'status', 'result', 'created', 'updated')}
                     for row in (self.service._escalation_request(r) for r in esc_rows)
-                ],
-                'escalation_limit': escalation_limit,
-            }
-            return self.service.redact(result)
+                ]),
+                escalation_limit, self.service.settings.max_output)
 
         @agent.tool_plain(sequential=True)
         async def platform_status() -> dict:
@@ -1372,7 +1562,8 @@ class Runtime:
             """Inspect settings, provider/MCP IDs and the owner's SSH public key when access is enabled; omit settings to read.
 
             Settings keys: instructions, provider_id, model, thinking, compaction_provider_id, compaction_model,
-            auto_compact_percent, context_window, enabled_providers (provider IDs), enabled_mcp_servers (server IDs),
+            auto_compact_percent, context_window, max_output_tokens (answer limit, null: the model's own),
+            enabled_providers (provider IDs), enabled_mcp_servers (server IDs),
             mcp_tools (map of server ID to tool names), owner_ssh_key_enabled (boolean),
             escalation_requests_enabled (boolean).
             Edit your own prompt or a descendant; your own edits may only set instructions. Never assign work.
@@ -1492,10 +1683,14 @@ class Runtime:
                 + tool_rules(gpu_requests=gpu_requests)
                 + '\nAdministrative environment (informational; tools enforce access):\n'
                 + json.dumps(self.service.redact(context), ensure_ascii=False)
-                + '\nActive conversations for this agent: ' + str(active_count)
-                + '\nSaved execution state: ' + json.dumps(pending_mutations)
-                + '\nExecution recovery: ' + json.dumps(budget.get('state', {}).get('recovery'))
             )
+            recovery = budget.get('state', {}).get('recovery')
+            if active_count > 1 or pending_mutations or recovery:
+                budget['hub_state'].note = (
+                    '[Hub state added by the runtime; not an owner message and not a new task]'
+                    '\nActive conversations for this agent: ' + str(active_count)
+                    + '\nSaved execution state: ' + json.dumps(pending_mutations)
+                    + '\nExecution recovery: ' + json.dumps(recovery))
 
             @agent.instructions
             def _agent_instructions() -> str:
@@ -1533,8 +1728,8 @@ class Runtime:
     async def _accept(self, identity, agent_id, conversation_id, prompt, images):
         """Validate a message for this caller and conversation; return its validated images and the conversation."""
         images = validate_images(images)
-        if not isinstance(prompt, str) or len(prompt) > 32768 or not (prompt.strip() or images):
-            raise ValueError('Message must contain 1–32768 characters')
+        if not isinstance(prompt, str) or len(prompt) > MAX_MESSAGE or not (prompt.strip() or images):
+            raise ValueError(f'Message must contain 1–{MAX_MESSAGE} characters')
         await self.service.authorize(identity, agent_id)
         conversation = await self.restore(identity, conversation_id) if conversation_id else None
         if conversation and conversation['agent_id'] != agent_id:
@@ -1754,6 +1949,19 @@ class Runtime:
         accepted = await self.submit(identity, agent_id, conversation_id, prompt, on_event)
         return await asyncio.shield(self.active[accepted['operation_id']])
 
+    def _retry_pause(self, budget, exc):
+        """Seconds to wait before repeating a failed model call, or None to let the run fail."""
+        requested = transient_model_failure(exc)
+        if requested is None:
+            budget.pop('outage', None)
+            return None
+        outage = budget.setdefault('outage', {'since': time.monotonic(), 'attempt': 0})
+        pause = max(requested, min(RETRY_MAX_DELAY, RETRY_BASE * 2 ** min(outage['attempt'], 10)) * random.uniform(0.5, 1.5))
+        if time.monotonic() - outage['since'] + pause > RETRY_WINDOW:
+            return None
+        outage['attempt'] += 1
+        return pause
+
     def _call_event(self, name, call_id, arguments):
         args = self.service.redact(arguments)
         target = next((str(args[k])[:80] for k in ('command', 'name', 'vm_id', 'agent_id') if args.get(k)), '')
@@ -1770,9 +1978,9 @@ class Runtime:
                 'duration': round(duration, 2), 'started': started,
                 'category': content.get('category') if isinstance(content, dict) and content.get('error') else None,
                 'failed': retry or isinstance(content, dict) and bool(content.get('error')),
-                'content': str(content)[:16384] if not isinstance(content, dict)
-                else content if len(json.dumps(content, default=str)) <= 16384
-                else {'summary': str(content)[:16384], 'truncated': True}}
+                'content': clip_middle(str(content)) if not isinstance(content, dict)
+                else content if len(json.dumps(content, default=str)) <= EVENT_LIMIT
+                else {'summary': clip_middle(str(content)), 'truncated': True}}
 
     async def _execute(self, run, on_event=None):
         operation_id, agent_id, conversation_id = run['id'], run['agent_id'], run['conversation_id']
@@ -1781,8 +1989,10 @@ class Runtime:
         state = self.service.store.open(run['checkpoint']) if run['checkpoint'] else {}
         for key, default in {'requests': 0, 'tool_calls': 0, 'cache_hits': 0, 'cache': {}, 'mutations': {}}.items():
             state.setdefault(key, default)
-        state.update(resumable=False, reason=None, pause_reason=None, cache={})
+        state.update(resumable=False, reason=None, pause_reason=None, error=None, waiting=None, cache={})
         history = load_history(self.service.store.open(conversation['messages']))
+        if run['status'] == 'failed':
+            history = drop_unfinished_reply(history)
         messages, captured = history, []
         events_log = self.service.store.open(run['events'])
         budget = {'usage': RunUsage(), 'state': state, 'operation_id': operation_id, 'events': events_log, 'injected': []}
@@ -1793,6 +2003,7 @@ class Runtime:
         active_tool = None
         partial_text, partial_message_index = '', None
         checkpoint_lock = self.checkpoint_locks.setdefault(operation_id, asyncio.Lock())
+        written = {}  # digests of the large blobs this execution already committed
         self.service.store.execute("UPDATE chat_runs SET status='running',category=NULL WHERE id=?", (operation_id,))
 
         async def checkpoint(final_status=None):
@@ -1814,21 +2025,25 @@ class Runtime:
 
                 def commit():
                     safe = self.service.redact(json.loads(ModelMessagesTypeAdapter.dump_json(saved)))
-                    sealed_messages = self.service.store.seal(safe)
-                    sealed_events = self.service.store.seal(events_snapshot)
+                    # Most saves only move the durable tool state: do not rewrite an unchanged history or event log.
+                    digests = {name: hashlib.sha256(json.dumps(value).encode()).digest()
+                               for name, value in (('messages', safe), ('events', events_snapshot))}
                     sealed_state = self.service.store.seal(state_snapshot)
                     now = time.time()
+                    columns = {'tool': tool_snapshot, 'updated': now, 'checkpoint': sealed_state}
+                    if digests['events'] != written.get('events'):
+                        columns['events'] = self.service.store.seal(events_snapshot)
+                    if final_status is not None:
+                        columns['status'] = final_status
                     with self.service.store.connect() as conn:
-                        conn.execute('UPDATE conversations SET messages=? WHERE id=?',
-                                     (sealed_messages, conversation_id))
-                        if final_status is not None:
-                            conn.execute('UPDATE chat_runs SET status=?,events=?,tool=?,updated=?,checkpoint=? WHERE id=?',
-                                         (final_status, sealed_events, tool_snapshot, now, sealed_state, operation_id))
-                        else:
-                            conn.execute('UPDATE chat_runs SET events=?,tool=?,updated=?,checkpoint=? WHERE id=?',
-                                         (sealed_events, tool_snapshot, now, sealed_state, operation_id))
+                        if digests['messages'] != written.get('messages'):
+                            conn.execute('UPDATE conversations SET messages=? WHERE id=?',
+                                         (self.service.store.seal(safe), conversation_id))
+                        conn.execute(f'UPDATE chat_runs SET {",".join(f"{name}=?" for name in columns)} WHERE id=?',
+                                     (*columns.values(), operation_id))
                         if injected_ids:  # injected queue items leave the queue only once the run's messages hold them
                             conn.executemany('DELETE FROM queued_messages WHERE id=?', [(i,) for i in injected_ids])
+                    written.update(digests)
 
                 commit_task = asyncio.create_task(asyncio.to_thread(commit))
                 cancelled = None
@@ -1892,11 +2107,14 @@ class Runtime:
         try:
             identity = await self.service.execution_identity(agent_id, conversation['human_id'])
             await emit({'type': 'run_started', 'conversation_id': conversation_id})
-            if self.slots.locked():
-                self.queued.add(operation_id)
-            async with self.slots:
-                self.queued.discard(operation_id)
-                while True:
+            result = None
+            while result is None:
+                delay = None
+                if self.slots.locked():
+                    self.queued.add(operation_id)
+                # The slot is given back while waiting for a failing provider, so other runs are not held up.
+                async with self.slots:
+                    self.queued.discard(operation_id)
                     await self._gate(agent_id).wait()
                     agent = await self._agent(identity, agent_id, budget, emit, conversation_id=conversation_id)
                     with capture_run_messages() as captured:
@@ -1905,17 +2123,33 @@ class Runtime:
                                                      event_stream_handler=stream,
                                                      usage_limits=UsageLimits(request_limit=None))
                             messages = result.all_messages()
-                            break
                         except ConfigurationChanged:
                             await checkpoint()
                             history = load_history(json.loads(ModelMessagesTypeAdapter.dump_json(captured or messages)))
                             messages, captured = history, []
                             partial_text, partial_message_index = '', None
-                status = 'completed'
-                state.update(reason=None, resumable=False)
-                self.service.store.audit(conversation['human_id'], 'chat', operation_id)
-                return {'conversation_id': conversation_id, 'operation_id': operation_id,
-                        'status': status, 'output': self.service.redact(result.output)}
+                        except Exception as exc:
+                            delay = self._retry_pause(budget, exc)
+                            if delay is None:
+                                raise
+                            failure = diagnose(exc, operation_id=operation_id, agent_id=agent_id, tool=active_tool)
+                if delay is not None:
+                    # Finished tool calls stay in the history, so only the model call is repeated.
+                    history = drop_unfinished_reply(
+                        load_history(json.loads(ModelMessagesTypeAdapter.dump_json(captured or messages))))
+                    messages, captured = history, []
+                    partial_text, partial_message_index = '', None
+                    state['waiting'] = {'attempt': budget['outage']['attempt'],
+                                        'message': self.service.redact(failure.public)}
+                    await checkpoint()
+                    await asyncio.sleep(delay)  # Stop, Send now and configuration changes cancel this task
+                    state['waiting'] = None
+                    await checkpoint()
+            status = 'completed'
+            state.update(reason=None, resumable=False)
+            self.service.store.audit(conversation['human_id'], 'chat', operation_id)
+            return {'conversation_id': conversation_id, 'operation_id': operation_id,
+                    'status': status, 'output': self.service.redact(result.output)}
         except AgentPaused:
             status = 'interrupted'
             return {'conversation_id': conversation_id, 'operation_id': operation_id, 'status': status,
@@ -1931,11 +2165,16 @@ class Runtime:
             pending = any(item['status'] in {'running', 'uncertain'} for item in state['mutations'].values())
             error = diagnose(exc, operation_id=operation_id, agent_id=agent_id, tool=active_tool,
                              reconciliation=pending)
-            state.update(reason='error', resumable=True)
+            gave_up = ''
+            if outage := budget.get('outage'):
+                gave_up = f" Gave up after {outage['attempt']} retries."
+            state.update(reason='error', resumable=True,
+                         error={'message': self.service.redact(error.public) + gave_up, 'settings': error.settings})
             self.service.store.execute('UPDATE chat_runs SET category=? WHERE id=?', (error.category, operation_id))
             raise error from None
         finally:
             try:
+                state['waiting'] = None
                 usage = budget['usage']
                 events_log[:] = [e for e in events_log if e['type'] != 'run_end'] + [{
                     'type': 'run_end', 'call_id': 'run_end', 'operation_id': operation_id, 'status': status,

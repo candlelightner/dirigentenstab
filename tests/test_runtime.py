@@ -1,15 +1,19 @@
+import asyncio
 import json
 from types import SimpleNamespace
 
 import pytest
 import httpx
+import openai
 from cryptography.fernet import Fernet
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 from dirigentenstab import runtime
 from dirigentenstab.store import Store
 from dirigentenstab import mcp_tools
+from dirigentenstab.diagnostics import transient_model_failure
 from dirigentenstab.mcp import MCP
 
 
@@ -70,6 +74,11 @@ async def mcp_remote(service, monkeypatch):
             return original_server(url, http_client=client, **kwargs)
         monkeypatch.setattr(mcp_tools, 'MCPServerStreamableHTTP', server)
         yield state
+
+
+@pytest.fixture(autouse=True)
+def no_provider_retries(monkeypatch):
+    monkeypatch.setattr(runtime, 'RETRY_WINDOW', 0)
 
 
 @pytest.fixture
@@ -728,9 +737,9 @@ async def test_agent_thinking_settings_apply_per_agent_and_reject_unsupported_ch
     monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(lambda *args: ModelResponse(parts=[TextPart('Done')])))
     parent = await manager._agent({'userid': 'human'}, 'parent', {}, emit)
     child = await manager._agent({'userid': 'human'}, 'child', {}, emit)
-    assert parent.model_settings == {'max_tokens': 8192, 'timeout': 60, 'openai_reasoning_effort': 'high',
+    assert parent.model_settings == {'timeout': 60, 'openai_reasoning_effort': 'high',
                                      'extra_body': {'thinking': {'type': 'enabled'}}}
-    assert child.model_settings == {'max_tokens': 8192, 'timeout': 60, 'extra_body': {'thinking': {'type': 'disabled'}}}
+    assert child.model_settings == {'timeout': 60, 'extra_body': {'thinking': {'type': 'disabled'}}}
     service.store.execute("UPDATE agents SET thinking='ultra' WHERE id='parent'")
     with pytest.raises(ValueError, match='unavailable for this model'):
         await manager._agent({'userid': 'human'}, 'parent', {}, emit)
@@ -983,8 +992,9 @@ async def test_new_message_and_stop_only_interrupt_the_same_conversation(service
 
     async def model(messages, info):
         assert 'delegate' not in [tool.name for tool in info.function_tools]
-        assert 'Active conversations for this agent: 2' in info.instructions
-        latest = [p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart)][-1]
+        note = messages[-1].parts[-1].content
+        assert 'Active conversations for this agent: 2' in note and 'Active conversations' not in info.instructions
+        latest = [p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart) and p.content != note][-1]
         if latest == 'First':
             yield 'Saved progress'
             first_started.set()
@@ -1035,7 +1045,9 @@ async def test_restart_resumes_only_active_work_and_closes_uncertain_calls(servi
                           (service.store.seal(json.loads(ModelMessagesTypeAdapter.dump_json(history))), active['conversation_id']))
 
     async def model(messages, info):
-        assert 'uncertain-action' in info.instructions and 'deployVirtualMachine' in info.instructions
+        note = messages[-1].parts[-1].content
+        assert 'uncertain-action' in note and 'deployVirtualMachine' in note
+        assert 'uncertain-action' not in info.instructions
         assert messages[-1].parts[0].part_kind == 'tool-return'
         assert 'Outcome unknown' in messages[-1].parts[0].content
         entered.set()
@@ -2565,7 +2577,7 @@ async def test_pinned_tool_rules_dynamic_tools_and_running_only_saved_state(serv
     async def model(messages, info):
         nonlocal calls
         calls += 1
-        captured.append((info.instructions, {t.name for t in info.function_tools}))
+        captured.append((info.instructions, {t.name for t in info.function_tools}, str(messages[-1])))
         if calls == 1:
             yield {0: DeltaToolCall(name='execute_api', json_args=json.dumps({'command': 'deployVirtualMachine', 'params': {'name': 'one'}}), tool_call_id='m1')}
         elif calls == 2:
@@ -2581,22 +2593,22 @@ async def test_pinned_tool_rules_dynamic_tools_and_running_only_saved_state(serv
     manager = runtime.Runtime(service)
     first = await manager.chat({'userid': 'human', 'type': 1}, 'parent', None, 'Deploy one')
     assert first['status'] == 'completed'
-    first_instr, tool_names = captured[0]
+    first_instr, tool_names, _ = captured[0]
     assert 'Tool rules.' in first_instr
     assert 'get_skill procedures guide how you work' in first_instr
     assert 'agent shell env' not in first_instr
     assert '{{mcp_hosts}}' in first_instr
     assert 'Agent shell:' in first_instr
     assert 'request_gpu_profiles' not in first_instr
-    env_json = json.loads(first_instr.split('Administrative environment (informational; tools enforce access):\n', 1)[1].split('\nActive conversations', 1)[0])
+    env_json = json.loads(first_instr.split('Administrative environment (informational; tools enforce access):\n', 1)[1])
     assert env_json['tools'] == sorted(tool_names)
     assert 'human_type' not in env_json and 'conversation_id' not in env_json
     # Completed mutation must NOT appear in Saved execution state in the prompt on turn 2.
     second = await manager.chat({'userid': 'human', 'type': 2}, 'parent', first['conversation_id'], 'Follow up')
     assert second['status'] == 'completed'
-    later_instr = captured[-1][0]
-    saved_line = later_instr.split('\nSaved execution state: ', 1)[1].split('\nExecution recovery:', 1)[0]
-    assert json.loads(saved_line) == {}
+    later_instr, _, later_request = captured[-1]
+    # Only this conversation is active and nothing is open, so no hub-state note follows the history.
+    assert 'Saved execution state' not in later_instr + later_request
 
 
 async def test_peer_chat_context_tools_scope_cache_compaction_and_redaction(service, monkeypatch):
@@ -2972,3 +2984,321 @@ async def test_redact_messages_preserves_string_tool_args_prefix_hash_and_list_a
     await manager.chat(owner, 'parent', cid, 'Turn 3 reuses summary')
     assert len(summary_calls) == 1
     assert any('Compact summary.' in str(part.content) for part in main_inputs[-1][0].parts)
+
+
+async def test_repeated_creation_in_one_run_is_marked_and_executed_once(service, monkeypatch):
+    seen = []
+
+    async def model(messages, info):
+        seen.extend(p.content for p in messages[-1].parts if p.part_kind == 'tool-return')
+        if len(seen) < 3:
+            yield {0: DeltaToolCall(name='execute_api', tool_call_id=f'deploy-{len(seen)}',
+                                    json_args=json.dumps({'command': 'deployVirtualMachine', 'params': {'name': 'one'}}))}
+        else:
+            yield 'Done'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    await manager.chat({'userid': 'human'}, 'parent', None, 'Deploy three')
+    assert len(service.executions) == 1
+    assert 'repeated_result' not in seen[0]
+    for repeat in seen[1:]:
+        assert repeat['repeated_result'] is True and repeat['result'] == seen[0]['result']
+        assert 'no new VM was created' in repeat['notice'] and 'different name' in repeat['notice']
+
+
+async def test_hub_state_follows_the_history_without_being_saved(service, monkeypatch):
+    seen = []
+
+    async def model(messages, info):
+        seen.append((info.instructions, messages[-1].parts[-1].content, str(messages[:-1])))
+        if len(seen) == 1:
+            yield {0: DeltaToolCall(name='execution_state', json_args='{}', tool_call_id='es')}
+        else:
+            yield 'Done'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                          ('busy', 'parent', 'human', 'Busy', 1, service.store.seal([])))
+    service.store.execute('INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) '
+                          "VALUES('other','busy','running','parent',1,1,?)", (service.store.seal([]),))
+    service.store.execute("UPDATE chat_runs SET status='running' WHERE id='other'")
+    result = await manager.chat({'userid': 'human'}, 'parent', None, 'Look')
+    assert len(seen) == 2
+    for instructions, note, earlier in seen:
+        assert 'Active conversations' not in instructions and 'Active conversations for this agent: 2' in note
+        assert 'Active conversations' not in earlier
+    restored = await manager.restore({'userid': 'human'}, result['conversation_id'])
+    assert 'Active conversations' not in str(restored['messages'])
+
+
+async def test_checkpoints_do_not_rewrite_an_unchanged_history(service, monkeypatch):
+    service.store.execute('CREATE TABLE writes(kind TEXT)')
+    service.store.execute("CREATE TRIGGER count_messages AFTER UPDATE OF messages ON conversations "
+                          "BEGIN INSERT INTO writes VALUES('messages'); END")
+    service.store.execute("CREATE TRIGGER count_state AFTER UPDATE OF checkpoint ON chat_runs "
+                          "BEGIN INSERT INTO writes VALUES('state'); END")
+
+    async def model(messages, info):
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='execute_api', tool_call_id='m1',
+                                    json_args=json.dumps({'command': 'startVirtualMachine', 'params': {}}))}
+        else:
+            yield 'Done'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    result = await manager.chat({'userid': 'human'}, 'parent', None, 'Start it')
+    count = {kind: service.store.one('SELECT COUNT(*) n FROM writes WHERE kind=?', (kind,))['n']
+             for kind in ('messages', 'state')}
+    # The state is still saved around the mutating call; the history only when it grew.
+    assert count['messages'] < count['state'] and count['messages'] <= 4
+    restored = await manager.restore({'userid': 'human'}, result['conversation_id'])
+    kinds = [p['part_kind'] for m in restored['messages'] for p in m['parts']]
+    assert kinds == ['user-prompt', 'tool-call', 'tool-return', 'text']
+    assert [e['type'] for e in restored['runs'][0]['events']][-1] == 'run_end'
+
+
+def test_execution_state_stays_within_the_output_limit_and_keeps_what_recovery_needs():
+    actions = {f'key{n}': {'status': 'complete', 'tool': 'execute', 'call_id': f'c{n}',
+                           'args': ['parent', 'deployVirtualMachine', {'name': f'vm{n}'}],
+                           'result': {'virtualmachine': {'id': f'id{n}', 'note': 'x' * 4096}}} for n in range(150)}
+    lost = {'status': 'uncertain', 'tool': 'execute', 'call_id': 'lost', 'deployment_id': 'deployment-7',
+            'args': ['parent', 'deployVirtualMachine', {'name': 'lost', 'userdata': 'u' * 100000}]}
+    actions = {'lost': lost, **actions}
+    activity = [{'type': 'tool_result', 'name': 'execute_api', 'target': f't{n}', 'content': 'y' * 4096} for n in range(300)]
+    escalations = [{'id': f'e{n}', 'command': 'x', 'description': 'd', 'status': 'pending' if n == 19 else 'approved',
+                    'result': 'r' * 4096, 'created': n, 'updated': n} for n in range(20)]
+    for limit in (65536, 4000):
+        state = runtime.bounded_state(actions, activity, escalations, 3, limit)
+        assert len(json.dumps(state)) <= limit
+        assert state['actions']['lost']['status'] == 'uncertain'
+        assert state['actions']['lost']['deployment_id'] == 'deployment-7'
+        assert state['actions']['lost']['args'][2]['name'] == 'lost'
+        assert any(row['id'] == 'e19' for row in state['escalation_requests'])
+    full = runtime.bounded_state(actions, activity, escalations, 3, 65536)
+    assert full['actions']['key149']['result']['virtualmachine']['id'] == 'id149'
+    assert any('vm100' in line and 'id=id100' in line for line in full['older_actions'])
+    small = runtime.bounded_state({'a': lost}, [], [], 3, 65536)
+    assert 'omitted' not in small and 'older_actions' not in small
+
+
+@pytest.mark.parametrize('error,settings,expected,hidden', [
+    (ValueError('Select a model provider first'), 'agent', 'Select a model provider first', None),
+    (ModelHTTPError(401, 'm', {'key': 'raw-provider-body'}), 'provider', 'rejected authentication', 'raw-provider-body'),
+    (ModelHTTPError(400, 'm', 'maximum context length is 10 tokens SUPERSECRET'), 'agent', 'too long for this model',
+     'SUPERSECRET'),
+    (KeyError('raw-provider-body'), None, 'Agent execution failed', 'raw-provider-body'),
+])
+async def test_failed_run_stores_a_safe_reason_and_retry_continues_it(service, monkeypatch, error, settings, expected,
+                                                                       hidden):
+    broken = [True]
+
+    async def model(messages, info):
+        if broken:
+            yield 'Half an ans'
+            raise error
+        assert not any(isinstance(m, ModelResponse) for m in messages), 'cut-off reply was sent again'
+        yield 'Whole answer'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    with pytest.raises(ValueError):
+        await manager.chat({'userid': 'human'}, 'parent', None, 'Ask')
+    conversation = service.store.one('SELECT id FROM conversations')['id']
+    run = (await runtime.Runtime(service).restore({'userid': 'human'}, conversation))['runs'][-1]
+    failure = run['budget']['error']
+    assert failure['settings'] == settings and expected in failure['message']
+    assert not hidden or hidden not in failure['message']
+    broken.clear()
+    accepted = await manager.resume({'userid': 'human'}, run['id'], wait=False)
+    assert (await manager.active[accepted['operation_id']])['output'] == 'Whole answer'
+    restored = await manager.restore({'userid': 'human'}, conversation)
+    assert restored['runs'][-1]['budget']['error'] is None and 'Half an ans' not in str(restored['messages'])
+    assert [p['part_kind'] for m in restored['messages'] for p in m['parts']] == ['user-prompt', 'text']
+
+
+def test_activity_card_keeps_the_end_of_a_long_result(service):
+    manager = runtime.Runtime(service)
+    for result in ({'stdout': 'START' + 'x' * 40000, 'stderr': 'final error', 'exit_code': 1},
+                   'START' + 'x' * 40000 + 'final error'):
+        event = manager._result_event('run_vm_command', 'c', 'vm', result, 1.0)
+        shown = str(event['content'])
+        assert len(shown) < runtime.EVENT_LIMIT + 200
+        assert 'START' in shown and 'final error' in shown and 'cut from the middle' in shown
+        card = runtime.clip_middle(json.dumps({'request': {'command': 'c' * 30000}, 'result': event['content']}))
+        assert 'final error' in card and 'cut from the middle' in card
+
+
+def test_only_passing_model_failures_are_retried():
+    def status(code, body=None, headers=None):
+        error = ModelHTTPError(code, 'm', body)
+        error.__cause__ = openai.APIStatusError('x', response=httpx.Response(
+            code, headers=headers, request=httpx.Request('POST', 'http://m')), body=body)
+        return error
+
+    for error in (status(429), status(500), status(529), status(408), httpx.ReadTimeout('t'), httpx.ConnectError('c'),
+                  TimeoutError(), ModelAPIError('m', 'Connection error.')):
+        assert transient_model_failure(error) == 0
+    assert transient_model_failure(status(429, headers={'retry-after': '17'})) == 17
+    for error in (status(401), status(403), status(400), status(404), status(500, 'maximum context length is 5'),
+                  status(429, {'code': 'insufficient_quota'}), ValueError('x'), PermissionError('x'),
+                  httpx.LocalProtocolError('bad header')):
+        assert transient_model_failure(error) is None
+
+
+async def test_provider_hiccup_is_retried_without_repeating_tools_or_text(service, monkeypatch):
+    monkeypatch.setattr(runtime, 'RETRY_WINDOW', 600)
+    calls = []
+
+    async def model(messages, info):
+        calls.append(1)
+        if len(calls) == 1:
+            yield {0: DeltaToolCall(name='execute_api', tool_call_id='start',
+                                    json_args=json.dumps({'command': 'startVirtualMachine', 'params': {}}))}
+        elif len(calls) == 2:
+            yield 'Half an ans'
+            raise httpx.ReadTimeout('slow')
+        elif len(calls) == 3:
+            raise ModelHTTPError(503, 'm', 'overloaded')
+        else:
+            assert not any(isinstance(p, TextPart) for m in messages for p in m.parts)
+            yield 'Whole answer'
+
+    monkeypatch.setattr(runtime, 'RETRY_BASE', 0)
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    result = await manager.chat({'userid': 'human'}, 'parent', None, 'Start it')
+    assert result['output'] == 'Whole answer' and len(calls) == 4 and len(service.executions) == 1
+    restored = await manager.restore({'userid': 'human'}, result['conversation_id'])
+    assert [p['part_kind'] for m in restored['messages'] for p in m['parts']] == [
+        'user-prompt', 'tool-call', 'tool-return', 'text']
+    assert restored['runs'][-1]['budget']['waiting'] is None
+
+
+@pytest.mark.parametrize('interrupt', ['stop', 'configuration', 'new_message'])
+async def test_waiting_for_the_provider_is_interrupted_at_once(service, monkeypatch, interrupt):
+    monkeypatch.setattr(runtime, 'RETRY_WINDOW', 600)
+    healthy = []
+
+    async def model(messages, info):
+        if not healthy:
+            raise ModelHTTPError(429, 'm', 'slow down')
+        yield 'Back'
+
+    monkeypatch.setattr(runtime, 'RETRY_BASE', 60)
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    human = {'userid': 'human'}
+    first = await manager.submit(human, 'parent', None, 'Wait')
+    for _ in range(200):
+        row = service.store.one('SELECT checkpoint FROM chat_runs WHERE id=?', (first['operation_id'],))
+        if waiting := service.store.open(row['checkpoint']).get('waiting'):
+            break
+        await asyncio.sleep(0.01)
+    assert waiting['attempt'] == 1 and 'rate limit' in waiting['message']
+    assert not manager.slots.locked() and manager.slots._value == 4  # no run slot is held while waiting
+    healthy.append(1)
+    async with asyncio.timeout(3):
+        if interrupt == 'stop':
+            assert (await manager.stop(human, first['operation_id']))['status'] == 'interrupted'
+        elif interrupt == 'new_message':
+            assert (await manager.chat(human, 'parent', first['conversation_id'], 'Now'))['output'] == 'Back'
+        else:
+            await manager.pause_agents(['parent'])
+            await manager.resume_agents(['parent'])
+            await asyncio.gather(*manager.active.values())
+    assert not manager.active
+    state = service.store.open(service.store.one('SELECT checkpoint FROM chat_runs WHERE id=?',
+                                                 (first['operation_id'],))['checkpoint'])
+    assert state['waiting'] is None
+
+
+@pytest.mark.parametrize('partial', ['', 'Half'])
+async def test_retrying_gives_up_and_says_so(service, monkeypatch, partial):
+    async def model(messages, info):
+        if partial:
+            yield partial
+        raise ModelHTTPError(503, 'm', 'overloaded')
+        yield
+
+    monkeypatch.setattr(runtime, 'RETRY_BASE', 0.01)
+    monkeypatch.setattr(runtime, 'RETRY_WINDOW', 0.1)
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    with pytest.raises(ValueError):
+        await manager.chat({'userid': 'human'}, 'parent', None, 'Ask')
+    state = service.store.open(service.store.one('SELECT checkpoint FROM chat_runs')['checkpoint'])
+    assert 'Gave up after' in state['error']['message']
+
+
+async def test_unreachable_model_list_uses_the_last_known_one(service, monkeypatch):
+    async def catalogue(*args):
+        if down:
+            raise httpx.ConnectError('down')
+        return [{'id': 'parent', 'effort': {'supported_levels': ['high']}}]
+
+    down = []
+    monkeypatch.setattr(runtime, 'provider_catalogue', catalogue)
+    monkeypatch.setattr(runtime, 'build_model',
+                        lambda *args: FunctionModel(lambda *a: None, stream_function=_done))
+    identity = {'userid': 'human'}
+    await runtime.Runtime(service).thinking_capabilities(identity, 'provider', 'parent')
+    down.append(1)
+    service.store.execute("UPDATE agents SET thinking='high' WHERE id='parent'")
+    assert (await runtime.Runtime(service).chat(identity, 'parent', None, 'Go'))['output'] == 'Done'
+
+
+async def _done(messages, info):
+    yield 'Done'
+
+
+async def test_search_reaches_old_conversations_in_batches_and_can_be_cancelled(service):
+    manager = runtime.Runtime(service)
+    owner = {'userid': 'human'}
+    empty = service.store.seal([])
+    with service.store.connect() as conn:
+        conn.executemany('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                         [(f'c{n}', 'parent', 'human', 'needle' if n == 0 else 'other', n, empty) for n in range(450)])
+    progress = []
+    found = await manager.search_messages(owner, 'parent', 'needle', on_progress=lambda *step: progress.append(step))
+    assert [row['id'] for row in found] == ['c0']
+    assert [step[1:] for step in progress] == [(100, 450), (200, 450), (300, 450), (400, 450), (450, 450)]
+    progress.clear()
+
+    def stop(*step):
+        progress.append(step)
+        task.cancel()
+
+    task = asyncio.create_task(manager.search_messages(owner, 'parent', 'needle', on_progress=stop))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(progress) == 1
+
+
+async def test_queued_message_injected_into_a_failing_request_survives_the_retry(service, monkeypatch):
+    calls = []
+
+    async def model(messages, info):
+        calls.append([p.content for p in messages[-1].parts if p.part_kind == 'user-prompt'])
+        if len(calls) == 1:
+            await manager.enqueue(human, 'parent', calls_conversation[0], 'Also check B')
+            yield {0: DeltaToolCall(name='execution_state', json_args='{}', tool_call_id='es')}
+        elif len(calls) == 2:
+            raise ModelHTTPError(503, 'm', 'overloaded')
+        else:
+            yield 'Done'
+
+    monkeypatch.setattr(runtime, 'RETRY_WINDOW', 600)
+    monkeypatch.setattr(runtime, 'RETRY_BASE', 0)
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    human, calls_conversation = {'userid': 'human'}, []
+    started = await manager.submit(human, 'parent', None, 'Check A')
+    calls_conversation.append(started['conversation_id'])
+    assert (await manager.active[started['operation_id']])['status'] == 'completed'
+    assert 'Also check B' in calls[2] and manager.queue(started['conversation_id']) == []
+    restored = await manager.restore(human, started['conversation_id'])
+    assert [p['content'] for m in restored['messages'] for p in m['parts']
+            if p['part_kind'] == 'user-prompt'] == ['Check A', 'Also check B']

@@ -1147,6 +1147,54 @@ async def test_browser_compaction_configuration_and_context_meter_persist(browse
         await browser.close()
 
 
+async def test_browser_failed_run_shows_its_reason_with_retry_and_settings(browser_app):
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 390, 'height': 844})
+        await login(page, url)
+        await select_agent(page, 'Research Admin')
+        await page.get_by_label('Message', exact=True).fill('failure fixture')
+        await page.get_by_role('button', name='Send', exact=True).click()
+        alert = page.locator('.messages [role=alert]')
+        await alert.get_by_text('rejected authentication').wait_for()
+        await page.reload()
+        await wait_ready(page)
+        await alert.get_by_text('rejected authentication').wait_for()
+        assert 'raw-provider-body' not in await page.locator('.messages').inner_text()
+        assert await page.locator('.messages').evaluate('el => el.scrollWidth <= el.clientWidth')
+        await alert.get_by_role('button', name='Retry').click()
+        await alert.get_by_text('rejected authentication').wait_for()
+        assert await page.locator('.messages .q-message').count() == 1  # the message was not sent again
+        await alert.get_by_role('button', name='Open settings').click()
+        await page.get_by_text('Model providers', exact=True).last.wait_for()
+        await browser.close()
+
+
+async def test_browser_message_search_shows_progress_and_clears_on_a_new_query(browser_app):
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 390, 'height': 844})
+        await login(page, url)
+        await select_agent(page, 'Research Admin')
+        await page.get_by_label('Message', exact=True).fill('thinking indicator searchable')
+        await page.get_by_role('button', name='Send', exact=True).click()
+        await page.get_by_text('Pending response complete.', exact=True).wait_for()
+        await page.get_by_role('button', name='Run details', exact=True).click()
+        await page.get_by_role('button', name='Search messages').click()
+        dialog = page.locator('.q-dialog')
+        await dialog.get_by_label('Search messages').fill('searchable')
+        await dialog.get_by_label('Search messages').press('Enter')
+        await dialog.get_by_text(re.compile(r'^Searched \d+ conversations\.$')).wait_for()
+        await dialog.locator('.q-item').first.wait_for()
+        await dialog.get_by_label('Search messages').fill('absent phrase')
+        await dialog.locator('.q-item').first.wait_for(state='hidden')
+        await dialog.get_by_role('button', name='Search', exact=True).click()
+        await dialog.get_by_text('No matches.', exact=True).wait_for()
+        await browser.close()
+
+
 async def test_browser_independent_conversations_interrupt_and_logout(browser_app):
     import asyncio
     from dirigentenstab.store import Store

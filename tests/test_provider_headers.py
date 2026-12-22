@@ -209,3 +209,35 @@ async def test_custom_headers_never_follow_a_redirect_to_another_origin(service,
     with pytest.raises(httpx.HTTPStatusError):
         await runtime.provider_catalogue(row(service), service.store)
     assert set(seen) == {'inference'}
+
+
+async def test_saving_an_unchanged_provider_does_not_interrupt_runs(service):
+    paused = []
+
+    class Recorder:
+        async def pause_agents(self, ids):
+            paused.append(set(ids))
+
+        async def resume_agents(self, ids):
+            pass
+
+    await save(service, {'x-client': 'hub'}, timeout_seconds=60)
+    service.store.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials,provider_id) '
+                          "VALUES('a','A','d','acc','u',?,'p')", (service.store.seal({}),))
+    service.runtime = Recorder()
+    before = row(service)
+    await save(service, {'x-client': ''}, timeout_seconds=60)
+    await service.save_provider(ROOT, 'Renamed', 'chat', 'http://inference/v1', '', 'm', 'p')
+    assert paused == [] and row(service)['api_key'] == before['api_key']
+    assert row(service)['extra_headers'] == before['extra_headers'] and row(service)['name'] == 'Renamed'
+    changes = [
+        lambda: save(service, {'x-client': 'other'}),
+        lambda: save(service, None, timeout_seconds=90),
+        lambda: service.save_provider(ROOT, 'Local', 'chat', 'http://inference/v1', 'new-secret', 'm', 'p'),
+        lambda: service.save_provider(ROOT, 'Local', 'chat', 'http://other/v1', '', 'm', 'p'),
+        lambda: service.save_provider(ROOT, 'Local', 'responses', 'http://other/v1', '', 'm', 'p'),
+        lambda: service.save_provider(ROOT, 'Local', 'responses', 'http://other/v1', '', 'n', 'p'),
+    ]
+    for number, change in enumerate(changes, 1):
+        await change()
+        assert paused == [{'a'}] * number
