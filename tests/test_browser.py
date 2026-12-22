@@ -3096,6 +3096,16 @@ async def test_browser_quick_switcher_toggles_ignores_modal_leaves_vm_and_sideba
         await domain_node.click()
         await page.get_by_role('dialog').get_by_label('Agent name', exact=True).wait_for()
         assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        # A dialog that is still fading out must not swallow Ctrl+K: press it the moment the dialog starts closing.
+        await page.evaluate("""() => new MutationObserver((_, observer) => {
+                if (document.querySelector('.q-dialog--modal')) return;
+                observer.disconnect();
+                window.pressedWhileClosing = !!document.querySelector('.q-dialog');
+                document.body.dispatchEvent(new KeyboardEvent('keydown', {key: 'k', ctrlKey: true, bubbles: true}));
+            }).observe(document.body, {subtree: true, childList: true, attributes: true, attributeFilter: ['class']})""")
+        await page.get_by_role('dialog').get_by_role('button', name='Close', exact=True).click()
+        await playwright.expect(search).to_be_focused()
+        assert await page.evaluate('window.pressedWhileClosing')
         await browser.close()
 
 
