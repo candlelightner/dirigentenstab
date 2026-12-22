@@ -10,6 +10,7 @@ from cryptography.fernet import Fernet
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 from dirigentenstab import runtime
+from dirigentenstab import service as service_module
 from dirigentenstab.cloud import CloudError
 from dirigentenstab.limits import APP_ROOT_AGENT
 from dirigentenstab.service import SHARE_DOMAIN_READS, Service
@@ -64,7 +65,7 @@ def env(tmp_path, monkeypatch):
         async def execute(self, command, params):
             return await self.raw(command, params)
 
-    monkeypatch.setattr('dirigentenstab.service.Cloud', Cloud)
+    monkeypatch.setattr(service_module, 'Cloud', Cloud)
     monkeypatch.setattr(runtime, 'RETRY_WINDOW', 0)
     e.service = Service(store, SimpleNamespace(max_output=65536, workspace=str(tmp_path / 'w'), ssh_networks='10.0.0.0/8',
                                                guest_assets=str(tmp_path / 'none')))
@@ -152,7 +153,7 @@ async def test_errors_are_never_remembered_and_answers_expire(env, monkeypatch):
     env.domains.pop('leaf')
     assert set(await env.service.domain_tree(cloud)) == {'leaf'}
     real = time.monotonic
-    monkeypatch.setattr('dirigentenstab.service.time.monotonic', lambda: real() + 5)
+    monkeypatch.setattr(service_module.time, 'monotonic', lambda: real() + 5)
     assert await env.service.domain_tree(cloud) == {}
 
 
