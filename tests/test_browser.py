@@ -919,8 +919,7 @@ async def test_browser_global_admin_separate_entry_and_configuration(browser_app
             if width <= 900:
                 await page.locator('.q-drawer--mobile').wait_for(state='attached')
             search = page.get_by_label('Search agents and domains', exact=True)
-            if not await search.is_visible():
-                await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
+            await open_sidebar(page)
             await search.fill('')
             global_node = page.locator('.q-tree').get_by_text('Global Admin', exact=True)
             # One atomic in-page check: selecting the opening agent re-renders the node headers a moment after
@@ -1533,8 +1532,7 @@ async def test_sidebar_hierarchy_selector_and_vm_terminal_pane(browser_app, widt
         await page.reload()
         await playwright.expect(sidebar_select).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
         await page.get_by_role('button', name='Agent details', exact=True).wait_for()
-        if not await search.is_visible():
-            await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
+        await open_sidebar(page)
         await alias_node.wait_for()
         await playwright.expect(alias_switch).to_have_attribute('aria-checked', 'true')
         await playwright.expect(sidebar_select).to_contain_text('VMs')
@@ -1545,8 +1543,7 @@ async def test_sidebar_hierarchy_selector_and_vm_terminal_pane(browser_app, widt
         await page.reload()
         await playwright.expect(sidebar_select).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
         await page.get_by_role('button', name='Agent details', exact=True).wait_for()
-        if not await search.is_visible():
-            await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
+        await open_sidebar(page)
         await vm_node.wait_for()
         await playwright.expect(alias_switch).to_have_attribute('aria-checked', 'false')
         # Persist Agents alone, then both views, while retaining aliases off.
@@ -1562,8 +1559,7 @@ async def test_sidebar_hierarchy_selector_and_vm_terminal_pane(browser_app, widt
             await page.reload()
             await playwright.expect(sidebar_select).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
             await page.get_by_role('button', name='Agent details', exact=True).wait_for()
-            if not await search.is_visible():
-                await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
+            await open_sidebar(page)
             for label in expected:
                 await playwright.expect(sidebar_select).to_contain_text(label)
             if expected == ('Agents',):
@@ -1706,14 +1702,11 @@ async def test_sidebar_skills_editor_sharing_and_revision_approval(browser_app, 
         context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': 844})
         page = await context.new_page()
         await login(page, url)
-        search = page.get_by_label('Search agents and domains', exact=True)
-        if not await search.is_visible():
-            await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
+        await open_sidebar(page)
         sidebar = page.locator('.q-drawer .sidebar-view-select')
         await playwright.expect(sidebar).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
         async def select_views(expected):
-            if not await search.is_visible():
-                await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
+            await open_sidebar(page)
             current = await page.evaluate(
                 'JSON.parse(localStorage.getItem("dirigentenstab.sidebar.00000000-0000-0000-0000-000000000003"))?.view || ["Agents"]')
             await sidebar.click()
@@ -1760,8 +1753,7 @@ async def test_sidebar_skills_editor_sharing_and_revision_approval(browser_app, 
         await page.reload()
         await playwright.expect(sidebar).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
         assert full_text not in await page.content()
-        if not await search.is_visible():
-            await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
+        await open_sidebar(page)
         await playwright.expect(sidebar).to_contain_text('Skills')
         await playwright.expect(sidebar).not_to_contain_text('Agents')
         await click_tree_node(page, 'GPU checklist')
@@ -2086,10 +2078,11 @@ async def test_browser_sidebar_tree_geometry_selection_and_overflow(browser_app)
             await ensure_navigation_open(page)
             tree = page.locator('.q-tree')
             for _ in range(100):
-                arrow = tree.locator('.q-tree__arrow:not(.q-tree__arrow--rotate)')
-                if not await arrow.count():
+                # Find and click in one step: the server's echo of the previous expansion can rotate the arrow between a
+                # count and a click. A node mid-animation can cover the arrow's hit point, so click it from the page.
+                if not await tree.evaluate('''el => { const arrow = el.querySelector('.q-tree__arrow:not(.q-tree__arrow--rotate)');
+                        arrow?.click(); return !!arrow; }'''):
                     break
-                await arrow.first.dispatch_event('click')  # a node mid-animation can cover the arrow's hit point
                 await tree_settled(page)
             # Icon x of every header, grouped by sibling list, with its parent's icon x.
             groups = await tree.evaluate('''el => {
