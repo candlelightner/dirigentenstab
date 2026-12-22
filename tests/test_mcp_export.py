@@ -366,3 +366,10 @@ async def test_mcp_export_exposes_scoped_peer_conversation_tools(e):
         assert 'unavailable' in denied
     finally:
         runtime_module.build_model = orig_build
+
+
+def test_codex_snippet_allows_for_the_longest_hub_command():
+    import tomllib
+    from dirigentenstab.web_mcp_export import snippets
+    server = tomllib.loads(snippets('https://hub.example/mcp', 'token')['Codex (~/.codex/config.toml)'])
+    assert server['mcp_servers']['dirigentenstab']['tool_timeout_sec'] == 660

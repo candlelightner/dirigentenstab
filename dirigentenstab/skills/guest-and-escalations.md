@@ -9,6 +9,7 @@ Use this for guest operations, escalations, and subgroup administration.
 1. Guest commands (`run_vm_command`):
    - Verify the VM is `Running` and managed before running commands.
    - Batch dependent steps with `&&` to avoid partial success.
+   - Output is capped at 32 KiB per command (8 KiB from the beginning, 24 KiB from the end; the middle is cut, the command keeps running). Expect more? Redirect to a file, then read parts with `grep`, `head`, `tail` or `sed -n`.
    - Timeout is 1–600 s (default 120 s). For builds/installs that may exceed 600 s, run detached with an exit marker and poll:
      `sudo nohup sh -c '<cmd>; echo "EXIT:$?"' > /tmp/job.log 2>&1 &`
      Then poll with `tail -n 15 /tmp/job.log; pgrep -f '<pattern>'` until `EXIT:` appears and the process exits.

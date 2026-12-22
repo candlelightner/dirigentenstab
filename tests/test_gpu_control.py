@@ -1031,3 +1031,147 @@ async def test_reconcile_accepts_proven_recover_vm_states_or_job_complete(contro
     resumed = await controller.dispatch({'action': 'reconcile', 'session': 'human-session', 'operation_id': identifier}, 10001)
     assert resumed['recovered'] is True
     assert controller.journal.rows('SELECT phase FROM operations WHERE id=?', (identifier,))[0]['phase'] == 'completed'
+
+
+def switch_to_24q():
+    return request('big', serviceofferingid='o24')
+
+
+async def three_free_8q(controller):
+    await controller.dispatch(request('first'), 10001)
+    vm_id = next(iter(controller.cloud.vms))
+    controller.cloud.detach[MAIN] = True
+    await controller.dispatch(request('stop', 'stopVirtualMachine', id=vm_id), 10001)
+
+
+@pytest.mark.parametrize('appears_late', [False, True])
+async def test_pending_job_leaves_gpu_pool_unchanged_and_does_not_block_later_work(controller, monkeypatch, appears_late):
+    from dirigentenstab import gpu_control
+    monkeypatch.setattr(gpu_control, 'JOB_WAIT', 0)
+    await three_free_8q(controller)
+    native, host = controller.cloud, controller.host
+    original = native.raw
+
+    async def raw(command, params=None):
+        if command == 'manageGpuDevice':
+            native.calls.append((command, dict(params)))
+            native.devices[params['ids']]['managedstate'] = 'Managed'
+            return {'success': True}
+        result = await original(command, params)
+        if command == 'unmanageGpuDevice' and appears_late:
+            native.pending = True  # An unrelated job appears between the check and the change.
+        return result
+
+    monkeypatch.setattr(native, 'raw', raw)
+    native.pending = not appears_late
+    before, calls = host.devices(), list(host.calls)
+    with pytest.raises(PermissionError, match='pending jobs'):
+        await controller.dispatch(switch_to_24q(), 10001)
+    assert host.devices() == before and host.calls == calls
+    assert all(device['managedstate'] == 'Managed' for device in native.devices.values())
+    assert any(command == 'unmanageGpuDevice' for command, _ in native.calls) == appears_late
+    assert not controller.journal.rows("SELECT id FROM operations WHERE phase IN ('preparing','dispatching','reconciliation')")
+    monkeypatch.setattr(native, 'raw', original)
+    native.pending = False
+    await controller.dispatch(request('later', serviceofferingid='o24'), 10001)
+
+
+async def test_periodic_cleanup_closes_only_proven_operations(controller, monkeypatch):
+    await controller.dispatch(request('first'), 10001)
+    vm_id = next(iter(controller.cloud.vms))
+    for identifier, command in (('proven', 'startVirtualMachine'), ('unproven', 'stopVirtualMachine'),
+                                ('saved-plan', 'startVirtualMachine')):
+        saved = request(identifier, command, id=vm_id)
+        controller.journal.write('INSERT INTO operations(id,fingerprint,request,phase,result,updated) VALUES(?,?,?,?,NULL,1)',
+                                 (identifier, identifier, json.dumps(saved),
+                                  'preparing' if identifier == 'saved-plan' else 'reconciliation'))
+    native_calls = len(controller.cloud.calls)
+    await controller.reconcile_pending()
+    phases = {op['id']: op['phase'] for op in controller.journal.rows('SELECT id,phase FROM operations')}
+    assert phases['proven'] == 'completed'
+    assert phases['unproven'] == 'reconciliation' and phases['saved-plan'] == 'preparing'
+    assert all(command.startswith(('list', 'query')) for command, _ in controller.cloud.calls[native_calls:])
+
+
+async def test_failed_status_checks_are_repeated_but_the_job_is_never_resubmitted(monkeypatch):
+    from dirigentenstab import cloud
+    from dirigentenstab.cloud import wait_for_job
+    pauses, calls, replies = [], [], [CloudError('unreachable'), TimeoutError(), OSError(), {'jobstatus': 0},
+                                      CloudError('unreachable'), {'jobstatus': 1, 'jobresult': {'ok': True}}]
+
+    async def sleep(seconds):
+        pauses.append(seconds)
+
+    async def call(command, params):
+        calls.append(command)
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(cloud.asyncio, 'sleep', sleep)
+    assert await wait_for_job(call, {'jobid': 'job'}, str) == {'ok': True}
+    assert set(calls) == {'queryAsyncJobResult'} and pauses == [2, 4, 8, 2, 2]
+
+    replies[:] = [CloudError('denied', rejected=True)]
+    pauses.clear()
+    with pytest.raises(CloudError, match='status unavailable') as failure:
+        await wait_for_job(call, {'jobid': 'job'}, str)
+    assert failure.value.job_id == 'job' and not pauses
+
+    clock = [0.0]
+
+    async def passing(seconds):
+        pauses.append(seconds)
+        clock[0] += seconds
+
+    async def down(command, params):
+        raise CloudError('unreachable')
+
+    monkeypatch.setattr(cloud.asyncio, 'sleep', passing)
+    monkeypatch.setattr(cloud.time, 'monotonic', lambda: clock[0])
+    with pytest.raises(CloudError, match='status unavailable'):
+        await wait_for_job(down, {'jobid': 'job'}, str)
+    assert max(pauses) == 30 and 500 < clock[0] < 600
+
+
+def operations(controller):
+    return {op['phase'] for op in controller.journal.rows('SELECT phase FROM operations')}
+
+
+@pytest.mark.parametrize('error', [CloudError('unreachable'), RuntimeError('boom'), asyncio.CancelledError()])
+async def test_preparation_that_changed_nothing_never_blocks_later_gpu_work(controller, monkeypatch, error):
+    original = controller.cloud.raw
+
+    async def raw(command, params=None):
+        if command == 'discoverGpuDevices':
+            raise error
+        return await original(command, params)
+
+    monkeypatch.setattr(controller.cloud, 'raw', raw)
+    with pytest.raises(type(error)):
+        await controller.dispatch(request('broken'), 10001)
+    assert operations(controller) == {'failed'}
+    monkeypatch.setattr(controller.cloud, 'raw', original)
+    await controller.dispatch(request('later'), 10001)
+
+
+async def test_preparation_that_changed_something_still_blocks(controller):
+    controller.host.fail_once = True
+    with pytest.raises(RuntimeError, match='Interrupted'):
+        await controller.dispatch(request('broken'), 10001)
+    with pytest.raises(PermissionError, match='requires reconciliation'):
+        await controller.dispatch(request('later'), 10001)
+
+
+@pytest.mark.parametrize('changed', [0, 1])
+async def test_helper_start_closes_only_unchanged_preparations(controller, changed):
+    controller.journal.write('INSERT INTO operations(id,fingerprint,request,phase,result,updated,changed) '
+                             "VALUES('stopped','x',?,'preparing',NULL,1,?)", (json.dumps(request('stopped')), changed))
+    controller.journal = Journal(controller.journal.path)
+    if changed:
+        with pytest.raises(PermissionError, match='requires reconciliation'):
+            await controller.dispatch(request('later'), 10001)
+    else:
+        await controller.dispatch(request('later'), 10001)
+    assert ('preparing' in operations(controller)) == bool(changed)

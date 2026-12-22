@@ -16,8 +16,8 @@ from dirigentenstab.settings import Settings
 from dirigentenstab.store import Store
 
 
-def service():
-    root = Path(__file__).resolve().parent.parent
+def service(root=None):
+    root = Path(root or Path(__file__).resolve().parent.parent)
     env = dotenv_values(root / '.env')
     volume = json.loads(subprocess.check_output(['docker', 'volume', 'inspect', 'dirigentenstab_data']))[0]
     return Service(Store(volume['Mountpoint'] + '/dirigentenstab.db',
