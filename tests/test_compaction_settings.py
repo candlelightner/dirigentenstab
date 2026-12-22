@@ -110,7 +110,7 @@ async def test_context_limits_use_advertised_size_and_reserve_response_space(ser
     runtime = Runtime(service)
     calls = []
 
-    async def catalogue(identity, provider_id):
+    async def catalogue(identity, provider_id, **kwargs):
         calls.append(provider_id)
         return {'default_model': 'main-model'}, [{'id': 'main-model', 'context_window': 1000000},
                                                 {'id': 'small', 'max_model_len': 8192},
@@ -139,7 +139,7 @@ async def test_unknown_context_limit_is_explicit_without_guessing(service, monke
     from dirigentenstab.runtime import Runtime
     runtime = Runtime(service)
 
-    async def unavailable(*args):
+    async def unavailable(*args, **kwargs):
         raise httpx.ConnectError('private connection detail')
 
     monkeypatch.setattr(runtime, '_catalogue', unavailable)

@@ -3,10 +3,13 @@
 import asyncio
 import logging
 import re
+import time
 import traceback
 import uuid
+from email.utils import parsedate_to_datetime
 
 import httpx
+import openai
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior, UsageLimitExceeded
 
 from .cloud import CloudError, redact
@@ -58,6 +61,46 @@ def public_text(value, limit=1000):
     """The real message with credentials, keys, tokens and userdata removed, capped for display."""
     text = SECRET_PAIR.sub(r'\1[redacted]', SECRET_TOKEN.sub('[redacted]', redact(str(value))))
     return ' '.join(text.split())[:limit]
+
+
+TRANSIENT_STREAM_ERROR = re.compile(r'(?i)overload|server.?error|rate.?limit|unavailable|timed?.?out|internal error')
+
+
+def _retry_after(response):
+    headers = getattr(response, 'headers', None) or {}
+    try:
+        if value := headers.get('retry-after-ms'):
+            return max(0.0, float(value) / 1000)
+        if value := headers.get('retry-after'):
+            try:
+                return max(0.0, float(value))
+            except ValueError:
+                return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return 0.0
+
+
+def transient_model_failure(exc):
+    """None when repeating the model call cannot help, else the pause in seconds the provider asked for (0: none)."""
+    chain = []
+    while exc is not None and exc not in chain:
+        chain.append(exc)
+        exc = exc.__cause__ or exc.__context__
+    if any(isinstance(e, (PermissionError, CloudError, httpx.LocalProtocolError, httpx.UnsupportedProtocol)) for e in chain):
+        return None
+    for error in chain:
+        if isinstance(error, (ModelHTTPError, openai.APIStatusError)):
+            text = str(error)
+            if (error.status_code not in {408, 429} and error.status_code < 500
+                    or CONTEXT_OVERFLOW.search(text) or 'insufficient_quota' in text):
+                return None
+            return max(_retry_after(getattr(e, 'response', None)) for e in chain)
+        if isinstance(error, (openai.APIConnectionError, httpx.TransportError, TimeoutError)):
+            return 0.0
+        if isinstance(error, openai.APIError):  # an error event inside an already open stream
+            return 0.0 if TRANSIENT_STREAM_ERROR.search(f'{error} {error.body}') else None
+    return 0.0 if any(isinstance(e, ModelAPIError) for e in chain) else None
 
 
 class OperationError(ValueError):

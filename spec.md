@@ -204,6 +204,12 @@ account or registration system; roles come solely from CloudStack.
   run error), shown as thumbnails in the transcript that open larger in a dialog, and appear as an
   `[image]` placeholder in compaction input and the token estimate. An image-only conversation is
   titled `Image`.
+- A failed model call is retried after timeouts, connection errors, HTTP 408, 429 (honouring
+  `Retry-After`) and 5xx/overload answers, with growing jittered pauses for up to ten minutes; the
+  chat shows the waiting state and Stop, Send now and configuration changes end the wait at once.
+  Authentication, invalid requests and context-length errors are not retried. Completed tool calls
+  are not run again and a cut-off reply is replaced. An unreachable model-list address alone does
+  not fail a run: the last known list is used.
 - A failed run states its reason in the conversation, also after a reload, with **Retry** and,
   when a setting is wrong, **Open settings**. The reason is redacted and never quotes provider
   response bodies or headers. Retry continues the same run without repeating the message or

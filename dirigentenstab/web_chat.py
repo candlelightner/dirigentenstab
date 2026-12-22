@@ -747,8 +747,11 @@ def setup_chat(ctx):
             waiting = state['busy'] and service.store.one(
                 "SELECT 1 FROM escalation_requests WHERE run_id=? AND status='pending'", (run['id'],))
             queued = run['id'] in runtime.queued
+            retrying = state['busy'] and (run.get('budget') or {}).get('waiting')
             state['indicator'] = ('Queued · waiting for a free run slot' if queued else
-                                  'Waiting for your decision on an escalation request' if waiting else 'Thinking…')
+                                  'Waiting for your decision on an escalation request' if waiting else
+                                  f"Model provider unavailable · waiting to retry (attempt {retrying['attempt']})"
+                                  if retrying else 'Thinking…')
             reason = (run.get('budget') or {}).get('reason')
             label = ('Blocked / paused' if run['status'] == 'reconciliation' else 'Stopped' if reason == 'stopped' else 'Blocked / paused' if run['status'] == 'interrupted'
                      else 'Queued' if queued else run['status'].capitalize())

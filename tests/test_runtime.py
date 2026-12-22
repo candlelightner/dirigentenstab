@@ -1,16 +1,19 @@
+import asyncio
 import json
 from types import SimpleNamespace
 
 import pytest
 import httpx
+import openai
 from cryptography.fernet import Fernet
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 from dirigentenstab import runtime
 from dirigentenstab.store import Store
 from dirigentenstab import mcp_tools
+from dirigentenstab.diagnostics import transient_model_failure
 from dirigentenstab.mcp import MCP
 
 
@@ -71,6 +74,11 @@ async def mcp_remote(service, monkeypatch):
             return original_server(url, http_client=client, **kwargs)
         monkeypatch.setattr(mcp_tools, 'MCPServerStreamableHTTP', server)
         yield state
+
+
+@pytest.fixture(autouse=True)
+def no_provider_retries(monkeypatch):
+    monkeypatch.setattr(runtime, 'RETRY_WINDOW', 0)
 
 
 @pytest.fixture
@@ -3117,3 +3125,123 @@ def test_activity_card_keeps_the_end_of_a_long_result(service):
         assert 'START' in shown and 'final error' in shown and 'cut from the middle' in shown
         card = runtime.clip_middle(json.dumps({'request': {'command': 'c' * 30000}, 'result': event['content']}))
         assert 'final error' in card and 'cut from the middle' in card
+
+
+def test_only_passing_model_failures_are_retried():
+    def status(code, body=None, headers=None):
+        error = ModelHTTPError(code, 'm', body)
+        error.__cause__ = openai.APIStatusError('x', response=httpx.Response(
+            code, headers=headers, request=httpx.Request('POST', 'http://m')), body=body)
+        return error
+
+    for error in (status(429), status(500), status(529), status(408), httpx.ReadTimeout('t'), httpx.ConnectError('c'),
+                  TimeoutError(), ModelAPIError('m', 'Connection error.')):
+        assert transient_model_failure(error) == 0
+    assert transient_model_failure(status(429, headers={'retry-after': '17'})) == 17
+    for error in (status(401), status(403), status(400), status(404), status(500, 'maximum context length is 5'),
+                  status(429, {'code': 'insufficient_quota'}), ValueError('x'), PermissionError('x'),
+                  httpx.LocalProtocolError('bad header')):
+        assert transient_model_failure(error) is None
+
+
+async def test_provider_hiccup_is_retried_without_repeating_tools_or_text(service, monkeypatch):
+    monkeypatch.setattr(runtime, 'RETRY_WINDOW', 600)
+    calls = []
+
+    async def model(messages, info):
+        calls.append(1)
+        if len(calls) == 1:
+            yield {0: DeltaToolCall(name='execute_api', tool_call_id='start',
+                                    json_args=json.dumps({'command': 'startVirtualMachine', 'params': {}}))}
+        elif len(calls) == 2:
+            yield 'Half an ans'
+            raise httpx.ReadTimeout('slow')
+        elif len(calls) == 3:
+            raise ModelHTTPError(503, 'm', 'overloaded')
+        else:
+            assert not any(isinstance(p, TextPart) for m in messages for p in m.parts)
+            yield 'Whole answer'
+
+    monkeypatch.setattr(runtime, 'RETRY_BASE', 0)
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    result = await manager.chat({'userid': 'human'}, 'parent', None, 'Start it')
+    assert result['output'] == 'Whole answer' and len(calls) == 4 and len(service.executions) == 1
+    restored = await manager.restore({'userid': 'human'}, result['conversation_id'])
+    assert [p['part_kind'] for m in restored['messages'] for p in m['parts']] == [
+        'user-prompt', 'tool-call', 'tool-return', 'text']
+    assert restored['runs'][-1]['budget']['waiting'] is None
+
+
+@pytest.mark.parametrize('interrupt', ['stop', 'configuration', 'new_message'])
+async def test_waiting_for_the_provider_is_interrupted_at_once(service, monkeypatch, interrupt):
+    monkeypatch.setattr(runtime, 'RETRY_WINDOW', 600)
+    healthy = []
+
+    async def model(messages, info):
+        if not healthy:
+            raise ModelHTTPError(429, 'm', 'slow down')
+        yield 'Back'
+
+    monkeypatch.setattr(runtime, 'RETRY_BASE', 60)
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    human = {'userid': 'human'}
+    first = await manager.submit(human, 'parent', None, 'Wait')
+    for _ in range(200):
+        row = service.store.one('SELECT checkpoint FROM chat_runs WHERE id=?', (first['operation_id'],))
+        if waiting := service.store.open(row['checkpoint']).get('waiting'):
+            break
+        await asyncio.sleep(0.01)
+    assert waiting['attempt'] == 1 and 'rate limit' in waiting['message']
+    assert not manager.slots.locked() and manager.slots._value == 4  # no run slot is held while waiting
+    healthy.append(1)
+    async with asyncio.timeout(3):
+        if interrupt == 'stop':
+            assert (await manager.stop(human, first['operation_id']))['status'] == 'interrupted'
+        elif interrupt == 'new_message':
+            assert (await manager.chat(human, 'parent', first['conversation_id'], 'Now'))['output'] == 'Back'
+        else:
+            await manager.pause_agents(['parent'])
+            await manager.resume_agents(['parent'])
+            await asyncio.gather(*manager.active.values())
+    assert not manager.active
+    state = service.store.open(service.store.one('SELECT checkpoint FROM chat_runs WHERE id=?',
+                                                 (first['operation_id'],))['checkpoint'])
+    assert state['waiting'] is None
+
+
+async def test_retrying_gives_up_and_says_so(service, monkeypatch):
+    async def model(messages, info):
+        raise ModelHTTPError(503, 'm', 'overloaded')
+        yield
+
+    monkeypatch.setattr(runtime, 'RETRY_BASE', 0.01)
+    monkeypatch.setattr(runtime, 'RETRY_WINDOW', 0.1)
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    with pytest.raises(ValueError):
+        await manager.chat({'userid': 'human'}, 'parent', None, 'Ask')
+    state = service.store.open(service.store.one('SELECT checkpoint FROM chat_runs')['checkpoint'])
+    assert 'Gave up after' in state['error']['message']
+
+
+async def test_unreachable_model_list_uses_the_last_known_one(service, monkeypatch):
+    async def catalogue(*args):
+        if down:
+            raise httpx.ConnectError('down')
+        return [{'id': 'parent', 'effort': {'supported_levels': ['high']}}]
+
+    down = []
+    monkeypatch.setattr(runtime, 'provider_catalogue', catalogue)
+    monkeypatch.setattr(runtime, 'build_model',
+                        lambda *args: FunctionModel(lambda *a: None, stream_function=_done))
+    identity = {'userid': 'human'}
+    await runtime.Runtime(service).thinking_capabilities(identity, 'provider', 'parent')
+    down.append(1)
+    service.store.execute("UPDATE agents SET thinking='high' WHERE id='parent'")
+    assert (await runtime.Runtime(service).chat(identity, 'parent', None, 'Go'))['output'] == 'Done'
+
+
+async def _done(messages, info):
+    yield 'Done'

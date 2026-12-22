@@ -6,6 +6,7 @@ import json
 import hashlib
 import inspect
 import copy
+import random
 import secrets
 import time
 import uuid
@@ -42,7 +43,7 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 
 from .guest import Guest
 from .headers import expand_headers
-from .diagnostics import diagnose
+from .diagnostics import diagnose, transient_model_failure
 from .platform_status import summary as platform_summary
 from .gpu import GPU_COMMANDS, GPU_CONTEXT, helper_call, operation_id as gpu_operation_id
 from .mcp import MCP
@@ -68,6 +69,11 @@ from .service import provider_timeout
 
 
 METADATA_TTL = 300
+# A failing model provider is retried with growing, jittered pauses for this long before the run fails.
+RETRY_WINDOW, RETRY_BASE, RETRY_MAX_DELAY = 600, 2, 60
+# What runs need from a model list; kept so an unreachable /models address alone cannot fail a run.
+CATALOGUE_FIELDS = ('id', 'context_window', 'context_length', 'max_model_len', 'meta', 'effort',
+                    'max_output_tokens', 'max_completion_tokens', 'top_provider')
 INVENTORY_TTL = 10
 MAX_MESSAGE = 32768  # characters; the composer and the server share this limit
 EVENT_LIMIT = 16384  # characters of a tool result kept for the activity card
@@ -615,7 +621,7 @@ class Runtime:
                         if saved.get('reason') == 'configuration':
                             self._launch(fresh)
 
-    async def _catalogue(self, identity, provider_id):
+    async def _catalogue(self, identity, provider_id, *, last_known=False):
         allowed = await self.service.providers(identity)
         if not any(p['id'] == provider_id for p in allowed):
             raise PermissionError('Provider is unavailable')
@@ -626,11 +632,33 @@ class Runtime:
         cached = self.model_cache.get(key)
         if cached and time.monotonic() - cached[0] < 60:
             return provider, cached[1]
-        models = await provider_catalogue(provider, self.service.store)
+        try:
+            models = await provider_catalogue(provider, self.service.store)
+        except (httpx.HTTPError, ValueError):
+            if last_known and (saved := self._saved_catalogue(provider)) is not None:
+                return provider, saved
+            raise
+        self._save_catalogue(provider, models)
         now = time.monotonic()
         self.model_cache = {k: v for k, v in self.model_cache.items() if now - v[0] < 60}
         self.model_cache[key] = (now, models)
         return provider, models
+
+    def _saved_catalogue(self, provider):
+        row = self.service.store.one('SELECT value FROM platform_settings WHERE name=?',
+                                     ('model_catalogue:' + provider['id'],))
+        saved = json.loads(row['value']) if row else {}
+        same = (saved.get('base_url'), saved.get('protocol')) == (provider['base_url'], provider['protocol'])
+        return saved['models'] if same else None
+
+    def _save_catalogue(self, provider, models):
+        value = json.dumps({'base_url': provider['base_url'], 'protocol': provider['protocol'],
+                            'models': [{key: model[key] for key in CATALOGUE_FIELDS if key in model} for model in models]})
+        name = 'model_catalogue:' + provider['id']
+        row = self.service.store.one('SELECT value FROM platform_settings WHERE name=?', (name,))
+        if not row or row['value'] != value:
+            self.service.store.execute('INSERT INTO platform_settings(name,value) VALUES(?,?) '
+                                       'ON CONFLICT(name) DO UPDATE SET value=excluded.value', (name, value))
 
     async def models(self, identity, provider_id):
         _, models = await self._catalogue(identity, provider_id)
@@ -638,7 +666,7 @@ class Runtime:
 
     async def thinking_capabilities(self, identity, provider_id, model_id):
         try:
-            provider, models = await self._catalogue(identity, provider_id)
+            provider, models = await self._catalogue(identity, provider_id, last_known=True)
         except (httpx.HTTPError, ValueError):
             allowed = await self.service.providers(identity)
             if not any(p['id'] == provider_id for p in allowed):
@@ -660,7 +688,7 @@ class Runtime:
         if window is None:
             source = 'The model API did not advertise a context window; enter a manual token limit.'
             try:
-                provider, models = await self._catalogue(identity, provider_id)
+                provider, models = await self._catalogue(identity, provider_id, last_known=True)
                 selected = model_id or provider['default_model']
                 metadata = next((model for model in models if model['id'] == selected), {})
                 candidates = [(field, metadata.get(field)) for field in ('context_window', 'context_length', 'max_model_len')]
@@ -918,7 +946,7 @@ class Runtime:
     @staticmethod
     def _progress(checkpoint):
         return {key: checkpoint.get(key) for key in ('requests', 'tool_calls', 'cache_hits', 'reason', 'pause_reason',
-                                                     'resumable', 'error')} | {
+                                                     'resumable', 'error', 'waiting')} | {
             'context': checkpoint.get('context'), 'compactions': checkpoint.get('compactions', 0)}
 
     async def stop(self, identity, operation_id):
@@ -1151,6 +1179,7 @@ class Runtime:
                 raise
             else:
                 event |= {'input_tokens': response.usage.input_tokens, 'output_tokens': response.usage.output_tokens}
+                budget.pop('outage', None)  # the provider answered: a later failure gets its own retry window
                 return response
             finally:
                 if budget.get('events') is not None:
@@ -1873,6 +1902,19 @@ class Runtime:
         accepted = await self.submit(identity, agent_id, conversation_id, prompt, on_event)
         return await asyncio.shield(self.active[accepted['operation_id']])
 
+    def _retry_pause(self, budget, exc):
+        """Seconds to wait before repeating a failed model call, or None to let the run fail."""
+        requested = transient_model_failure(exc)
+        if requested is None:
+            budget.pop('outage', None)
+            return None
+        outage = budget.setdefault('outage', {'since': time.monotonic(), 'attempt': 0})
+        pause = max(requested, min(RETRY_MAX_DELAY, RETRY_BASE * 2 ** min(outage['attempt'], 10)) * random.uniform(0.5, 1.5))
+        if time.monotonic() - outage['since'] + pause > RETRY_WINDOW:
+            return None
+        outage['attempt'] += 1
+        return pause
+
     def _call_event(self, name, call_id, arguments):
         args = self.service.redact(arguments)
         target = next((str(args[k])[:80] for k in ('command', 'name', 'vm_id', 'agent_id') if args.get(k)), '')
@@ -1900,7 +1942,7 @@ class Runtime:
         state = self.service.store.open(run['checkpoint']) if run['checkpoint'] else {}
         for key, default in {'requests': 0, 'tool_calls': 0, 'cache_hits': 0, 'cache': {}, 'mutations': {}}.items():
             state.setdefault(key, default)
-        state.update(resumable=False, reason=None, pause_reason=None, error=None, cache={})
+        state.update(resumable=False, reason=None, pause_reason=None, error=None, waiting=None, cache={})
         history = load_history(self.service.store.open(conversation['messages']))
         if run['status'] == 'failed':
             history = drop_unfinished_reply(history)
@@ -2018,11 +2060,14 @@ class Runtime:
         try:
             identity = await self.service.execution_identity(agent_id, conversation['human_id'])
             await emit({'type': 'run_started', 'conversation_id': conversation_id})
-            if self.slots.locked():
-                self.queued.add(operation_id)
-            async with self.slots:
-                self.queued.discard(operation_id)
-                while True:
+            result = None
+            while result is None:
+                delay = None
+                if self.slots.locked():
+                    self.queued.add(operation_id)
+                # The slot is given back while waiting for a failing provider, so other runs are not held up.
+                async with self.slots:
+                    self.queued.discard(operation_id)
                     await self._gate(agent_id).wait()
                     agent = await self._agent(identity, agent_id, budget, emit, conversation_id=conversation_id)
                     with capture_run_messages() as captured:
@@ -2031,17 +2076,33 @@ class Runtime:
                                                      event_stream_handler=stream,
                                                      usage_limits=UsageLimits(request_limit=None))
                             messages = result.all_messages()
-                            break
                         except ConfigurationChanged:
                             await checkpoint()
                             history = load_history(json.loads(ModelMessagesTypeAdapter.dump_json(captured or messages)))
                             messages, captured = history, []
                             partial_text, partial_message_index = '', None
-                status = 'completed'
-                state.update(reason=None, resumable=False)
-                self.service.store.audit(conversation['human_id'], 'chat', operation_id)
-                return {'conversation_id': conversation_id, 'operation_id': operation_id,
-                        'status': status, 'output': self.service.redact(result.output)}
+                        except Exception as exc:
+                            delay = self._retry_pause(budget, exc)
+                            if delay is None:
+                                raise
+                            failure = diagnose(exc, operation_id=operation_id, agent_id=agent_id, tool=active_tool)
+                if delay is not None:
+                    # Finished tool calls stay in the history, so only the model call is repeated.
+                    history = drop_unfinished_reply(
+                        load_history(json.loads(ModelMessagesTypeAdapter.dump_json(captured or messages))))
+                    messages, captured = history, []
+                    partial_text, partial_message_index = '', None
+                    state['waiting'] = {'attempt': budget['outage']['attempt'],
+                                        'message': self.service.redact(failure.public)}
+                    await checkpoint()
+                    await asyncio.sleep(delay)  # Stop, Send now and configuration changes cancel this task
+                    state['waiting'] = None
+                    await checkpoint()
+            status = 'completed'
+            state.update(reason=None, resumable=False)
+            self.service.store.audit(conversation['human_id'], 'chat', operation_id)
+            return {'conversation_id': conversation_id, 'operation_id': operation_id,
+                    'status': status, 'output': self.service.redact(result.output)}
         except AgentPaused:
             status = 'interrupted'
             return {'conversation_id': conversation_id, 'operation_id': operation_id, 'status': status,
@@ -2057,12 +2118,16 @@ class Runtime:
             pending = any(item['status'] in {'running', 'uncertain'} for item in state['mutations'].values())
             error = diagnose(exc, operation_id=operation_id, agent_id=agent_id, tool=active_tool,
                              reconciliation=pending)
+            gave_up = ''
+            if outage := budget.get('outage'):
+                gave_up = f" Gave up after {outage['attempt']} retries."
             state.update(reason='error', resumable=True,
-                         error={'message': self.service.redact(error.public), 'settings': error.settings})
+                         error={'message': self.service.redact(error.public) + gave_up, 'settings': error.settings})
             self.service.store.execute('UPDATE chat_runs SET category=? WHERE id=?', (error.category, operation_id))
             raise error from None
         finally:
             try:
+                state['waiting'] = None
                 usage = budget['usage']
                 events_log[:] = [e for e in events_log if e['type'] != 'run_end'] + [{
                     'type': 'run_end', 'call_id': 'run_end', 'operation_id': operation_id, 'status': status,
