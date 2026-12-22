@@ -1164,7 +1164,10 @@ async def test_browser_failed_run_shows_its_reason_with_retry_and_settings(brows
         await alert.get_by_text('rejected authentication').wait_for()
         assert 'raw-provider-body' not in await page.locator('.messages').inner_text()
         assert await page.locator('.messages').evaluate('el => el.scrollWidth <= el.clientWidth')
+        # The retry replaces the card: wait for the old one to go, or "Open settings" is clicked on the dying card.
+        card = await alert.element_handle()
         await alert.get_by_role('button', name='Retry').click()
+        await card.wait_for_element_state('hidden')
         await alert.get_by_text('rejected authentication').wait_for()
         assert await page.locator('.messages .q-message').count() == 1  # the message was not sent again
         await alert.get_by_role('button', name='Open settings').click()
@@ -3123,6 +3126,7 @@ async def test_browser_quick_switcher_toggles_ignores_modal_leaves_vm_and_sideba
         await playwright.expect(page.locator('.q-dialog .q-item--active')).to_contain_text('Research Worker (research-vm)')
         await page.keyboard.press('Enter')
         await page.locator('.terminal-pane').wait_for()
+        await search.wait_for(state='hidden')  # still fading out: the next fill would type into the closing dialog
         # Desktop pinned sidebar stays open when opening VM and when clicking a domain; domain reopens on second click.
         await playwright.expect(page.get_by_label('Search agents and domains', exact=True)).to_be_visible()
         await page.keyboard.press('Control+k')
