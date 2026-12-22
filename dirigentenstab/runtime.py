@@ -1835,6 +1835,7 @@ class Runtime:
         active_tool = None
         partial_text, partial_message_index = '', None
         checkpoint_lock = self.checkpoint_locks.setdefault(operation_id, asyncio.Lock())
+        written = {}  # digests of the large blobs this execution already committed
         self.service.store.execute("UPDATE chat_runs SET status='running',category=NULL WHERE id=?", (operation_id,))
 
         async def checkpoint(final_status=None):
@@ -1856,21 +1857,25 @@ class Runtime:
 
                 def commit():
                     safe = self.service.redact(json.loads(ModelMessagesTypeAdapter.dump_json(saved)))
-                    sealed_messages = self.service.store.seal(safe)
-                    sealed_events = self.service.store.seal(events_snapshot)
+                    # Most saves only move the durable tool state: do not rewrite an unchanged history or event log.
+                    digests = {name: hashlib.sha256(json.dumps(value).encode()).digest()
+                               for name, value in (('messages', safe), ('events', events_snapshot))}
                     sealed_state = self.service.store.seal(state_snapshot)
                     now = time.time()
+                    columns = {'tool': tool_snapshot, 'updated': now, 'checkpoint': sealed_state}
+                    if digests['events'] != written.get('events'):
+                        columns['events'] = self.service.store.seal(events_snapshot)
+                    if final_status is not None:
+                        columns['status'] = final_status
                     with self.service.store.connect() as conn:
-                        conn.execute('UPDATE conversations SET messages=? WHERE id=?',
-                                     (sealed_messages, conversation_id))
-                        if final_status is not None:
-                            conn.execute('UPDATE chat_runs SET status=?,events=?,tool=?,updated=?,checkpoint=? WHERE id=?',
-                                         (final_status, sealed_events, tool_snapshot, now, sealed_state, operation_id))
-                        else:
-                            conn.execute('UPDATE chat_runs SET events=?,tool=?,updated=?,checkpoint=? WHERE id=?',
-                                         (sealed_events, tool_snapshot, now, sealed_state, operation_id))
+                        if digests['messages'] != written.get('messages'):
+                            conn.execute('UPDATE conversations SET messages=? WHERE id=?',
+                                         (self.service.store.seal(safe), conversation_id))
+                        conn.execute(f'UPDATE chat_runs SET {",".join(f"{name}=?" for name in columns)} WHERE id=?',
+                                     (*columns.values(), operation_id))
                         if injected_ids:  # injected queue items leave the queue only once the run's messages hold them
                             conn.executemany('DELETE FROM queued_messages WHERE id=?', [(i,) for i in injected_ids])
+                    written.update(digests)
 
                 commit_task = asyncio.create_task(asyncio.to_thread(commit))
                 cancelled = None

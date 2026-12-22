@@ -3018,3 +3018,30 @@ async def test_hub_state_follows_the_history_without_being_saved(service, monkey
         assert 'Active conversations' not in earlier
     restored = await manager.restore({'userid': 'human'}, result['conversation_id'])
     assert 'Active conversations' not in str(restored['messages'])
+
+
+async def test_checkpoints_do_not_rewrite_an_unchanged_history(service, monkeypatch):
+    service.store.execute('CREATE TABLE writes(kind TEXT)')
+    service.store.execute("CREATE TRIGGER count_messages AFTER UPDATE OF messages ON conversations "
+                          "BEGIN INSERT INTO writes VALUES('messages'); END")
+    service.store.execute("CREATE TRIGGER count_state AFTER UPDATE OF checkpoint ON chat_runs "
+                          "BEGIN INSERT INTO writes VALUES('state'); END")
+
+    async def model(messages, info):
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='execute_api', tool_call_id='m1',
+                                    json_args=json.dumps({'command': 'startVirtualMachine', 'params': {}}))}
+        else:
+            yield 'Done'
+
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    result = await manager.chat({'userid': 'human'}, 'parent', None, 'Start it')
+    count = {kind: service.store.one('SELECT COUNT(*) n FROM writes WHERE kind=?', (kind,))['n']
+             for kind in ('messages', 'state')}
+    # The state is still saved around the mutating call; the history only when it grew.
+    assert count['messages'] < count['state'] and count['messages'] <= 4
+    restored = await manager.restore({'userid': 'human'}, result['conversation_id'])
+    kinds = [p['part_kind'] for m in restored['messages'] for p in m['parts']]
+    assert kinds == ['user-prompt', 'tool-call', 'tool-return', 'text']
+    assert [e['type'] for e in restored['runs'][0]['events']][-1] == 'run_end'
