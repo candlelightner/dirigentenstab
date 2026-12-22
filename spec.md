@@ -160,6 +160,13 @@ account or registration system; roles come solely from CloudStack.
   tasks. A valid human login authorizes submitting instructions; background work
   runs under the agent's own credentials and current native permissions, without
   requiring a live human session. This does not bypass revoked agent authority.
+  Within runs, one answer of CloudStack about the domain tree is reused for up to
+  5 seconds, only for the credentials that asked. It serves the checks before a
+  model step and read-only tools. Every action that can change something, and the
+  checks inside it, asks CloudStack again first, and every change the hub makes
+  discards the answers. Failed answers are never kept. People, approvals and the MCP
+  export always ask directly. The agents' own settings are never reused, so a
+  disabled provider, server or tool still stops the next dispatch.
 - Unfinished work survives an application restart and resumes without requiring
   the owner to press Continue. Explicitly stopped or agent-paused work must not
   be mistaken for work interrupted by a restart.

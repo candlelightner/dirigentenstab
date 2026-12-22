@@ -102,6 +102,9 @@ def service(tmp_path):
             self.store = store
             self.executions = []
 
+        def forget_domains(self):
+            pass
+
         async def agent(self, agent_id):
             return store.one('SELECT * FROM agents WHERE id=?', (agent_id,))
 
@@ -1611,8 +1614,10 @@ async def test_skill_tools_lazy_text_recheck_reads_and_distinct_mutation_calls(s
     from types import MethodType
     from dirigentenstab.service import Service
 
-    for name in ('_skill_metadata', 'list_skills', 'get_skill', 'save_skill', 'share_skill', 'remove_skill'):
+    for name in ('_skill_metadata', 'list_skills', 'get_skill', 'save_skill', 'share_skill', 'remove_skill',
+                 'domain_tree', 'forget_domains'):
         setattr(service, name, MethodType(getattr(Service, name), service))
+    service.forget_domains()
 
     async def chain(agent):
         return [await service.agent('parent'), agent] if agent['id'] == 'child' else [agent]
@@ -1626,7 +1631,7 @@ async def test_skill_tools_lazy_text_recheck_reads_and_distinct_mutation_calls(s
             return {'domain': [{'id': 'parent-domain', 'level': 0},
                                {'id': 'child-domain', 'parentdomainid': 'parent-domain', 'level': 1},
                                {'id': 'other-domain', 'level': 0}]}
-        return SimpleNamespace(raw=raw)
+        return type('Cloud', (), {'raw': staticmethod(raw)})()
 
     service.agent_chain, service.context, service.cloud_client = chain, context, cloud_client
     step, skill_id, reads = 0, None, 0

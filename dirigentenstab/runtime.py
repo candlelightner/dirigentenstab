@@ -65,7 +65,7 @@ from .compaction import (
     summarize_compaction_slice,
     summarize_conversation,
 )
-from .service import provider_timeout
+from .service import SHARE_DOMAIN_READS, provider_timeout
 
 
 METADATA_TTL = 300
@@ -1264,12 +1264,14 @@ class Runtime:
             if budget.get('operation_id') in self.config_changed:
                 self.config_changed.discard(budget['operation_id'])
                 raise ConfigurationChanged()
-            await self.service.authorize(identity, agent_id)
             tool = operation.__name__
             read_only = (tool in {'search_api', 'describe_api', 'recover_operation', 'list_skills', 'get_skill',
                                   'platform_status', 'get_shell_image', 'list_conversations', 'get_conversation_context'} or
                          tool == 'configure_agent' and args[2] is None or
                          tool == 'execute' and args[1].startswith(('list', 'get', 'query')))
+            if not read_only or tool == 'recover_operation':
+                self.service.forget_domains()  # a change is never checked against a remembered domain tree
+            await self.service.authorize(identity, agent_id)
             invocation_key = [agent_id, tool, args, kwargs]
             # Creation intent is stable across model retries; other actions retain their precise tool-call identity.
             if not read_only and tool != 'create_subgroup' and not (tool == 'execute' and args[1] in {'deployVirtualMachine', 'createTemplate'}):
@@ -1985,6 +1987,7 @@ class Runtime:
     async def _execute(self, run, on_event=None):
         operation_id, agent_id, conversation_id = run['id'], run['agent_id'], run['conversation_id']
         context_token = CURRENT_RUN.set(operation_id)
+        SHARE_DOMAIN_READS.set(True)  # for this task and the tasks its tools start
         conversation = self.service.store.one('SELECT * FROM conversations WHERE id=?', (conversation_id,))
         state = self.service.store.open(run['checkpoint']) if run['checkpoint'] else {}
         for key, default in {'requests': 0, 'tool_calls': 0, 'cache_hits': 0, 'cache': {}, 'mutations': {}}.items():

@@ -347,7 +347,8 @@ async def test_generic_service_creation_preserves_native_request_and_identity(mo
     store = SimpleNamespace(one=lookup, audit=lambda *args, **kwargs: audits.append((args, kwargs)))
     service = SimpleNamespace(agent=agent, cloud_client=cloud_client, store=store,
                               settings=SimpleNamespace(max_output=65536), redact=lambda value: value,
-                              _deploy_managed=forbidden, _create_private_template=forbidden)
+                              _deploy_managed=forbidden, _create_private_template=forbidden,
+                              forget_domains=lambda: None)
     monkeypatch.setattr(service_module, 'helper_call', forbidden, raising=False)
     if denied:
         with pytest.raises(CloudError, match='403') as result:
@@ -386,7 +387,8 @@ async def test_managed_enrollment_requires_explicit_opt_in(command, params):
     service = SimpleNamespace(agent=agent, cloud_client=cloud_client, _deploy_locks={}, gpu_local=True,
                               _deploy_managed=deploy, _create_private_template=template,
                               store=SimpleNamespace(audit=lambda *args, **kwargs: None),
-                              settings=SimpleNamespace(max_output=65536), redact=lambda value: value)
+                              settings=SimpleNamespace(max_output=65536), redact=lambda value: value,
+                              forget_domains=lambda: None)
     expected = 'vm' if command == 'deployVirtualMachine' else 'template'
     assert await Service.execute(service, 'agent', command, params, managed=True) == {'enrolled': expected}
     assert helpers == [('deploy' if expected == 'vm' else 'template', record, cloud, params)]
