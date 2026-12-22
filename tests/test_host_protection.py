@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from cryptography.fernet import Fernet
 
+from dirigentenstab.cloud import Cloud as SignedCloud
 from dirigentenstab.service import Service
 from dirigentenstab.store import Store
 
@@ -155,3 +156,35 @@ async def test_the_gpu_helper_does_not_check_again_what_the_hub_dispatched(e):
     e.service.gpu_local = True
     await e.run('startVirtualMachine', {'id': 'stopped'})
     assert e.cloud.sent == ['startVirtualMachine']
+
+
+async def test_the_check_reads_through_the_signed_transport_and_sends_nothing_when_it_refuses(e, cloudstack):
+    cloud = SignedCloud(cloudstack.settings, cloudstack.credentials)
+
+    async def cloud_client(agent):
+        return cloud
+    e.service.cloud_client = cloud_client
+    offerings = [{'id': 'medium', 'memory': 4 * GIB}]
+    answers = {'listServiceOfferings': lambda: (200, {'listserviceofferingsresponse': {'serviceoffering': offerings}}),
+               'listVirtualMachines': lambda: (200, {'listvirtualmachinesresponse': {
+                   'virtualmachine': [e.cloud.vms['stopped']]}}),
+               'listVMSnapshot': lambda: (200, {'listvmsnapshotresponse': {'vmSnapshot': [e.cloud.snapshots['memory']]}}),
+               'listApis': lambda: (200, {'listapisresponse': {'api': [{'name': 'deployVirtualMachine', 'params': [
+                   {'name': 'serviceofferingid', 'type': 'uuid'}]}]}})}
+    cloudstack.answer = lambda values: answers.get(
+        values['command'], lambda: (200, {values['command'].lower() + 'response': {'id': 'done'}}))()
+    publish(e.status)
+    for command, params in (('deployVirtualMachine', {'serviceofferingid': 'medium'}),
+                            ('startVirtualMachine', {'id': 'stopped'}),
+                            ('revertToVMSnapshot', {'vmsnapshotid': 'memory'})):
+        with pytest.raises(PermissionError, match=r'this VM needs 4\.0 GB more'):
+            await e.run(command, params)
+    sent = [request.values['command'] for request in cloudstack.requests]
+    assert sent == ['listServiceOfferings', 'listVirtualMachines', 'listVMSnapshot', 'listVirtualMachines']
+    publish(e.status, available=16 * GIB)
+    assert await e.run('startVirtualMachine', {'id': 'stopped'}) == {'id': 'done'}
+    # CloudStack refusing to name the size leaves it unknown: only the reserve itself is checked then.
+    answers['listVirtualMachines'] = lambda: (431, {'errorresponse': {'errorcode': 431, 'errortext': 'no such VM'}})
+    publish(e.status)
+    await e.run('startVirtualMachine', {'id': 'stopped'})
+    assert [request.values['command'] for request in cloudstack.requests].count('startVirtualMachine') == 2

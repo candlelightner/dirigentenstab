@@ -216,6 +216,16 @@ async def test_decided_and_earlier_requests_are_not_sent(hub):
     assert not e.sent and not e.store.all('SELECT * FROM push_deliveries')
 
 
+async def test_a_revoked_agent_announces_nothing(hub):
+    e = hub
+    await push.subscribe(e.service, OWNER, Browser('phone').subscription)
+    row = await ask(e)
+    e.store.execute('UPDATE agents SET enabled=0 WHERE id=?', (APP_ROOT_AGENT,))
+    await push.deliver(e.service)
+    assert not e.sent and not e.store.all('SELECT * FROM push_deliveries')
+    assert e.store.one('SELECT status FROM escalation_requests WHERE id=?', (row['id'],))['status'] == 'pending'
+
+
 async def test_only_a_current_root_administrator_who_sees_the_domain_is_told(hub):
     e = hub
     for identity in ({**OWNER, 'type': 2}, {**OWNER, '_agent_id': APP_ROOT_AGENT}):

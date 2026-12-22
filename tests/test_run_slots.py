@@ -9,7 +9,7 @@ from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from test_runtime import service  # noqa: F401 -- shared fixture
 
 from dirigentenstab import runtime
-from dirigentenstab.limits import Slots
+from dirigentenstab.limits import Slots, check_host_memory
 from dirigentenstab.service import Service
 
 HUMAN = {'userid': 'human'}
@@ -194,6 +194,45 @@ async def test_a_tool_that_uses_a_model_itself_keeps_the_slot(env, monkeypatch):
     monkeypatch.setattr(env.manager, '_summary_model_spec', spec)
     assert (await env.manager.chat(HUMAN, 'parent', None, 'Look'))['output'] == 'Done'
     assert used == [1]
+
+
+async def test_a_deployment_refused_for_memory_after_a_slow_check_is_rejected_and_the_run_goes_on(env, monkeypatch):
+    """The check waits for CloudStack without a slot; its refusal is no uncertain outcome and leaks no slot."""
+    checking, answer = asyncio.Event(), asyncio.Event()
+    host = SimpleNamespace(memory_admitted=[], platform_status=lambda: {
+        'stale': False, 'updated': 0, 'resources': {'memory': {'available_mb': 4096, 'min_available_mb': 3072},
+                                                    'local_host_ids': ['host'], 'only_local_host': True}})
+
+    async def read(command, params):
+        checking.set()
+        await answer.wait()
+        return {'serviceoffering': [{'id': 'offering', 'memory': 2048}]}
+
+    async def execute(agent_id, command, params):
+        await check_host_memory(host, read, command, params)
+        raise AssertionError('dispatched')
+    returned = []
+
+    async def model(messages, info):
+        returned.extend(p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart))
+        if returned:
+            yield 'chose another way'
+        else:
+            yield {0: DeltaToolCall(name='execute_api', tool_call_id='deploy', json_args=json.dumps(
+                {'command': 'deployVirtualMachine', 'params': {'serviceofferingid': 'offering'}}))}
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    env.service.execute = execute
+    env.manager.resize_slots(1)
+    run = await env.submit('deploy')
+    task = env.manager.active[run['operation_id']]
+    await checking.wait()
+    await until(lambda: env.manager.slots.used == 0)
+    answer.set()
+    assert (await task)['output'] == 'chose another way'
+    assert 'Host memory is low' in returned[0]['error']
+    status, state = env.checkpoint(run)
+    assert status == 'completed' and [item['status'] for item in state['mutations'].values()] == ['rejected']
+    assert env.manager.slots.used == 0 and not env.manager.queued and not host.memory_admitted
 
 
 async def test_platform_setting_is_validated_saved_and_effective_at_once(env):

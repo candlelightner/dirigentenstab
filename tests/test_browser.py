@@ -2569,6 +2569,37 @@ async def test_platform_settings_save_shell_logins_and_home_size(browser_app):
 
 
 @pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_platform_settings_run_limit_is_saved_and_a_refused_one_opens_the_general_tab(browser_app, width, height):
+    from dirigentenstab.store import Store
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': width, 'height': height})
+        await login(page, url)
+        await open_platform_settings(page)
+        dialog = page.get_by_role('dialog')
+        slots = dialog.get_by_label('Runs at the same time', exact=True)
+        await playwright.expect(slots).to_have_value('4')
+        await slots.scroll_into_view_if_needed()
+        await page.screenshot(path=str(state / f'platform-general-{width}.png'), animations='disabled')
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        await slots.fill('')  # a number past the limits is corrected in the field itself
+        await open_tab(page, 'Secrets')
+        await dialog.get_by_role('button', name='Save', exact=True).click()
+        await page.get_by_text('must be a whole number from 1 to 32').first.wait_for()
+        await playwright.expect(dialog.get_by_role('tab', name='General', exact=True)).to_have_attribute('aria-selected', 'true')
+        await slots.wait_for()
+        assert not store.one("SELECT 1 FROM platform_settings WHERE name='run_slots'")
+        await slots.fill('7')
+        await dialog.get_by_role('button', name='Save', exact=True).click()
+        await dialog.wait_for(state='hidden')
+        assert store.one("SELECT value FROM platform_settings WHERE name='run_slots'")['value'] == '7'
+        await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
 async def test_agent_shell_toggle_switches_chat_and_terminal_with_key_bar(browser_app, width, height):
     url, _ = browser_app
     async with playwright.async_playwright() as p:

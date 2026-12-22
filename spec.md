@@ -295,7 +295,7 @@ account or registration system; roles come solely from CloudStack.
   or unread-output marker, and the sidebar tree dots agents with unread or
   blocked/paused conversations. Opening a conversation marks it seen (tracked per
   human). A run waiting for one of the global run slots shows as Queued.
-  The platform setting "Runs at the same time" (1-32, default 4, effective at once)
+  "Runs at the same time" in **Platform settings → General** (1-32, default 4, effective at once)
   sets how many runs of all agents may use their model together. Slots are given in
   the order runs asked. A run keeps its slot across short tool calls, gives it back
   when a tool takes longer than 2 seconds (guest commands, CloudStack jobs) or its
@@ -453,7 +453,7 @@ Each of those is refused for a domain administrator and for every agent identity
   or revoked keys get 401 and revocation is immediate. A per-agent key (created
   in **Configure → Tools → MCP export** by a human who may operate that agent) acts as
   that agent, or at `/mcp/<agent_id>` as one of its descendants; a global key
-  (Platform settings, root administrator) acts as Global Admin, or at
+  (**Platform settings → MCP**, root administrator) acts as Global Admin, or at
   `/mcp/<agent_id>` as any agent. Agent-shell containers use a sealed per-agent `shell` key
   (see Agent shells); sealed keys (`shell` and `vm:<vm_id>`) act only as their own agent,
   never descendants. Tokens are shown once; only a SHA-256 hash is
