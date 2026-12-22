@@ -121,6 +121,15 @@ def merge_activity(events, audits, limit, redact=lambda value: value):
     return rows[:limit], len(rows) > limit
 
 
+async def require_key_pairs(call):
+    """Ask CloudStack for the native key-pair API itself (new in 4.23) instead of guessing from a version number."""
+    missing = {'registerUserKeys', 'listUserKeys', 'deleteUserKeys'} - {
+        api.get('name') for api in (await call('listApis')).get('api', [])}
+    if missing:
+        raise RuntimeError('CloudStack lacks the native key-pair API (CloudStack 4.23 or later) or this account may not '
+                           'use it: missing ' + ', '.join(sorted(missing)) + '; no identities were created')
+
+
 class Service:
     def __init__(self, store, settings):
         self.store, self.settings = store, settings
@@ -2729,9 +2738,7 @@ class Service:
 
     async def bootstrap(self, credentials):
         cloud = self.client(credentials)
-        version = (await cloud.raw('listCapabilities')).get('capability', {}).get('cloudstackversion', '')
-        if not re.fullmatch(r'4\.23\.\d+\.\d+', version):
-            raise RuntimeError('CloudStack 4.23.x is required for native key pairs; no identities were created')
+        await require_key_pairs(cloud.raw)
         root = next(d for d in (await cloud.raw('listDomains', {'listall': True})).get('domain', [])
                     if d.get('level') == 0)
         op_id = APP_ROOT_AGENT
@@ -2754,9 +2761,7 @@ class Service:
                 async def raw(self, command, params=None):
                     return await service.human_call(identity, command, params)
             cloud = HumanCloud()
-        version = (await cloud.raw('listCapabilities')).get('capability', {}).get('cloudstackversion', '')
-        if not re.fullmatch(r'4\.23\.\d+\.\d+', version):
-            raise RuntimeError('CloudStack 4.23.x is required for native key pairs; no identities were created')
+        await require_key_pairs(cloud.raw)
         if root is None:
             root = next((d for d in (await cloud.raw('listDomains', {'listall': True})).get('domain', [])
                          if d.get('level') == 0), None)
