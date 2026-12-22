@@ -3271,3 +3271,30 @@ async def test_search_reaches_old_conversations_in_batches_and_can_be_cancelled(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert len(progress) == 1
+
+
+async def test_queued_message_injected_into_a_failing_request_survives_the_retry(service, monkeypatch):
+    calls = []
+
+    async def model(messages, info):
+        calls.append([p.content for p in messages[-1].parts if p.part_kind == 'user-prompt'])
+        if len(calls) == 1:
+            await manager.enqueue(human, 'parent', calls_conversation[0], 'Also check B')
+            yield {0: DeltaToolCall(name='execution_state', json_args='{}', tool_call_id='es')}
+        elif len(calls) == 2:
+            raise ModelHTTPError(503, 'm', 'overloaded')
+        else:
+            yield 'Done'
+
+    monkeypatch.setattr(runtime, 'RETRY_WINDOW', 600)
+    monkeypatch.setattr(runtime, 'RETRY_BASE', 0)
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager = runtime.Runtime(service)
+    human, calls_conversation = {'userid': 'human'}, []
+    started = await manager.submit(human, 'parent', None, 'Check A')
+    calls_conversation.append(started['conversation_id'])
+    assert (await manager.active[started['operation_id']])['status'] == 'completed'
+    assert 'Also check B' in calls[2] and manager.queue(started['conversation_id']) == []
+    restored = await manager.restore(human, started['conversation_id'])
+    assert [p['content'] for m in restored['messages'] for p in m['parts']
+            if p['part_kind'] == 'user-prompt'] == ['Check A', 'Also check B']
