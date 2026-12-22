@@ -1,0 +1,6 @@
+// One login shell and nothing else; leaving it ends the session.
+layout {
+    pane command="bash" borderless=true close_on_exit=true {
+        args "-l"
+    }
+}

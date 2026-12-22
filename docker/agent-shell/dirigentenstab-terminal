@@ -1,0 +1,12 @@
+#!/bin/sh
+# Attach to this container's one lasting terminal session, creating it if there is none. The hub runs this for every
+# Terminal view. Only one client stays: earlier ones (another tab or device, or one left behind by a dropped
+# connection, which `docker exec` does not end) are detached first, so no forgotten screen limits the size.
+config=/etc/dirigentenstab/zellij.kdl
+client="^zellij --config $config attach "
+if pkill -HUP -f "$client"; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "$client" >/dev/null || break; sleep 0.1; done
+    pkill -KILL -f "$client"
+fi
+export TERM=xterm-256color COLORTERM=truecolor
+exec zellij --config "$config" attach --create dirigentenstab
