@@ -3282,6 +3282,8 @@ async def test_browser_open_resources_keep_the_hierarchy_usable(browser_app, wid
         page = await context.new_page()
         await login(page, url)
         await ensure_navigation_open(page)
+        await view_tab(page, 'VMs').click()  # the taller legend of two marker sets takes height from both
+        await playwright.expect(page.locator('.sidebar-legend')).to_contain_text('Stopped VM')
         panel = page.locator('.q-expansion-item').first
         await panel.get_by_text('Resources', exact=True).click()
         details = panel.get_by_role('region', name='Resource details', exact=True)
@@ -3291,7 +3293,9 @@ async def test_browser_open_resources_keep_the_hierarchy_usable(browser_app, wid
         drawer, box = (await page.locator('.q-drawer').bounding_box()), (await panel.bounding_box())
         assert box['height'] <= drawer['height'] / 2
         tree = await page.locator('.q-drawer .q-scrollarea').first.bounding_box()
-        assert tree['height'] >= 88  # at least two rows of the hierarchy
+        assert tree['height'] >= 132  # three rows of the hierarchy
+        region = await details.bounding_box()
+        assert region['y'] + region['height'] <= box['y'] + box['height'] + 1  # scrolls inside, covers nothing below
         assert await details.evaluate('el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth')
         for name in ('Reconcile', 'Resume'):
             button = details.get_by_role('button', name=name + ': Start VM (name hidden)', exact=True)

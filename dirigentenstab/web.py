@@ -268,6 +268,16 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
             .q-tree__node-header-content .q-tree__node-label{overflow:hidden;text-overflow:ellipsis}
             .sidebar-tabs .q-btn{min-width:44px;padding:0 4px;font-size:13px;border-bottom:2px solid transparent;border-radius:4px 4px 0 0}
             .sidebar-tabs .q-btn[aria-pressed=true],.sidebar-revoked[aria-pressed=true]{background:#e4e8e6;border-bottom-color:currentColor;font-weight:700}
+            /* The hierarchy keeps three rows: an open Resources panel gives up height first and scrolls inside. Only on
+               a screen too low for both does the sidebar scroll as a whole. */
+            .sidebar-column>*{flex-shrink:0}
+            .sidebar-column>.q-scrollarea{flex-shrink:1;min-height:132px}
+            .sidebar-column>.q-expansion-item,.sidebar-column>.q-expansion-item .q-expansion-item__container,
+            .sidebar-column>.q-expansion-item .q-expansion-item__container>div:last-child,
+            .sidebar-column>.q-expansion-item .q-expansion-item__content,
+            .sidebar-column>.q-expansion-item .nicegui-expansion-content{display:flex;flex-direction:column;min-height:0}
+            .sidebar-column [role=region]{min-height:0}
+            .sidebar-column>.q-expansion-item--expanded{flex-shrink:1;min-height:128px}
             button,.q-btn{min-height:44px}
             @media(pointer:coarse){.gpu-action{min-width:44px!important;min-height:44px!important}}
             .dashboard-mobile{display:none;min-height:44px}
@@ -352,11 +362,6 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
                 refresh_platform_banner()
                 ui.timer(5.0, refresh_platform_banner)
         setup_admin_dialogs(ctx)
-        # The approvals dialog says what the header icon stands for: a touch screen shows no tooltip.
-        for title in [e for e in client.elements.values() if isinstance(e, ui.label) and e.text == 'Escalation requests']:
-            with title.parent_slot.parent:
-                ui.label('Approvals: requests from your agents that wait for your decision.').classes(
-                    'text-sm text-stone-600').mark('approvals_help').move(target_index=1)
         setup_agent_dialogs(ctx)
         setup_vm(ctx)
         setup_chat(ctx)

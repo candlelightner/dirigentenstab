@@ -191,7 +191,7 @@ def build_sidebar(ctx):
         # Same 900px as the breakpoint above: wide screens keep the drawer pinned open.
         ctx.close_drawer = lambda: ui.run_javascript(
             f'if (innerWidth < 900) runMethod({ctx.drawer.id}, "hide", [])')
-        with ui.column().classes('h-full w-full no-wrap p-3 gap-3'):
+        with ui.column().classes('sidebar-column h-full w-full no-wrap p-3 gap-3'):
             # Tabs that toggle: several views can be shown together. Revoked agents are a rarer look back.
             ctx.views, ctx.view_buttons = ['Agents'], {}
             with ui.row().classes('sidebar-tabs w-full items-center no-wrap gap-1').props('role=group aria-label="Sidebar view"'):
