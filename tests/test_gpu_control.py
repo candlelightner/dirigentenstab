@@ -1133,3 +1133,45 @@ async def test_failed_status_checks_are_repeated_but_the_job_is_never_resubmitte
     with pytest.raises(CloudError, match='status unavailable'):
         await wait_for_job(down, {'jobid': 'job'}, str)
     assert max(pauses) == 30 and 500 < clock[0] < 600
+
+
+def operations(controller):
+    return {op['phase'] for op in controller.journal.rows('SELECT phase FROM operations')}
+
+
+@pytest.mark.parametrize('error', [CloudError('unreachable'), RuntimeError('boom'), asyncio.CancelledError()])
+async def test_preparation_that_changed_nothing_never_blocks_later_gpu_work(controller, monkeypatch, error):
+    original = controller.cloud.raw
+
+    async def raw(command, params=None):
+        if command == 'discoverGpuDevices':
+            raise error
+        return await original(command, params)
+
+    monkeypatch.setattr(controller.cloud, 'raw', raw)
+    with pytest.raises(type(error)):
+        await controller.dispatch(request('broken'), 10001)
+    assert operations(controller) == {'failed'}
+    monkeypatch.setattr(controller.cloud, 'raw', original)
+    await controller.dispatch(request('later'), 10001)
+
+
+async def test_preparation_that_changed_something_still_blocks(controller):
+    controller.host.fail_once = True
+    with pytest.raises(RuntimeError, match='Interrupted'):
+        await controller.dispatch(request('broken'), 10001)
+    with pytest.raises(PermissionError, match='requires reconciliation'):
+        await controller.dispatch(request('later'), 10001)
+
+
+@pytest.mark.parametrize('changed', [0, 1])
+async def test_helper_start_closes_only_unchanged_preparations(controller, changed):
+    controller.journal.write('INSERT INTO operations(id,fingerprint,request,phase,result,updated,changed) '
+                             "VALUES('stopped','x',?,'preparing',NULL,1,?)", (json.dumps(request('stopped')), changed))
+    controller.journal = Journal(controller.journal.path)
+    if changed:
+        with pytest.raises(PermissionError, match='requires reconciliation'):
+            await controller.dispatch(request('later'), 10001)
+    else:
+        await controller.dispatch(request('later'), 10001)
+    assert ('preparing' in operations(controller)) == bool(changed)

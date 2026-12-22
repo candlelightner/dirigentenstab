@@ -32,6 +32,8 @@ class Journal:
                     changed INTEGER NOT NULL DEFAULT 0);
             ''')
             db.execute("UPDATE operations SET phase='reconciliation' WHERE phase='dispatching'")
+            # Interrupted before anything was sent or changed: nothing to recover, so it must not block later work.
+            db.execute("UPDATE operations SET phase='failed' WHERE phase='preparing' AND changed=0")
         os.chmod(path, 0o600)
 
     @contextmanager
@@ -402,6 +404,8 @@ class Controller:
                     raise PermissionError('The device owner’s effective policy forbids pool reconfiguration')
             # Look before changing anything, and again afterwards: a job may appear in between.
             await self.jobs_finished()
+            # A resumed plan may already have changed something; the undo below must not erase that.
+            changed_before = self.journal.rows('SELECT changed FROM operations WHERE id=?', (identifier,))[0]['changed']
             self.journal.write('UPDATE operations SET changed=1 WHERE id=?', (identifier,))
             unmanaged = []
             try:
@@ -413,7 +417,7 @@ class Controller:
             except Exception:
                 # Nothing on the host has changed yet. If the undo fails, the operation stays marked as changed.
                 await self.manage_again(unmanaged)
-                self.journal.write('UPDATE operations SET changed=0 WHERE id=?', (identifier,))
+                self.journal.write('UPDATE operations SET changed=? WHERE id=?', (changed_before, identifier))
                 raise
             for item in different:
                 device = await self.assert_free(item, permitted)
@@ -658,6 +662,8 @@ class Controller:
                 return json.loads(op['result'])
             if op['phase'] in {'dispatching', 'reconciliation'}:
                 return await self.reconcile(op)
+            if op['phase'] == 'failed':  # Run again: it must block others while it may change something.
+                self.journal.phase(identifier, 'preparing')
         else:
             pending = "SELECT * FROM operations WHERE phase IN ('preparing','dispatching','reconciliation')"
             for op in self.journal.rows(pending):
@@ -721,7 +727,7 @@ class Controller:
                 saved = ({'jobid': exc.job_id} if getattr(exc, 'job_id', None)
                          else json.loads(state['result']) if state['result'] else None)
                 self.journal.phase(identifier, 'reconciliation', saved)
-            elif not state['changed'] and isinstance(exc, (PermissionError, ValueError)):
+            elif phase == 'preparing' and not state['changed']:  # Nothing was sent or changed, whatever went wrong.
                 self.journal.phase(identifier, 'failed')
             raise
         finally:
