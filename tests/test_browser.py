@@ -20,6 +20,31 @@ pytestmark = pytest.mark.browser
 from browser_evidence import browser_evidence  # noqa: E402, F401  (autouse fixture: artifacts of a failed test)
 
 
+@pytest.fixture(autouse=True)
+def fixture_certificate_accepted(monkeypatch):
+    """The fixture server's certificate is self-signed. ignore_https_errors alone overrides each error by restarting
+    the request, and Chromium gives up after 32 restarts (ERR_TOO_MANY_RETRIES): now and then a stylesheet went
+    missing, the page was laid out wrong and clicks landed nowhere. With this switch the errors never arise."""
+    launch = playwright.BrowserType.launch
+
+    async def launch_accepting(browser_type, *args, **kwargs):
+        if browser_type.name == 'chromium':
+            kwargs['args'] = [*kwargs.get('args', []), '--ignore-certificate-errors']
+        return await launch(browser_type, *args, **kwargs)
+
+    monkeypatch.setattr(playwright.BrowserType, 'launch', launch_accepting)
+
+
+async def test_browser_accepts_the_fixture_certificate_without_retrying(browser_app):
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page()  # no ignore_https_errors: only the launch switch can let this load
+        await page.goto(url + '/login')
+        await page.get_by_role('button', name='Sign in', exact=True).wait_for()
+        await browser.close()
+
+
 def start_fixture(tmp_path):
     """Start the fixture on a free port. A port freed by bind(0) can be taken by another xdist worker before the
     server binds it, so retry on a new port when the server dies with 'address already in use'."""
