@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -245,6 +246,11 @@ def evaluate(data, state, now):
     return status, {**state, 'hosts': tracked, 'nfsd_blocked_runs': runs}
 
 
+def local_host(host):
+    """Only this machine's agent can be repaired here; another host being down says nothing about it."""
+    return host['address'] == ADDRESS or host['name'].split('.')[0] == socket.gethostname().split('.')[0]
+
+
 def plan(data, state, now):
     """Pure: the remediations due now, as (name, detail) tuples."""
     steps = []
@@ -256,7 +262,7 @@ def plan(data, state, now):
                                             f"{nfsd['threads']} -> {target}"))
     stuck = [h['name'] for h in data['hosts']
              if state['hosts'][h['name']]['not_up_since'] is not None
-             and now - state['hosts'][h['name']]['not_up_since'] >= NOT_UP_SECONDS]
+             and now - state['hosts'][h['name']]['not_up_since'] >= NOT_UP_SECONDS and local_host(h)]
     if stuck:
         if (data['agent_host'] is not None and data['agent_host'].partition('@')[0] != ADDRESS
                 and now - state.get('last_agent_host_fix', 0) >= AGENT_HOST_FIX_INTERVAL):

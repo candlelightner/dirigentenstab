@@ -298,3 +298,15 @@ def test_stale_agent_not_restarted_twice_with_not_up_path():
     steps = wd.plan(data(status='Disconnected', stale=wd.STALE_JVM_UNITS), down, NOW)
     assert steps == [('restart-cloudstack-agent', 'host(s) not Up for 3+ minutes: homeserver'),
                      ('restart-stale-jvm', 'cloudstack-management runs replaced Java files')]
+
+
+def test_a_remote_host_being_down_never_restarts_the_local_agent(monkeypatch):
+    monkeypatch.setattr(wd.socket, 'gethostname', lambda: 'here.lan')
+    down = {'nfsd_blocked_runs': 0, 'hosts': {'remote': {'not_up_since': NOW - 300}, 'here': {'not_up_since': NOW - 300}}}
+    remote = data(agent_host='10.0.0.203@static')
+    remote['hosts'] = [{'name': 'remote', 'status': 'Down', 'resource_state': 'Enabled', 'address': '10.9.9.9'}]
+    assert wd.plan(remote, down, NOW) == []
+    remote['hosts'].append({'name': 'here', 'status': 'Down', 'resource_state': 'Enabled', 'address': '10.9.9.8'})
+    steps = dict(wd.plan(remote, down, NOW))
+    assert set(steps) == {'fix-agent-host', 'restart-cloudstack-agent'}
+    assert steps['restart-cloudstack-agent'].endswith(': here')

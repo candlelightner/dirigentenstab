@@ -26,9 +26,10 @@ RENEW_AFTER_SECONDS = 60
 # beyond it requests fail with a retryable error. The session itself is never deleted for a transient error.
 # At least two keepalive periods, so a tab woken just after one failed keepalive still has a full period of grace.
 TRANSIENT_GRACE_SECONDS = 900
-# Failed logins per user per 15 minutes, and across all users. The client IP is not used: behind tailscale serve
-# and the docker proxy every client shares one gateway address.
-USER_LOGIN_ATTEMPTS, GLOBAL_LOGIN_ATTEMPTS = 8, 40
+# Rejected passwords per client address per 15 minutes, and across all addresses. Nothing is counted per user name, so
+# nobody can lock out a chosen account. Behind tailscale serve and the docker proxy every client shares one gateway
+# address unless FORWARDED_ALLOW_IPS names that proxy, which makes uvicorn report the address it forwards.
+CLIENT_LOGIN_ATTEMPTS, GLOBAL_LOGIN_ATTEMPTS = 8, 40
 RETRY_PAGE = '''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="5">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Dirigentenstab</title></head>
 <body style="font:16px system-ui,sans-serif;margin:2rem"><h1>CloudStack unreachable, retrying</h1>
@@ -40,6 +41,10 @@ def transient(exc):
     return isinstance(exc, httpx.HTTPError) or isinstance(exc, CloudError) and not exc.rejected
 
 
+class TooManyAttempts(PermissionError):
+    pass
+
+
 class Auth:
     def __init__(self, service):
         self.service, self.store = service, service.store
@@ -49,38 +54,51 @@ class Auth:
     def digest(token):
         return hashlib.sha256(token.encode()).hexdigest()
 
-    async def login(self, username, password, domain):
+    async def login(self, username, password, domain, client=''):
         now = time.time()
-        norm_domain = (domain or '/').strip().strip('/').lower()
-        norm_user = username.strip().lower()
-        buckets = [self.digest(bucket) for bucket in ('all', f'user:{norm_domain}/{norm_user}')]
+        buckets = [self.digest(bucket) for bucket in ('all', f'client:{client}')]
         with self.store.connect() as conn:
             conn.execute('DELETE FROM login_attempts WHERE created<?', (now - 900,))
-            for bucket, limit in zip(buckets, (GLOBAL_LOGIN_ATTEMPTS, USER_LOGIN_ATTEMPTS), strict=True):
+            for bucket, limit in zip(buckets, (GLOBAL_LOGIN_ATTEMPTS, CLIENT_LOGIN_ATTEMPTS), strict=True):
                 if conn.execute('SELECT COUNT(*) FROM login_attempts WHERE bucket=?', (bucket,)).fetchone()[0] >= limit:
-                    raise PermissionError('Too many login attempts; retry in 15 minutes')
-            global_rowid = conn.execute('INSERT INTO login_attempts(bucket,created) VALUES(?,?)',
-                                        (buckets[0], now)).lastrowid
-            conn.execute('INSERT INTO login_attempts(bucket,created) VALUES(?,?)', (buckets[1], now))
+                    raise TooManyAttempts('Too many login attempts; retry in 15 minutes')
+            # Reserved before asking CloudStack, so parallel guesses cannot pass the limit together.
+            reserved = [conn.execute('INSERT INTO login_attempts(bucket,created) VALUES(?,?)',
+                                     (bucket, now)).lastrowid for bucket in buckets]
+
+        def release():  # Only a password CloudStack rejected stays counted.
+            with self.store.connect() as conn:
+                conn.execute('DELETE FROM login_attempts WHERE rowid IN (?,?)', reserved)
+
         if not username or not password or len(username) > 255 or len(password) > 4096 or len(domain) > 1024:
+            release()
             raise PermissionError('Invalid login')
         async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
-            response = await client.post(self.service.settings.cloudstack_url,
-                                         data={'command': 'login', 'username': username, 'password': password,
-                                               'domain': domain or '/', 'response': 'json'})
+            try:
+                response = await client.post(self.service.settings.cloudstack_url,
+                                             data={'command': 'login', 'username': username, 'password': password,
+                                                   'domain': domain or '/', 'response': 'json'})
+            except httpx.HTTPError:
+                release()
+                raise
+            # 531 is CloudStack's "account error"; any other server error says nothing about the password.
+            unreachable = response.status_code in {404, 429} or response.status_code >= 500 and response.status_code != 531
             try:
                 private = response.json()['loginresponse']
                 if response.is_error or not private.get('sessionkey') or not private.get('userid'):
                     raise PermissionError('Invalid CloudStack login')
                 private['cookies'] = dict(client.cookies)
                 private['type'] = int(private['type'])
-            except (KeyError, ValueError, TypeError):
+            except (KeyError, ValueError, TypeError, PermissionError):
+                unreachable = unreachable or response.status_code < 400 and not response.headers.get(
+                    'content-type', '').startswith(('application/json', 'text/javascript'))
+                if unreachable:
+                    release()
+                    raise CloudError('CloudStack temporarily unreachable') from None
                 raise PermissionError('Invalid CloudStack login') from None
+        release()
         if private['type'] not in {1, 2}:
             raise PermissionError('Use a CloudStack root or domain administrator account')
-        with self.store.connect() as conn:
-            conn.execute('DELETE FROM login_attempts WHERE bucket=? OR (bucket=? AND rowid=?)',
-                         (buckets[1], buckets[0], global_rowid))
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         self.store.execute('DELETE FROM sessions WHERE expires<?', (now,))
         self.store.execute('INSERT INTO sessions(token_hash,csrf,identity,expires) VALUES(?,?,?,?)',
@@ -241,8 +259,9 @@ def attach(app, auth, settings):
     async def login(request: Request):
         try:
             form = await fields(request)
+            # request.client honours X-Forwarded-For only from the peers in FORWARDED_ALLOW_IPS (uvicorn).
             token, _ = await auth.login(form.get('username', ''), form.get('password', ''),
-                                        form.get('domain', '/'))
+                                        form.get('domain', '/'), request.client.host if request.client else '')
             old = request.cookies.get(COOKIE)
             if old:
                 await auth.revoke(old)
@@ -251,7 +270,11 @@ def attach(app, auth, settings):
             # websocket-driven activity cannot refresh a cookie, so a fixed max_age would cut active sessions short.
             response.set_cookie(COOKIE, token, httponly=True, secure=True, samesite='strict', path='/')
             return response
-        except (PermissionError, httpx.HTTPError, ValueError):
+        except TooManyAttempts:
+            return RedirectResponse('/login?failed=limit', status_code=303)
+        except (httpx.HTTPError, CloudError):
+            return RedirectResponse('/login?failed=unreachable', status_code=303)
+        except (PermissionError, ValueError):
             return RedirectResponse('/login?failed=1', status_code=303)
 
     @app.post('/auth/logout')

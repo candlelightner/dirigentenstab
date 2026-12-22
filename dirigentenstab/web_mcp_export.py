@@ -13,7 +13,8 @@ def snippets(url, token):
     return {
         'Claude Code': f'claude mcp add --transport http dirigentenstab {url} --header "Authorization: Bearer {token}"',
         'Codex (~/.codex/config.toml)': f'[mcp_servers.dirigentenstab]\nurl = "{url}"\n'
-                                        f'http_headers = {{ "Authorization" = "Bearer {token}" }}',
+                                        f'http_headers = {{ "Authorization" = "Bearer {token}" }}\n'
+                                        'tool_timeout_sec = 660',  # Codex waits 60 s by default; hub commands may run 600 s
         'Gemini CLI (settings.json)': json.dumps({'mcpServers': {'dirigentenstab': {'httpUrl': url, 'headers': header}}}, indent=2),
         'opencode (opencode.json)': json.dumps({'mcp': {'dirigentenstab': {
             'type': 'remote', 'url': url, 'headers': header, 'enabled': True}}}, indent=2),

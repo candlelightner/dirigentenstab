@@ -382,17 +382,17 @@ async def test_key_inventory_pairs_pagesize_with_page_required_by_cloudstack(sto
     assert all(params['page'] == 1 for _, params in paginated)
 
 
-@pytest.mark.parametrize('version', ['', '4.22.1.1', '4.24.0.0'])
-async def test_existing_unsupported_cloudstack_is_rejected_before_any_provisioning(store, version):
+@pytest.mark.parametrize('apis', [[], ['registerUserKeys']])  # registering alone is not enough
+async def test_cloudstack_without_native_key_pairs_is_rejected_before_any_provisioning(store, apis):
     service = Service(store, SimpleNamespace())
 
     class Cloud:
         async def raw(self, command):
-            assert command == 'listCapabilities'
-            return {'capability': {'cloudstackversion': version}}
+            assert command == 'listApis'
+            return {'api': [{'name': name} for name in apis]}
 
     service.client = lambda credentials: Cloud()
-    with pytest.raises(RuntimeError, match='4.23.x is required'):
+    with pytest.raises(RuntimeError, match='lacks the native key-pair API.*listUserKeys'):
         await service.bootstrap({})
     assert not store.all('SELECT id FROM provisioning') and not store.all('SELECT id FROM agents')
 
@@ -1328,8 +1328,8 @@ async def test_global_admin_provisions_dedicated_root_account_and_preserves_exis
     original_raw = cloud.raw
 
     async def raw(command, params=None):
-        if command == 'listCapabilities':
-            return {'capability': {'cloudstackversion': '4.23.0.0'}}
+        if command == 'listApis':
+            return {'api': [{'name': name} for name in ('registerUserKeys', 'listUserKeys', 'deleteUserKeys')]}
         if command == 'listDomains' and (params or {}).get('id') == 'native-root':
             return {'domain': cloud.domains[:1]}
         response = await original_raw(command, params)
@@ -1560,8 +1560,8 @@ async def bootstrap_service(store, cloud, instance=None):
     original = cloud.raw
 
     async def raw(command, params=None):
-        if command == 'listCapabilities':
-            return {'capability': {'cloudstackversion': '4.23.0.0'}}
+        if command == 'listApis':
+            return {'api': [{'name': name} for name in ('registerUserKeys', 'listUserKeys', 'deleteUserKeys')]}
         if command == 'listDomains' and not (params or {}).get('id') and not (params or {}).get('name'):
             return {'domain': [cloud_root]}
         if command == 'listDomains' and (params or {}).get('id') == 'root-domain':
