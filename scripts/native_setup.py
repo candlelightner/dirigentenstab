@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Conservative native Ubuntu installer. Does not change the host uplink or SSH."""
 import argparse
-import hashlib
 import ipaddress
 import json
 import os
@@ -25,7 +24,6 @@ VERSION = '4.23.0.0'
 BRIDGE = NETWORK_CONFIG['CLOUDSTACK_BRIDGE']
 NETWORK = ipaddress.ip_network(NETWORK_CONFIG['CLOUDSTACK_NETWORK'])
 ADDRESS = NETWORK_CONFIG['CLOUDSTACK_GATEWAY']
-CMK_SHA256 = '9f4f92ebc3b1e6139d81a2b3f9e7f7c663d1806234ae0ab27cf77753c553d76b'
 
 
 def run(*args, input=None, check=True, quiet=False):
@@ -63,12 +61,10 @@ def save(path, text, mode=None):
         log.write(str(path) + '\n')
 
 
-def download(url, destination, fingerprint=None, sha256=None):
+def download(url, destination, fingerprint=None):
     destination = Path(destination)
     with urllib.request.urlopen(url, timeout=90) as response:
         data = response.read()
-    if sha256 and hashlib.sha256(data).hexdigest() != sha256:
-        raise RuntimeError(f'Checksum mismatch downloading {url}')
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(data)
     destination.chmod(0o644)
@@ -105,7 +101,7 @@ def preflight(existing=False):
     if osinfo.get('ID', '').strip('"') != 'ubuntu' or osinfo.get('VERSION_ID', '').strip('"') != '24.04':
         raise RuntimeError('Native installation supports Ubuntu 24.04 LTS. Use --existing for another CloudStack host.')
     if platform.machine() not in {'x86_64', 'amd64'}:
-        raise RuntimeError('This native installer pins the x86-64 CloudMonkey/system templates. Use --existing with a separately prepared host.')
+        raise RuntimeError('This native installer pins the x86-64 system templates. Use --existing with a separately prepared host.')
     if not existing and (not Path('/dev/kvm').exists() or not re.search(r'\b(vmx|svm)\b', Path('/proc/cpuinfo').read_text())):
         raise RuntimeError('Hardware KVM is unavailable; enable CPU virtualization in firmware.')
     memory = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines())
@@ -296,20 +292,6 @@ def services():
             time.sleep(3)
     else:
         raise RuntimeError('Management server did not become ready; inspect journalctl -u cloudstack-management.')
-    install_cmk()
-
-
-def install_cmk():
-    binary = Path('/usr/local/bin/cmk')
-    if binary.exists() and hashlib.sha256(binary.read_bytes()).hexdigest() == CMK_SHA256:
-        return
-    original = STATE / 'originals/usr/local/bin/cmk'
-    if binary.exists() and not original.exists():
-        original.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(binary, original)
-    download('https://github.com/apache/cloudstack-cloudmonkey/releases/download/6.6.0/cmk.linux.x86-64',
-             binary, sha256=CMK_SHA256)
-    binary.chmod(0o755)
 
 
 def verify():
@@ -325,7 +307,6 @@ def verify():
 
 
 def prepare_application():
-    install_cmk()
     if subprocess.run([sys.executable, '-c', 'import ensurepip'], capture_output=True, check=False).returncode:
         run('apt-get', 'update')
         run('apt-get', 'install', '-y', 'python3.12-venv')
@@ -362,7 +343,7 @@ if p.stat().st_mode & 0o077: raise SystemExit('Bootstrap credentials must remain
 k=json.loads(p.read_text())
 c=Cloud(Settings(v['CLOUDSTACK_URL'],v['PUBLIC_ORIGIN']),{n:k[n] for n in ('apikey','secretkey')})
 asyncio.run(c.raw('listCapabilities'))
-print('Existing CloudStack API verified through CloudMonkey; native services were not changed.')
+print('Existing CloudStack API verified; native services were not changed.')
 '''
     if subprocess.run([str(python), '-c', code], cwd=ROOT, check=False).returncode:
         raise RuntimeError('Existing CloudStack API verification failed; check the private endpoint and bootstrap credential validity.')

@@ -130,7 +130,7 @@ def main():
     state = json.loads(STATE.read_text()) if STATE.exists() else {'operation': uuid.uuid4().hex, 'started': time.time()}
     save(state)
     credentials = json.loads(Path('/var/lib/dirigentenstab/setup/cloudstack-admin.json').read_text())
-    platform = Cloud(Settings(credentials['url'], 'https://localhost', cmk='/usr/local/bin/cmk'),
+    platform = Cloud(Settings(credentials['url'], 'https://localhost'),
                      {key: credentials[key] for key in ('apikey', 'secretkey')})
     app, zone = prepare()
     asyncio.run(acceptance(app, zone, platform, state))

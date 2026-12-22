@@ -99,7 +99,7 @@ TOOL_RULES = (
     '(abandon=true only after list APIs prove no usable VM exists).\n'
     'API and VM semantics: Use search_api/describe_api to discover exact CloudStack commands; '
     'discovery absence is not a permission denial (execute_api authorizes natively with this account). '
-    'List-valued CloudMonkey parameters must be comma-separated strings, never JSON arrays. '
+    'List-valued CloudStack parameters must be comma-separated strings, never JSON arrays. '
     'managed=True enrolls SSH (does not strip image-baked secrets or privileges), '
     'runs controller-prepared GPU deployment and lifecycle operations (including stop/release), '
     'and enables private-template createTemplate recovery. '

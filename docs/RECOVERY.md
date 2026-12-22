@@ -87,7 +87,7 @@ Native state is root-private under `/var/lib/dirigentenstab/setup`:
 
 Rerun `sudo ./setup.sh --install` after resolving an interrupted package download or service prerequisite. Completed database initialization is skipped. If a `cloud` database exists without the completion marker, setup **stops**: inspect the native setup result and restore a database backup or validate the completed stage before continuing. Do not drop that database or remove markers merely to force a retry.
 
-Use `sudo ./setup.sh --verify` for native service, KVM and actual API/zone checks. `--verify --existing` tests the configured existing CloudStack API through CloudMonkey without modifying native services. Verification requires the protected setup/bootstrap credentials to remain valid; rotate that installation credential deliberately when revoking it.
+Use `sudo ./setup.sh --verify` for native service, KVM and actual API/zone checks. `--verify --existing` tests the configured existing CloudStack API without modifying native services. Verification requires the protected setup/bootstrap credentials to remain valid; rotate that installation credential deliberately when revoking it.
 
 Useful service checks are `systemctl status cloudstack-management cloudstack-agent mysql libvirtd` and `virsh -c qemu:///system list --all`. Inspect native logs locally as an administrator. Keep API/debug logging disabled: verbose CloudStack request logging can expose credential material. Redact diagnostic exports before sharing them.
 

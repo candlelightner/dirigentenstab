@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
 """Resume-safe private real KVM zone setup; no host SSH or libvirt security changes."""
 import argparse
-import base64
-from datetime import datetime, timedelta, timezone
 import grp
-import hashlib
-import hmac
 import http.cookiejar
 import json
 import ipaddress
@@ -21,7 +17,10 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from native_setup import ADDRESS, BRIDGE, NETWORK, NETWORK_CONFIG, STATE, properties, run, save
+from native_setup import ADDRESS, BRIDGE, NETWORK, NETWORK_CONFIG, ROOT, STATE, properties, run, save
+
+sys.path.insert(0, str(ROOT))
+from dirigentenstab.signing import sign  # noqa: E402 -- standard library only; runs before the package is installed
 
 API = f'http://{ADDRESS}:8080/client/api'
 ZONE, POD, CLUSTER = 'Dirigentenstab', 'Dirigentenstab-private', 'Dirigentenstab-KVM'
@@ -39,13 +38,7 @@ class Cloud:
     def call(self, command, **params):
         params = {'command': command, 'response': 'json', **params}
         if self.credentials:
-            params['apiKey'] = self.credentials['apikey']
-            params['signatureversion'] = '3'
-            params['expires'] = (datetime.now(timezone.utc) + timedelta(minutes=15)).strftime('%Y-%m-%dT%H:%M:%SZ')
-            canonical = '&'.join(f'{key.lower()}={urllib.parse.quote(str(value), safe="-_.~").lower()}'
-                                 for key, value in sorted(params.items(), key=lambda item: item[0].lower()))
-            params['signature'] = base64.b64encode(hmac.new(self.credentials['secretkey'].encode(),
-                                                          canonical.encode(), hashlib.sha1).digest()).decode()
+            params = sign(params, self.credentials)
         elif self.session:
             params['sessionkey'] = self.session
         request = urllib.request.Request(API, data=urllib.parse.urlencode(params).encode())
@@ -57,7 +50,7 @@ class Cloud:
             if exc.code not in {401, 403} and command in {'createNetwork', 'createZone', 'createPod', 'addCluster', 'addImageStore', 'registerTemplate'}:
                 try:
                     detail = next(iter(json.load(exc).values())).get('errortext', detail)
-                    for value in [params.get('apiKey'), params.get('signature')]:
+                    for value in [params.get('apikey'), params.get('signature')]:
                         if value:
                             detail = detail.replace(value, '[redacted]')
                 except (ValueError, StopIteration, AttributeError):
