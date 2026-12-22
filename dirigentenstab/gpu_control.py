@@ -112,13 +112,14 @@ class NativeHost:
                 host = NativeHost(types.parent.name)
                 host.path = types.parent
                 profiles, devices = host.profiles(), host.devices()
+                memory = max(p['memory'] * p['maximum'] for p in profiles.values())
             except (OSError, ValueError, KeyError):
                 continue  # An unreadable GPU must not hide the others.
             card = host.path / 'physfn'  # Virtual functions belong to one physical card.
             address = card.resolve().name if card.exists() else host.parent
             gpu = found.setdefault(address, {'address': address, 'managed': False, 'memory': 0, 'slices': []})
             gpu['managed'] |= host.parent == self.parent
-            gpu['memory'] = max(gpu['memory'], *(p['memory'] * p['maximum'] for p in profiles.values()))
+            gpu['memory'] = max(gpu['memory'], memory)
             gpu['slices'] += [{'uuid': d['uuid'], 'profile': profiles[d['profile']]['name'],
                                'memory': profiles[d['profile']]['memory']}
                               for d in devices.values() if d['profile'] in profiles]

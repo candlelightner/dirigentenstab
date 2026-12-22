@@ -3264,6 +3264,54 @@ async def test_browser_gpu_card_shows_slices_and_closes_a_stuck_operation(browse
 
 
 @pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_open_resources_keep_the_hierarchy_usable(browser_app, width, height):
+    url, state = browser_app
+    now = time.time()
+    (state / 'platform-status.json').write_text(json.dumps({
+        'version': 1, 'updated': now, 'healthy': True, 'hosts': [{'name': 'kvm1', 'status': 'Up', 'since': now - 7200}],
+        'system_vms': [{'type': 'ConsoleProxy', 'state': 'Running'}], 'issues': [f'Issue {i} ' + 'long text ' * 12 for i in range(5)],
+        'capacity': {'cpu_allocated_pct': 90, 'memory_allocated_pct': 43.1, 'local_storage_used_pct': 14.8,
+                     'cpu_threshold_pct': 85, 'memory_threshold_pct': 85}, 'actions': []}))
+    (state / 'gpu-status.json').write_text(json.dumps({
+        'gpus': [{'address': f'0000:{i}1:00.0', 'name': 'Tesla P40', 'managed': i == 0, 'memory': 24576, 'slices': [
+            {'uuid': f'{i}-{j}', 'profile': 'GRID P40-8Q', 'memory': 8192} for j in range(3)]} for i in range(3)],
+        'devices': [], 'profiles': [], 'pools': [], 'operations': [
+            {'id': 'stuck', 'phase': 'preparing', 'updated': now - 35 * 86400, 'command': 'startVirtualMachine',
+             'agent_id': 'research', 'vm_id': None, 'vm_name': None}]}))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height}, has_touch=width < 900,
+                                            is_mobile=width < 900)
+        page = await context.new_page()
+        await login(page, url)
+        await ensure_navigation_open(page)
+        panel = page.locator('.q-expansion-item').first
+        await panel.get_by_text('Resources', exact=True).click()
+        details = panel.get_by_role('region', name='Resource details', exact=True)
+        await playwright.expect(details.get_by_role('group')).to_have_count(3, timeout=15000)
+        await page.wait_for_timeout(400)  # the panel's opening animation
+        await page.screenshot(path=str(state / f'resources-tree-{width}.png'))
+        drawer, box = (await page.locator('.q-drawer').bounding_box()), (await panel.bounding_box())
+        assert box['height'] <= drawer['height'] / 2
+        tree = await page.locator('.q-drawer .q-scrollarea').first.bounding_box()
+        assert tree['height'] >= 88  # at least two rows of the hierarchy
+        assert await details.evaluate('el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth')
+        for name in ('Reconcile', 'Resume'):
+            button = details.get_by_role('button', name=name + ': Start VM (name hidden)', exact=True)
+            await button.scroll_into_view_if_needed()
+            size = await button.bounding_box()
+            assert min(size['width'], size['height']) >= 44 if width < 900 else size['height'] < 32
+        await page.screenshot(path=str(state / f'resources-actions-{width}.png'))
+        await details.get_by_text('Tesla P40 · 21:00.0', exact=True).scroll_into_view_if_needed()
+        await playwright.expect(details.get_by_text('Tesla P40 · 21:00.0', exact=True)).to_be_in_viewport()
+        node = page.locator('.q-tree').get_by_text('Global Admin', exact=True)
+        await playwright.expect(node).to_be_in_viewport()
+        await click_tree_node(page, 'Global Admin')
+        await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Global Admin', exact=True).wait_for()
+        await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
 async def test_browser_quick_switcher_filters_and_navigates_to_agent_and_vm(browser_app, width, height):
     url, state = browser_app
     async with playwright.async_playwright() as p:

@@ -265,6 +265,7 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
             .q-tree__node-header-content{min-width:0;overflow:hidden;white-space:nowrap}
             .q-tree__node-header-content .q-tree__node-label{overflow:hidden;text-overflow:ellipsis}
             button,.q-btn{min-height:44px}
+            @media(pointer:coarse){.gpu-action{min-width:44px!important;min-height:44px!important}}
             .dashboard-mobile{display:none;min-height:44px}
             @media(max-width:900px){.dashboard-header{display:none}.dashboard-mobile{display:flex;align-items:center}}
             .msg-actions{height:18px;color:#78716c;font-size:12px;line-height:18px}

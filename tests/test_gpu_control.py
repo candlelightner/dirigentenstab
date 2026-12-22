@@ -1302,7 +1302,10 @@ def test_host_lists_every_gpu_and_joins_virtual_functions(tmp_path):
     fake_gpu(tmp_path, '0000:07:00.0', {'nvidia-51': ('GRID P40-8Q', 8192, 3, ['a', 'b']), 'nvidia-53': ('GRID P40-24Q', 24576, 1, [])})
     fake_gpu(tmp_path, '0000:81:00.4', {'nvidia-700': ('GRID A40-12Q', 12288, 4, ['c'])}, '0000:81:00.0')
     fake_gpu(tmp_path, '0000:81:00.5', {'nvidia-700': ('GRID A40-12Q', 12288, 4, ['d'])}, '0000:81:00.0')
-    (tmp_path / '0000:99:00.0' / 'mdev_supported_types').mkdir(parents=True)  # exposes nothing: left out
+    # One odd GPU is left out and hides no other: no profiles, or a description without the memory size.
+    (tmp_path / '0000:01:00.0' / 'mdev_supported_types').mkdir(parents=True)
+    fake_gpu(tmp_path, '0000:02:00.0', {'nvidia-1': ('GRID odd', 1, 1, [])})
+    (tmp_path / '0000:02:00.0/mdev_supported_types/nvidia-1/description').write_text('num_heads=4')
     gpus = host.gpus()
     assert [(g['address'], g['managed'], g['memory'], sorted(s['uuid'] for s in g['slices'])) for g in gpus] == [
         ('0000:07:00.0', True, 24576, ['a', 'b']), ('0000:41:00.0', False, 32768, []), ('0000:81:00.0', False, 49152, ['c', 'd'])]

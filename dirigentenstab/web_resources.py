@@ -209,10 +209,10 @@ def build_resources(ctx):
                      + (' Resume runs the saved plan.' if resumable else '')).classes('text-xs break-words w-full')
             with ui.row().classes('gap-1 mt-1'):
                 ui.button('Reconcile', on_click=lambda: ctx.protect(lambda: recover('reconcile', operation))).props(
-                    f'outline no-caps size=sm padding="xs sm" aria-label={json.dumps("Reconcile: " + title, ensure_ascii=False)}')
+                    f'outline no-caps size=sm padding="xs sm" aria-label={json.dumps("Reconcile: " + title, ensure_ascii=False)}').classes('gpu-action')
                 if resumable:
                     ui.button('Resume', on_click=lambda: ctx.protect(lambda: resume(operation, title))).props(
-                        f'outline no-caps size=sm padding="xs sm" aria-label={json.dumps("Resume: " + title, ensure_ascii=False)}')
+                        f'outline no-caps size=sm padding="xs sm" aria-label={json.dumps("Resume: " + title, ensure_ascii=False)}').classes('gpu-action')
 
     async def resume(operation, title):
         with ui.dialog() as dialog, ui.card().classes('w-full max-w-md'):
@@ -254,11 +254,14 @@ def build_resources(ctx):
             render_gpus(await cache.get('gpus', fetch))
 
     with ui.expansion('Resources', value=False).props('dense dense-toggle').classes('w-full').mark('resources_panel') as panel:
-        body = ui.column().classes('w-full gap-1')
-        gpu_box = ui.column().classes('w-full gap-1').mark('gpu_overview')
-        if gpu_control:
-            with gpu_box:
-                ui.label('Loading GPUs…').classes('text-xs text-stone-600')
+        # Scrolls by itself, so that the hierarchy above keeps most of the sidebar however much there is to show.
+        with ui.element('div').classes('w-full overflow-y-auto').style('max-height:35dvh').props(
+                'tabindex=0 role=region aria-label="Resource details"').mark('resources_content'):
+            body = ui.column().classes('w-full gap-1')
+            gpu_box = ui.column().classes('w-full gap-1').mark('gpu_overview')
+            if gpu_control:
+                with gpu_box:
+                    ui.label('Loading GPUs…').classes('text-xs text-stone-600')
 
     async def hidden():
         try:
