@@ -26,6 +26,20 @@ The pristine base contains no NVIDIA components. Registration used Canonical's i
 
 Primary/secondary storage on the host's root filesystem has approximately 58 GiB available at preparation time; the existing archive primary pool has approximately 1.5 TiB available. Check actual free space and CloudStack placement before the later build and clone, allowing room for image copies and package installation. No disk, pool or existing volume was reformatted or moved.
 
+## Pin the kernel and the driver
+
+vGPU branch **16** (host driver 535) is the last NVIDIA branch that supports the Tesla P40, and its maintenance ends in **July 2026**. No newer release will follow a kernel that stops building the module, so keep both the vGPU Manager and the kernel where they work. On Ubuntu 24.04, with the manager installed as `nvidia-vgpu-ubuntu-535`:
+
+```sh
+dkms status    # the nvidia module must be listed as installed for the running kernel (uname -r)
+sudo apt-mark hold nvidia-vgpu-ubuntu-535 linux-generic linux-image-generic linux-headers-generic
+apt-mark showhold
+```
+
+Holding the three kernel meta-packages keeps APT and unattended upgrades from bringing in a newer kernel; use the meta-packages your host actually has (`dpkg -l 'linux-*generic*'`). A newer kernel that is already installed still boots at the next restart, so check that `dkms status` lists the module for it too, or remove it or select the working kernel in GRUB before rebooting. Guests must stay on a driver of the same 16.x branch.
+
+The price is that the host no longer receives kernel security updates on its own. Treat that as a reason to keep this host and its management network private, and lift the holds (`apt-mark unhold`, same names) only as a planned change with a tested way back to the old kernel.
+
 ## Private driver delivery
 
 The matching **535.309.01** guest `.run` installer is staged by an operator in the existing application's private volume. Neither the archive nor any binary payload is committed, included in the container image, sent to a provider, or served over HTTP. No extra host mount or public endpoint is introduced.
