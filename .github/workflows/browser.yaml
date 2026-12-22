@@ -17,9 +17,9 @@ jobs:
   chromium:
     name: chromium
     runs-on: ubuntu-24.04
-    timeout-minutes: 9
+    timeout-minutes: 11
     container:
-      image: ghcr.io/candlelightner/dirigentenstab:test-runner-py3.12-pw1.64.1-b576d8176bc1d7d0@sha256:dab8447633e731e1c50977ed67eace55ed6417df5b351dc0d0060534e377f4f7
+      image: ghcr.io/candlelightner/dirigentenstab:test-runner-py3.12-pw1.64.1-afbd04bc2c9fe745@sha256:fd138d39cab2deb8a655a2224e87be4428f0d1bcf781a9047b185fcfd8bdd1e8
       options: --shm-size=1g
     env:
       HOME: /root
@@ -53,7 +53,7 @@ jobs:
         if: steps.changes.outputs.code == 'true'
       - name: Browser tests
         if: steps.changes.outputs.code == 'true'
-        timeout-minutes: 8
+        timeout-minutes: 10
         run: python scripts/test_runner.py run browser -- python -m pytest -q -m browser tests/test_browser.py -n 4 --timeout=120 --basetemp=browser-results
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && steps.changes.outputs.code == 'true'
@@ -62,4 +62,5 @@ jobs:
           path: |
             browser-results/**/browser-server.log
             browser-results/**/*.png
+            browser-results/**/failure*
           retention-days: 7

@@ -17,6 +17,54 @@ import pytest
 
 playwright = pytest.importorskip('playwright.async_api', reason='Browser job installs Playwright separately')
 pytestmark = pytest.mark.browser
+from browser_evidence import browser_evidence  # noqa: E402, F401  (autouse fixture: artifacts of a failed test)
+
+
+@pytest.fixture(autouse=True)
+def fixture_certificate_accepted(monkeypatch):
+    """The fixture server's certificate is self-signed. ignore_https_errors alone overrides each error by restarting
+    the request, and Chromium gives up after 32 restarts (ERR_TOO_MANY_RETRIES): now and then a stylesheet went
+    missing, the page was laid out wrong and clicks landed nowhere. With this switch the errors never arise."""
+    launch = playwright.BrowserType.launch
+
+    async def launch_accepting(browser_type, *args, **kwargs):
+        if browser_type.name == 'chromium':
+            kwargs['args'] = [*kwargs.get('args', []), '--ignore-certificate-errors']
+        return await launch(browser_type, *args, **kwargs)
+
+    monkeypatch.setattr(playwright.BrowserType, 'launch', launch_accepting)
+
+
+async def test_browser_accepts_the_fixture_certificate_without_retrying(browser_app):
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page()  # no ignore_https_errors: only the launch switch can let this load
+        await page.goto(url + '/login')
+        await page.get_by_role('button', name='Sign in', exact=True).wait_for()
+        await browser.close()
+
+
+@pytest.mark.parametrize('engine', ['chromium', 'firefox'])
+async def test_browser_click_held_across_a_server_update_still_selects(browser_app, engine):
+    # NiceGUI before 3.19 rebuilt every template slot (the tree labels) on each update, so a click that spanned one
+    # was lost. The sidebar status line ("updated N s ago") is updated every few seconds.
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await getattr(p, engine).launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        await login(page, url)
+        await page.get_by_label('Search agents and domains', exact=True).fill('Research Admin')
+        await tree_settled(page)
+        label = page.locator('.q-tree').get_by_text('Research Admin', exact=True)
+        await label.hover()
+        status = page.locator('.q-drawer').get_by_text('CloudStack connected')
+        before = await status.inner_text()
+        await page.mouse.down()
+        await playwright.expect(status).not_to_have_text(before, timeout=15000)  # status is refreshed every 5 s
+        await page.mouse.up()
+        await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
+        await browser.close()
 
 
 def start_fixture(tmp_path):
@@ -918,8 +966,7 @@ async def test_browser_global_admin_separate_entry_and_configuration(browser_app
             if width <= 900:
                 await page.locator('.q-drawer--mobile').wait_for(state='attached')
             search = page.get_by_label('Search agents and domains', exact=True)
-            if not await search.is_visible():
-                await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
+            await open_sidebar(page)
             await search.fill('')
             global_node = page.locator('.q-tree').get_by_text('Global Admin', exact=True)
             # One atomic in-page check: selecting the opening agent re-renders the node headers a moment after
@@ -1163,7 +1210,10 @@ async def test_browser_failed_run_shows_its_reason_with_retry_and_settings(brows
         await alert.get_by_text('rejected authentication').wait_for()
         assert 'raw-provider-body' not in await page.locator('.messages').inner_text()
         assert await page.locator('.messages').evaluate('el => el.scrollWidth <= el.clientWidth')
+        # The retry replaces the card: wait for the old one to go, or "Open settings" is clicked on the dying card.
+        card = await alert.element_handle()
         await alert.get_by_role('button', name='Retry').click()
+        await card.wait_for_element_state('hidden')
         await alert.get_by_text('rejected authentication').wait_for()
         assert await page.locator('.messages .q-message').count() == 1  # the message was not sent again
         await alert.get_by_role('button', name='Open settings').click()
@@ -1529,8 +1579,7 @@ async def test_sidebar_hierarchy_selector_and_vm_terminal_pane(browser_app, widt
         await page.reload()
         await playwright.expect(sidebar_select).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
         await page.get_by_role('button', name='Agent details', exact=True).wait_for()
-        if not await search.is_visible():
-            await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
+        await open_sidebar(page)
         await alias_node.wait_for()
         await playwright.expect(alias_switch).to_have_attribute('aria-checked', 'true')
         await playwright.expect(sidebar_select).to_contain_text('VMs')
@@ -1541,8 +1590,7 @@ async def test_sidebar_hierarchy_selector_and_vm_terminal_pane(browser_app, widt
         await page.reload()
         await playwright.expect(sidebar_select).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
         await page.get_by_role('button', name='Agent details', exact=True).wait_for()
-        if not await search.is_visible():
-            await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
+        await open_sidebar(page)
         await vm_node.wait_for()
         await playwright.expect(alias_switch).to_have_attribute('aria-checked', 'false')
         # Persist Agents alone, then both views, while retaining aliases off.
@@ -1558,8 +1606,7 @@ async def test_sidebar_hierarchy_selector_and_vm_terminal_pane(browser_app, widt
             await page.reload()
             await playwright.expect(sidebar_select).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
             await page.get_by_role('button', name='Agent details', exact=True).wait_for()
-            if not await search.is_visible():
-                await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
+            await open_sidebar(page)
             for label in expected:
                 await playwright.expect(sidebar_select).to_contain_text(label)
             if expected == ('Agents',):
@@ -1702,14 +1749,11 @@ async def test_sidebar_skills_editor_sharing_and_revision_approval(browser_app, 
         context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': 844})
         page = await context.new_page()
         await login(page, url)
-        search = page.get_by_label('Search agents and domains', exact=True)
-        if not await search.is_visible():
-            await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
+        await open_sidebar(page)
         sidebar = page.locator('.q-drawer .sidebar-view-select')
         await playwright.expect(sidebar).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
         async def select_views(expected):
-            if not await search.is_visible():
-                await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
+            await open_sidebar(page)
             current = await page.evaluate(
                 'JSON.parse(localStorage.getItem("dirigentenstab.sidebar.00000000-0000-0000-0000-000000000003"))?.view || ["Agents"]')
             await sidebar.click()
@@ -1756,8 +1800,7 @@ async def test_sidebar_skills_editor_sharing_and_revision_approval(browser_app, 
         await page.reload()
         await playwright.expect(sidebar).not_to_have_class(re.compile(r'.*q-field--disabled.*'))
         assert full_text not in await page.content()
-        if not await search.is_visible():
-            await page.get_by_role('button', name='Open agent hierarchy', exact=True).click()
+        await open_sidebar(page)
         await playwright.expect(sidebar).to_contain_text('Skills')
         await playwright.expect(sidebar).not_to_contain_text('Agents')
         await click_tree_node(page, 'GPU checklist')
@@ -2082,10 +2125,11 @@ async def test_browser_sidebar_tree_geometry_selection_and_overflow(browser_app)
             await ensure_navigation_open(page)
             tree = page.locator('.q-tree')
             for _ in range(100):
-                arrow = tree.locator('.q-tree__arrow:not(.q-tree__arrow--rotate)')
-                if not await arrow.count():
+                # Find and click in one step: the server's echo of the previous expansion can rotate the arrow between a
+                # count and a click. A node mid-animation can cover the arrow's hit point, so click it from the page.
+                if not await tree.evaluate('''el => { const arrow = el.querySelector('.q-tree__arrow:not(.q-tree__arrow--rotate)');
+                        arrow?.click(); return !!arrow; }'''):
                     break
-                await arrow.first.dispatch_event('click')  # a node mid-animation can cover the arrow's hit point
                 await tree_settled(page)
             # Icon x of every header, grouped by sibling list, with its parent's icon x.
             groups = await tree.evaluate('''el => {
@@ -3122,6 +3166,7 @@ async def test_browser_quick_switcher_toggles_ignores_modal_leaves_vm_and_sideba
         await playwright.expect(page.locator('.q-dialog .q-item--active')).to_contain_text('Research Worker (research-vm)')
         await page.keyboard.press('Enter')
         await page.locator('.terminal-pane').wait_for()
+        await search.wait_for(state='hidden')  # still fading out: the next fill would type into the closing dialog
         # Desktop pinned sidebar stays open when opening VM and when clicking a domain; domain reopens on second click.
         await playwright.expect(page.get_by_label('Search agents and domains', exact=True)).to_be_visible()
         await page.keyboard.press('Control+k')
@@ -3144,6 +3189,16 @@ async def test_browser_quick_switcher_toggles_ignores_modal_leaves_vm_and_sideba
         await domain_node.click()
         await page.get_by_role('dialog').get_by_label('Agent name', exact=True).wait_for()
         assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        # A dialog that is still fading out must not swallow Ctrl+K: press it the moment the dialog starts closing.
+        await page.evaluate("""() => new MutationObserver((_, observer) => {
+                if (document.querySelector('.q-dialog--modal')) return;
+                observer.disconnect();
+                window.pressedWhileClosing = !!document.querySelector('.q-dialog');
+                document.body.dispatchEvent(new KeyboardEvent('keydown', {key: 'k', ctrlKey: true, bubbles: true}));
+            }).observe(document.body, {subtree: true, childList: true, attributes: true, attributeFilter: ['class']})""")
+        await page.get_by_role('dialog').get_by_role('button', name='Close', exact=True).click()
+        await playwright.expect(search).to_be_focused()
+        assert await page.evaluate('window.pressedWhileClosing')
         await browser.close()
 
 

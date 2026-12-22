@@ -3,10 +3,11 @@ from nicegui import ui
 from .web_sidebar import agent_label
 
 # Ctrl/Cmd+K clicks the header button, except while the xterm terminal or another modal dialog is open.
+# Only .q-dialog--modal counts: a closing dialog stays in the DOM (without its card) while it fades out.
 SWITCHER_JS = """<script>
     document.addEventListener('keydown', e => {
         if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'k' && !e.target.closest?.('.xterm')) {
-            if ([...document.querySelectorAll('.q-dialog')].some(d => !d.querySelector('.quick-switcher-card'))) return;
+            if ([...document.querySelectorAll('.q-dialog--modal')].some(d => !d.querySelector('.quick-switcher-card'))) return;
             e.preventDefault(); document.querySelector('.quick-switcher-button')?.click();
         }
     });
