@@ -12,6 +12,26 @@ import socket
 
 from native_setup import ROOT, STATE, save, run
 
+LIB = Path('/usr/local/libexec/dirigentenstab-gpu')
+
+
+def install_code():
+    """Root runs only its own copy: never code or packages from the checkout, which its owner can rewrite."""
+    LIB.mkdir(parents=True, exist_ok=True)
+    LIB.chmod(0o755)
+    if not (LIB / 'venv/bin/pip').exists():
+        run('/usr/bin/python3', '-m', 'venv', str(LIB / 'venv'))
+    run(str(LIB / 'venv/bin/pip'), 'install', '-r', str(ROOT / 'requirements.lock'))
+    new = LIB / 'app.new'
+    shutil.rmtree(new, ignore_errors=True)
+    shutil.copytree(ROOT / 'dirigentenstab', new / 'dirigentenstab', ignore=shutil.ignore_patterns('__pycache__'))
+    for name in ('gpu_helper.py', 'admin.py'):
+        shutil.copyfile(ROOT / 'scripts' / name, new / name)
+    for path in (new, *new.rglob('*')):
+        path.chmod(0o755 if path.is_dir() else 0o644)
+    shutil.rmtree(LIB / 'app', ignore_errors=True)
+    new.rename(LIB / 'app')
+
 
 def install(parent, host_id):
     if os.geteuid() != 0:
@@ -28,7 +48,8 @@ def install(parent, host_id):
         backend_group = grp.getgrgid(10001).gr_name
     os.umask(0o077)
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    save(STATE / 'gpu-controller.json', json.dumps({'parent': parent, 'host_id': host_id}), 0o600)
+    install_code()
+    save(STATE / 'gpu-controller.json', json.dumps({'parent': parent, 'host_id': host_id, 'root': str(ROOT)}), 0o600)
     save('/etc/systemd/system/dirigentenstab-gpu.socket', f'''[Unit]
 Description=Private Dirigentenstab GPU backend socket
 
@@ -49,8 +70,8 @@ Requires=dirigentenstab-gpu.socket
 After=cloudstack-management.service cloudstack-agent.service
 
 [Service]
-ExecStart={ROOT}/.venv/bin/python {ROOT}/scripts/gpu_helper.py
-WorkingDirectory={ROOT}
+ExecStart={LIB}/venv/bin/python {LIB}/app/gpu_helper.py
+WorkingDirectory={LIB}/app
 User=root
 UMask=0077
 NoNewPrivileges=true

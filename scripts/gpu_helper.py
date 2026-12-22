@@ -58,7 +58,7 @@ async def main():
     if os.geteuid() != 0 or int(os.getenv('LISTEN_FDS', '0')) != 1:
         raise SystemExit('Start through dirigentenstab-gpu.socket as the platform administrator')
     config = json.loads(await asyncio.to_thread(Path('/var/lib/dirigentenstab/setup/gpu-controller.json').read_text))
-    app = service()
+    app = service(config.get('root'))  # The checkout holds .env and the master key, never code run here.
     credentials = json.loads(await asyncio.to_thread(Path('/var/lib/dirigentenstab/setup/cloudstack-admin.json').read_text))
     cloud = app.client({k: credentials[k] for k in ('apikey', 'secretkey')})
     controller = Controller(app, cloud, Journal('/var/lib/dirigentenstab/gpu-control.db'),
