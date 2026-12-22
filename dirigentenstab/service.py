@@ -24,7 +24,7 @@ from .diagnostics import OperationError
 from .hierarchy import validate_child
 from . import shell_image
 from .shell_tunnel import SHELL_TUNNEL_PORT, ShellTunnel
-from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, check_vm_policy, gpu_count
+from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, check_host_memory, check_vm_policy, gpu_count
 from .auth import NATIVE_POLL_SECONDS
 from .gpu import FLAGS, GPU_COMMANDS, GPU_CONTEXT, effective_policy, helper_call, policy_gain, validate_policy
 from .gpu_control import Controller
@@ -144,6 +144,7 @@ class Service:
         self._visible_domains = {}
         self._escalation_lists = {}
         self.gpu_local = False
+        self.memory_admitted = []  # (time, MB) of VM operations admitted by check_host_memory
         self.gpu_deployment_id = None
         for row in store.all('SELECT credentials FROM agents UNION ALL SELECT credentials FROM legacy_agent_credentials'):
             self._remember(store.open(row['credentials']))
@@ -722,6 +723,8 @@ class Service:
         agent = await self.agent(agent_id)
         cloud = await self.cloud_client(agent)
         try:
+            if not self.gpu_local:  # the GPU helper only dispatches what the hub has already checked
+                await check_host_memory(self, lambda name, args: cloud.raw(name, args), command, params)
             gpu_request = None
             if managed and command not in GPU_COMMANDS | {'createTemplate'}:
                 raise ValueError('Managed enrollment supports VM deployment, private template creation and GPU lifecycle operations')
@@ -1695,6 +1698,7 @@ class Service:
             if not metadata:
                 raise PermissionError('Requested native API is unavailable to the approving administrator')
             validate(metadata, params)
+            await check_host_memory(self, lambda name, args: self.human_call(current, name, args), command, params)
         status = 'applying' if approve else 'deferred'
         changed = self.store.execute("UPDATE escalation_requests SET status=?,updated=? WHERE id=? AND status='pending'",
                                      (status, time.time(), request_id))

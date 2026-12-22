@@ -1,5 +1,6 @@
 import time
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -105,6 +106,25 @@ async def test_owner_approval_executes_exact_request_once_without_domain_rewrite
     assert [values for name, values in e.calls if name == command] == [params]
     assert (await e.service.decide_escalation(e.owner, row['id'], True))['result']['id'] == 'created-id'
     assert [values for name, values in e.calls if name == command] == [params]
+
+
+async def test_approval_is_refused_while_the_host_lacks_memory(environment, tmp_path):
+    e = environment
+    status = tmp_path / 'status.json'
+    status.write_text(json.dumps({'updated': time.time(), 'resources': {
+        'memory': {'available_mb': 100, 'min_available_mb': 2048}, 'only_local_host': True, 'local_host_ids': []}}))
+    e.service.settings.platform_status = str(status)
+    row = await request(e, {'name': 'vm'}, 'deployVirtualMachine')
+
+    async def raw(identity, command, params, human_call=e.service.human_call):
+        return {'success': True} if command == 'deployVirtualMachine' else await human_call(identity, command, params)
+
+    e.service.human_call = raw
+    with pytest.raises(PermissionError, match='Host memory is low'):
+        await e.service.decide_escalation(e.owner, row['id'], True)
+    assert e.store.one('SELECT status FROM escalation_requests')['status'] == 'pending'
+    status.unlink()  # a missing status never blocks
+    assert (await e.service.decide_escalation(e.owner, row['id'], True))['status'] == 'approved'
 
 
 async def test_dismissal_never_executes_native_request_or_starts_model(environment):

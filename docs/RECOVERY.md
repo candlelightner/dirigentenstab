@@ -165,9 +165,21 @@ A safe cutover must inventory each workload's root disk **and every attached cus
 - **Java runtime**: `cloudstack-agent` and `cloudstack-management` are stale when their running JVM maps deleted files under `/usr/lib/jvm/` (unattended-upgrades replaced the JDK under it). A stale JVM cannot spawn processes (`Failed to exec spawn helper`), so e.g. the virtual router DHCP apply fails and CloudStack reports it as insufficient capacity. Healthy is false.
 - **Capacity**: allocated CPU and memory and local-storage use from `op_host_capacity` (capacity types 0 memory, 1 CPU, 9 local storage; allocated is used plus reserved over total, summed per cluster, worst cluster reported) against `cluster.cpu.allocated.capacity.disablethreshold` and `cluster.memory.allocated.capacity.disablethreshold` from `configuration`. `op_host_capacity.total_capacity` is the raw total, so CPU and memory totals are multiplied by the cluster's `cpuOvercommitRatio` / `memoryOvercommitRatio` from `cluster_details` (default 1.0), as CloudStack's allocator does. Per-cluster threshold overrides in `cluster_details` are not consulted, and local storage is `null` when no local pool reports capacity.
 
+- **Host resources**: `MemAvailable` and swap from `/proc/meminfo`, and free space of the VM storage (`local.storage.path` from `agent.properties`, else `/var/lib/libvirt/images`), database (`/var/lib/mysql`) and Docker (`data-root`, else `/var/lib/docker`) file systems; folders on one file system are reported together.
+
+**Low resources** are only reported, never acted on: the watchdog kills, stops and frees nothing. A value past its limit is listed first in `issues`, sets `healthy` to false (so the owner banner and `doctor` show it), and for memory makes the hub refuse new VM deployments, starts and scale-ups that would not fit.
+
+| Limit | Default | Override in `.env` |
+| --- | --- | --- |
+| Available memory to keep | a tenth of the host, at least 2 GB (a quarter below 8 GB of RAM), at most 8 GB | `HOST_MIN_AVAILABLE_MEMORY_MB` |
+| Swap in use (warning only) | 75% | `HOST_MAX_SWAP_USED_PCT` |
+| Free disk space (warning only) | a tenth of the file system, at most 20 GB | `HOST_MIN_FREE_DISK_GB` |
+
+After changing a limit, run the installer below again; it takes effect at the next run of the timer. When a refusal is wrong for your host, lower `HOST_MIN_AVAILABLE_MEMORY_MB` (0 disables the reserve, not the check that the VM fits). Stop and delete are never refused.
+
 **What it fixes.** Only when the host it runs on has not been `Up` for 3 minutes (matched by name or by the management address; another host being down is reported, never repaired from here): if `/etc/cloudstack/agent/agent.properties` `host=` does not start with the management address (`CLOUDSTACK_GATEWAY`), it saves `agent.properties.bak-<UTC timestamp>` and sets `host=<address>@static` (an unattended-upgrade once left `10.0.0.203`, which the agent certificate does not cover); then it restarts `cloudstack-agent`, at most once per 15 minutes. Separately, a service whose JVM runs deleted Java files (see above) is restarted (`restart-stale-jvm`, `cloudstack-agent` or `cloudstack-management`, per unit at most once per 15 minutes), but only while no CloudStack async job created in the last 30 minutes is in progress; the issue text then says `restart deferred: N CloudStack jobs running`. It never restarts `nfs-server` and never touches VMs, volumes or the database. An unreachable API or non-running system VMs are reported only. Actions go to the journal (`journalctl -u dirigentenstab-platform-watchdog`) and to `actions`.
 
-**Install** (root; restarts no CloudStack service): `sudo python3 scripts/install_platform_watchdog.py`. Re-running is safe. Preview without changing anything: `sudo python3 scripts/platform_watchdog.py --dry-run`.
+**Install** (root; restarts no CloudStack service): `setup.sh --install` does it, as does `setup.sh --existing` on a host that `--install` set up; on any other KVM host run `sudo python3 scripts/install_platform_watchdog.py`. `dirigentenstab update` keeps an installed watchdog current. Re-running is safe. Preview without changing anything: `sudo python3 scripts/platform_watchdog.py --dry-run`.
 
 **Read status.** `/var/lib/dirigentenstab/platform/status.json` (0644, no secrets, replaced atomically; `state.json` beside it is root-only):
 
@@ -179,10 +191,15 @@ A safe cutover must inventory each workload's root disk **and every attached cus
  "capacity": {"cpu_allocated_pct": 87.0, "memory_allocated_pct": 40.0, "local_storage_used_pct": null,
               "cpu_threshold_pct": 85.0, "memory_threshold_pct": 85.0},
  "issues": ["Host kvm-host Disconnected since 06:39"],
+ "resources": {"memory": {"available_mb": 13253, "total_mb": 31941, "min_available_mb": 3194},
+               "swap": {"used_mb": 0, "total_mb": 8191, "max_used_pct": 75},
+               "disks": [{"name": "VM storage, database, Docker", "free_mb": 54575, "total_mb": 478562,
+                          "min_free_mb": 20480}],
+               "local_host_ids": ["<CloudStack host id>"], "only_local_host": true},
  "actions": [{"at": 1767225180.0, "action": "restart-cloudstack-agent", "result": "restarted"}]}
 ```
 
-`secondary_nfs` is `{"nfsd_threads": <configured>, "blocked": <nfsd threads in D state>, "stuck": <bool>}`. `healthy` is false whenever `issues` names a host, API, system-VM, stale-JVM or stuck-NFS problem; capacity issues alone do not flip it. `since` is when the watchdog first saw that host status. A stale `updated` (older than a few minutes) means the watchdog itself is not running. If the database cannot be read, `issues` says so and no remediation is attempted.
+`secondary_nfs` is `{"nfsd_threads": <configured>, "blocked": <nfsd threads in D state>, "stuck": <bool>}`. `healthy` is false whenever `issues` names a host, API, system-VM, stale-JVM, stuck-NFS or low-resource problem; capacity issues alone do not flip it. `since` is when the watchdog first saw that host status. A stale `updated` (older than a few minutes) means the watchdog itself is not running. If the database cannot be read, `issues` says so and no remediation is attempted.
 
 ## Template or snapshot copy hangs on secondary storage
 

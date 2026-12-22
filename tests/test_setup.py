@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import textwrap
+from types import SimpleNamespace
 
 import pytest
 
@@ -411,3 +412,61 @@ def test_zone_sets_host_to_agent_certificate_address_and_restarts_only_on_change
         assert values['host'] == zs.ADDRESS
         assert len(restarts) == expected
     assert calls == ['system.vm.use.local.storage', 'host', 'system.vm.use.local.storage']
+
+
+@pytest.mark.parametrize('mode,native_host,installed', [('--install', False, True), ('--existing', True, True),
+                                                       ('--existing', False, False)])
+def test_setup_installs_the_watchdog_before_the_app_starts(tmp_path, monkeypatch, capsys, mode, native_host, installed):
+    calls = []
+    monkeypatch.setattr(native, 'STATE', tmp_path)
+    if native_host:
+        (tmp_path / 'services.done').touch()
+    monkeypatch.setattr(sys, 'argv', ['native_setup.py', mode])
+    # Only the script's own view of the system: the real umask stays.
+    monkeypatch.setattr(native, 'os', SimpleNamespace(geteuid=lambda: 0, umask=lambda mask: 0))
+    for name in ('preflight', 'verify', 'prepare_application', 'guest_ssh', 'gpu_control'):
+        monkeypatch.setattr(native, name, lambda name=name: calls.append(name))
+    monkeypatch.setattr(native, 'step', lambda name, action: None)
+
+    def process(command, **options):
+        calls.append(Path(command[1]).name)
+        return subprocess.CompletedProcess(command, 0)
+    monkeypatch.setattr(native.subprocess, 'run', process)
+    native.main()
+    assert ('install_platform_watchdog.py' in calls) is installed
+    if installed:
+        assert calls.index('install_platform_watchdog.py') < calls.index('prepare_application')
+    else:
+        assert 'sudo python3 scripts/install_platform_watchdog.py' in capsys.readouterr().out
+
+
+def test_setup_stops_when_the_watchdog_cannot_be_installed(monkeypatch):
+    monkeypatch.setattr(native.subprocess, 'run', lambda command, **options: subprocess.CompletedProcess(command, 1))
+    with pytest.raises(RuntimeError, match='watchdog'):
+        native.platform_watchdog()
+
+
+def test_watchdog_installer_writes_unit_and_timer_once(tmp_path, monkeypatch):
+    import install_platform_watchdog as installer
+    import native_setup
+    real_save, commands = native_setup.save, []
+    monkeypatch.setattr(native_setup, 'STATE', tmp_path)
+    monkeypatch.setattr(installer, 'STATE', tmp_path)
+    # Only the installer's own view of the system: it must not create anything under /var/lib.
+    monkeypatch.setattr(installer, 'os', SimpleNamespace(geteuid=lambda: 0, umask=lambda mask: 0,
+                                                         makedirs=lambda *a, **k: None, chmod=lambda *a: None))
+
+    def redirect(path, text, mode=None):
+        real_save(tmp_path / str(path).lstrip('/'), text, mode)
+
+    monkeypatch.setattr(installer, 'save', redirect)
+    monkeypatch.setattr(native_setup, 'save', redirect)  # used by install_network_config
+    monkeypatch.setattr(installer, 'run', lambda *args: commands.append(args))
+    installer.install()
+    written = (tmp_path / 'changed-files').read_text()
+    for name in ('platform-watchdog.service', 'platform-watchdog.timer', 'platform-watchdog.py',
+                 'dirigentenstab-network.env'):
+        assert name in written
+    installer.install()
+    assert (tmp_path / 'changed-files').read_text() == written
+    assert ('systemctl', 'enable', '--now', 'dirigentenstab-platform-watchdog.timer') in commands

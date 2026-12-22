@@ -1,9 +1,19 @@
-"""GPU preflight checks; CloudStack retains atomic quota accounting and permissions."""
+"""GPU and host memory preflight checks; CloudStack retains atomic quota accounting and permissions."""
+import logging
+import time
+
+from .cloud import CloudError
+
+logger = logging.getLogger(__name__)
 
 APP_ROOT_AGENT = '00000000000000000000000000000001'
 GLOBAL_ADMIN_AGENT = '00000000000000000000000000000002'
 VM_POLICY_COMMANDS = frozenset({'deployVirtualMachine', 'startVirtualMachine', 'rebootVirtualMachine', 'scaleVirtualMachine',
                                 'restoreVirtualMachine', 'recoverVirtualMachine', 'changeServiceForVirtualMachine'})
+# Commands that can occupy more host memory. Reboot and restoreVirtualMachine keep a VM's power state,
+# recoverVirtualMachine leaves it stopped, and an offering change needs a stopped VM.
+DEPLOY_COMMANDS = frozenset({'deployVirtualMachine', 'deployVnfAppliance', 'createVMFromBackup'})
+HOST_MEMORY_COMMANDS = DEPLOY_COMMANDS | {'startVirtualMachine', 'scaleVirtualMachine', 'revertToVMSnapshot'}
 
 
 def gpu_count(offering):
@@ -128,3 +138,79 @@ async def check_vm_policy(service, agent, params, *, command='deployVirtualMachi
         if limit == 0 or limit >= 0 and used + delta > limit:
             raise PermissionError(f"GPU quota exceeded in ancestor domain {domain['id']}: "
                                   f'limit={limit}, used={used}, additional={delta}')
+
+
+async def _memory_needed(call, command, params):
+    """(VM or None, additional host memory in MB; 0 for none, None when unknown)."""
+    vm = None
+
+    async def find(api, key, field, object_id):
+        return _one(await call(api, {key: object_id, 'listall': True}), field, object_id) if object_id else None
+
+    try:
+        if command in DEPLOY_COMMANDS:
+            if str(params.get('startvm', True)).lower() == 'false':
+                return None, 0
+        elif command == 'revertToVMSnapshot':
+            snapshot = await find('listVMSnapshot', 'vmsnapshotid', 'vmSnapshot', params.get('vmsnapshotid'))
+            if snapshot and snapshot.get('type') == 'Disk':
+                return None, 0
+            vm = await find('listVirtualMachines', 'id', 'virtualmachine', (snapshot or {}).get('virtualmachineid'))
+        else:
+            vm = await find('listVirtualMachines', 'id', 'virtualmachine', params.get('id'))
+        if command in {'startVirtualMachine', 'revertToVMSnapshot'}:
+            if vm and vm.get('state') in {'Running', 'Starting'}:
+                return vm, 0
+            return vm, int(vm['memory']) if vm and vm.get('memory') else None
+        if command == 'scaleVirtualMachine' and vm and vm.get('state') != 'Running':
+            return vm, 0
+        # A custom offering takes the size from the request.
+        memory = next((value for key, value in params.items()
+                       if key.startswith('details[') and key.endswith('.memory')), None)
+        if memory is None and (offering_id := params.get('serviceofferingid')):
+            offering = _one(await call('listServiceOfferings', {'id': offering_id}), 'serviceoffering', offering_id)
+            memory = (offering or {}).get('memory')
+        if memory is None:
+            return vm, None
+        if command == 'scaleVirtualMachine':
+            return vm, max(0, int(memory) - int(vm['memory'])) if vm and vm.get('memory') else None
+        return vm, int(memory)
+    except (CloudError, ValueError, TypeError):
+        return vm, None
+
+
+async def check_host_memory(service, call, command, params):
+    """Refuse, before anything is sent, a VM operation for which this host lacks memory.
+
+    `call` reads CloudStack as the caller. A missing or old watchdog status never blocks: it only warns.
+    """
+    if command not in HOST_MEMORY_COMMANDS or not isinstance(params, dict):
+        return
+    status = service.platform_status()
+    try:
+        if status['stale']:
+            raise ValueError
+        resources = status['resources']
+        available = int(resources['memory']['available_mb'])
+        minimum = int(resources['memory']['min_available_mb'])
+        local_ids, only_local = list(resources['local_host_ids']), resources['only_local_host'] is True
+        updated = float(status['updated'])
+    except (KeyError, TypeError, ValueError):
+        logger.warning('Host memory not checked for %s: the platform watchdog status is missing or old', command)
+        return
+    vm, needed = await _memory_needed(call, command, params)
+    target = params.get('hostid') or (vm or {}).get('hostid')
+    # With several hosts the local values say nothing about where the others would put the VM.
+    if needed == 0 or not (target in local_ids if target else only_local):
+        return
+    # Operations admitted since the watchdog measured are not in its value yet.
+    admitted = [(at, size) for at, size in service.memory_admitted if at >= updated]
+    pending = sum(size for _, size in admitted)
+    if available - pending - (needed or 0) < minimum:
+        raise PermissionError(
+            f'Host memory is low: {available / 1024:.1f} GB available'
+            + (f', {pending / 1024:.1f} GB of it taken by operations just started' if pending else '')
+            + (f', this VM needs {needed / 1024:.1f} GB more' if needed else '')
+            + f', and the limit is to keep {minimum / 1024:.1f} GB available. Nothing was sent to CloudStack. '
+              'Stop or delete a VM or choose a smaller offering, then retry.')
+    service.memory_admitted = [*admitted, (time.time(), needed or 0)]
