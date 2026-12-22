@@ -27,6 +27,11 @@ def service(root=None):
                             guest_assets=volume['Mountpoint'] + '/guest-assets'))
 
 
+COMMANDS = ['provision-global-admin', 'status', 'recover-deployments', 'resolve-rejection', 'rotate', 'revoke',
+            'repair-provisioning', 'repair-execution', 'recover-templates', 'approve-template', 'adopt-key',
+            'migrate-key', 'migrate-keys']
+
+
 async def perform(options, app, login=None):
     if options.command == 'status':
         print(json.dumps({'provisioning': app.store.all('SELECT id,parent_id,name,phase,error FROM provisioning'),
@@ -63,7 +68,7 @@ async def perform(options, app, login=None):
         print('Confirmed rejected deployment marked rejected. No VM was created or deleted.')
         return
     auth = Auth(app)
-    token, _ = await auth.login(login['username'], login['password'], login.get('domain', '/'), 'local-admin')
+    token, _ = await auth.login(login['username'], login['password'], login.get('domain', '/'))
     try:
         identity = await auth.identity(token)
         if options.command == 'provision-global-admin':
@@ -115,10 +120,7 @@ async def perform(options, app, login=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['provision-global-admin', 'status', 'recover-deployments', 'resolve-rejection',
-                                            'rotate', 'revoke', 'repair-provisioning', 'repair-execution',
-                                            'recover-templates', 'approve-template', 'adopt-key',
-                                            'migrate-key', 'migrate-keys'])
+    parser.add_argument('command', choices=COMMANDS)
     parser.add_argument('identifier', nargs='?')
     parser.add_argument('--login-file')
     parser.add_argument('--deployment-id')

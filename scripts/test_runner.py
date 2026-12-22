@@ -15,6 +15,7 @@ from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 
 IMAGE_NAME = 'ghcr.io/candlelightner/dirigentenstab'
+LOCKS = ('requirements.lock', 'requirements-test.lock')
 
 
 def find_root(path: Path | None = None) -> Path:
@@ -59,7 +60,7 @@ def compute_manifest(root: Path) -> dict[str, str]:
     if not pw_version:
         raise ValueError('Could not find playwright==<version> in optional-dependencies.browser')
 
-    req_lines = [line.strip() for line in (root / 'requirements.lock').read_text(encoding='utf-8').splitlines()]
+    req_lines = [line.strip() for name in LOCKS for line in (root / name).read_text(encoding='utf-8').splitlines()]
     normalized_reqs = '\n'.join(line for line in req_lines if line and not line.startswith('#')) + '\n'
     requirements_sha256 = hashlib.sha256(normalized_reqs.encode('utf-8')).hexdigest()
 
@@ -100,14 +101,6 @@ def compute_manifest(root: Path) -> dict[str, str]:
         'runner_script_sha256': runner_script_sha256,
         'tag': tag,
     }
-
-
-def extras_requirements(root: Path, dest: Path) -> None:
-    data = tomllib.loads((root / 'pyproject.toml').read_text(encoding='utf-8'))
-    optional = data.get('project', {}).get('optional-dependencies', {})
-    lines = list(optional.get('test', [])) + list(optional.get('browser', []))
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
 def write_manifest(root: Path, dest: Path) -> None:
@@ -154,9 +147,10 @@ def validate(root: Path, manifest_path: Path, check_workflows: bool | None) -> N
     if sys.version_info[:2] != expected_py:
         raise RuntimeError(f'Python version {sys.version_info[:2]} does not match expected {expected_py}')
 
-    for line in (root / 'requirements.lock').read_text(encoding='utf-8').splitlines():
-        line = line.strip()
-        if not line or line.startswith('#'):
+    lock_lines = [line for name in LOCKS for line in (root / name).read_text(encoding='utf-8').splitlines()]
+    for line in lock_lines:
+        line = line.strip().rstrip('\\').strip()
+        if not line or line.startswith(('#', '--hash=')):
             continue
         pkg_name, _, expected_ver = line.partition('==')
         pkg_name = pkg_name.strip()
@@ -283,11 +277,6 @@ def main() -> None:
     )
     wm_parser.add_argument('dest', type=Path, help='Destination path for manifest.json')
 
-    er_parser = subparsers.add_parser(
-        'extras-requirements', parents=[sub_root_parser], help='Write test/browser requirements to file'
-    )
-    er_parser.add_argument('dest', type=Path, help='Destination path for extras.txt')
-
     def add_validation_args(p: argparse.ArgumentParser) -> None:
         p.add_argument(
             '--manifest-path',
@@ -341,8 +330,6 @@ def main() -> None:
         github_output(root)
     elif args.subcommand == 'write-manifest':
         write_manifest(root, args.dest)
-    elif args.subcommand == 'extras-requirements':
-        extras_requirements(root, args.dest)
     elif args.subcommand == 'validate':
         validate(root, args.manifest_path, args.check_workflows)
     elif args.subcommand == 'prepare':

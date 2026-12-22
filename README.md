@@ -93,8 +93,8 @@ Moving from Agentor: the operator-only [workspace migration](docs/MIGRATION.md) 
 
 ```sh
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.lock
-.venv/bin/pip install --no-deps -e .
+.venv/bin/pip install --require-hashes -r requirements.lock -r requirements-test.lock
+.venv/bin/pip install --no-deps --no-build-isolation -e .
 .venv/bin/ruff check .
 .venv/bin/pytest -q -m 'not browser and not live'
 ```

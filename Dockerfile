@@ -7,10 +7,12 @@ RUN curl -fsSL https://github.com/apache/cloudstack-cloudmonkey/releases/downloa
     && chmod 755 /cmk
 RUN curl -fsSL https://raw.githubusercontent.com/apache/cloudstack-cloudmonkey/efbb8959ecfec135ccc62ff5d113b7e027a26d05/LICENSE -o /cloudmonkey-LICENSE
 COPY requirements.lock ./
-RUN python -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -r requirements.lock
+RUN python -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir --require-hashes -r requirements.lock
 COPY pyproject.toml ./
 COPY dirigentenstab ./dirigentenstab
-RUN /opt/venv/bin/pip install --no-cache-dir --no-deps .
+# Build with the locked setuptools (no unpinned isolated build environment); the runtime does not need it.
+RUN /opt/venv/bin/pip install --no-cache-dir --no-deps --no-build-isolation . \
+    && /opt/venv/bin/pip uninstall -y setuptools
 
 FROM python:3.12-slim-bookworm@sha256:6a0e06f5ba0b373d051aabd3fffb9b873f27f9a2a3a14bcbe37dee6f0e3bbc70
 LABEL org.opencontainers.image.source="https://github.com/candlelightner/dirigentenstab" \

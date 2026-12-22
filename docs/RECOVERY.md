@@ -10,6 +10,17 @@ Restore the complete volume, restore the **matching** master-key secret, retain 
 
 Before an application upgrade, make a consistent backup. Migrations run transactionally from numbered SQL files. When reverting an image whose schema expectations differ, restore its matching database snapshot rather than attempting an improvised reverse migration.
 
+Before applying any pending migration to an existing database, the application copies it through SQLite's backup interface to `dirigentenstab.db.backup-<UTC time>-v<old schema version>` next to the database (mode 0600). If the copy fails, for example because the disk is full, nothing is migrated and the application does not start. The newest copy per schema version is kept, for at most three versions. These copies live in the same volume and are encrypted with the same master key: they are a way back from an upgrade, not a replacement for independent backups. A release also refuses to open a database with a newer schema than it knows (releases up to 0.1.42 do not check).
+
+### Rolling back an upgrade
+
+Restoring the copy discards everything written after the upgrade.
+
+1. `docker compose stop app`. If the GPU helper is installed, also run `sudo systemctl stop dirigentenstab-gpu.service` (leave its socket running), and after the rollback re-run its installer from the checkout of the previous release.
+2. In the volume directory (`docker volume inspect -f '{{.Mountpoint}}' dirigentenstab_data`, as root), move `dirigentenstab.db`, and `dirigentenstab.db-wal` and `dirigentenstab.db-shm` if present, into a protected folder outside the volume. A leftover WAL file must never be combined with a restored database.
+3. Copy the backup made by that upgrade (the `-v<n>` suffix is the old schema version) to `dirigentenstab.db`, owned by 10001:10001 with mode 0600: `install -o 10001 -g 10001 -m 600 dirigentenstab.db.backup-<UTC>-v<n> dirigentenstab.db`
+4. Set `IMAGE` in `.env` back to the previous release, then `docker compose up -d app`.
+
 ## Interrupted conversations
 
 Accepted work runs independently of the browser and human session. After an application restart, the runtime resumes the latest active execution in each conversation under its agent’s own credentials. Explicit owner stops and agent pauses are preserved. Full transcripts, known tool outcomes and uncertain action details remain encrypted in SQLite.
@@ -115,12 +126,12 @@ A safe cutover must inventory each workload's root disk **and every attached cus
 
 ```json
 {"version": 1, "updated": 1767225600.0, "healthy": false,
- "hosts": [{"name": "homeserver", "status": "Disconnected", "resource_state": "Enabled", "since": 1767225000.0}],
+ "hosts": [{"name": "kvm-host", "status": "Disconnected", "resource_state": "Enabled", "since": 1767225000.0}],
  "management_api": {"reachable": true},
  "system_vms": [{"name": "s-1-VM", "type": "SecondaryStorageVm", "state": "Running"}],
  "capacity": {"cpu_allocated_pct": 87.0, "memory_allocated_pct": 40.0, "local_storage_used_pct": null,
               "cpu_threshold_pct": 85.0, "memory_threshold_pct": 85.0},
- "issues": ["Host homeserver Disconnected since 06:39"],
+ "issues": ["Host kvm-host Disconnected since 06:39"],
  "actions": [{"at": 1767225180.0, "action": "restart-cloudstack-agent", "result": "restarted"}]}
 ```
 

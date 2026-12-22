@@ -19,12 +19,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 9
     container:
-      image: ghcr.io/candlelightner/dirigentenstab:test-runner-py3.12-pw1.64.1-027d0634fd9b8aa8@sha256:07b8dd13c915960c17c5f5919919b05a575f1a2b298f2243a60d8e1d1f6c2bf3
+      image: ghcr.io/candlelightner/dirigentenstab:test-runner-py3.12-pw1.64.1-b576d8176bc1d7d0@sha256:dab8447633e731e1c50977ed67eace55ed6417df5b351dc0d0060534e377f4f7
       options: --shm-size=1g
     env:
       HOME: /root
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - name: Detect docs-only change
@@ -55,7 +55,7 @@ jobs:
         if: steps.changes.outputs.code == 'true'
         timeout-minutes: 8
         run: python scripts/test_runner.py run browser -- python -m pytest -q -m browser tests/test_browser.py -n 4 --timeout=120 --basetemp=browser-results
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && steps.changes.outputs.code == 'true'
         with:
           name: playwright-browser-results

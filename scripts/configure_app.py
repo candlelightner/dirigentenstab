@@ -7,9 +7,11 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
+import tomllib
 from urllib.parse import urlsplit
 
 from cryptography import x509
@@ -26,6 +28,8 @@ from dirigentenstab.store import Store
 from network_config import load_network
 
 ROOT = Path(__file__).resolve().parent.parent
+RELEASE_IMAGE = 'ghcr.io/candlelightner/dirigentenstab:'
+RENEW_WITHIN = datetime.timedelta(days=30)
 
 
 def private(path, content, *, owner=10001):
@@ -34,6 +38,52 @@ def private(path, content, *, owner=10001):
             file.write(content)
         path.chmod(0o400)
         os.chown(path, owner, owner)
+
+
+def match_image(env_path):
+    """Point IMAGE at the release of this checkout, whose migrations setup has just applied."""
+    version = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['version']
+    image = dotenv_values(env_path).get('IMAGE') or ''
+    released = re.fullmatch(re.escape(RELEASE_IMAGE) + r'(\d+)\.(\d+)\.(\d+)', image)
+    older = released and tuple(map(int, released.groups())) < tuple(map(int, version.split('.')))
+    if image and not older:
+        return
+    text, line = env_path.read_text(), f'IMAGE={RELEASE_IMAGE}{version}'
+    text, found = re.subn(r'(?m)^IMAGE=.*$', line, text)
+    env_path.write_text(text if found else f'{text.rstrip()}\n{line}\n')
+    print(f'IMAGE set to {RELEASE_IMAGE}{version}')
+
+
+def certificate(key, subject, names):
+    now = datetime.datetime.now(datetime.UTC)
+    return (x509.CertificateBuilder().subject_name(subject).issuer_name(subject)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=5))
+            .not_valid_after(now + datetime.timedelta(days=365))
+            .add_extension(names, critical=False).sign(key, hashes.SHA256())
+            .public_bytes(serialization.Encoding.PEM))
+
+
+def renew_certificate(cert_path, tls_path, *, owner=10001):
+    """Renew setup's own certificate when close to expiry, keeping key and names; never an operator's."""
+    cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+    if cert.not_valid_after_utc - datetime.datetime.now(datetime.UTC) <= RENEW_WITHIN:
+        # Setup's certificate is self-signed and carries only the alternative names.
+        key = None
+        if cert.issuer == cert.subject and [type(e.value) for e in cert.extensions] == [x509.SubjectAlternativeName]:
+            key = serialization.load_pem_private_key(tls_path.read_bytes(), None)
+        if key and key.public_key() == cert.public_key():
+            content = certificate(key, cert.subject, cert.extensions[0].value)
+            temporary = cert_path.with_name(cert_path.name + '.new')
+            temporary.unlink(missing_ok=True)
+            private(temporary, content, owner=owner)
+            temporary.replace(cert_path)
+            cert = x509.load_pem_x509_certificate(content)
+            print('TLS certificate renewed. Restart the app to use it: docker compose restart app')
+        else:
+            print(f'WARNING: the TLS certificate {cert_path} expires soon or has expired. It was not created '
+                  'by setup, so replace it yourself.')
+    print(f'TLS certificate valid until {cert.not_valid_after_utc:%Y-%m-%d}.')
 
 
 def configure(args):
@@ -86,20 +136,16 @@ def configure(args):
             names.append(x509.IPAddress(ipaddress.ip_address(host)))
         except ValueError:
             names.append(x509.DNSName(host))
-        now = datetime.datetime.now(datetime.UTC)
-        cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject)
-                .public_key(key.public_key()).serial_number(x509.random_serial_number())
-                .not_valid_before(now - datetime.timedelta(minutes=5))
-                .not_valid_after(now + datetime.timedelta(days=365))
-                .add_extension(x509.SubjectAlternativeName(names), critical=False).sign(key, hashes.SHA256()))
         private(tls_path, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                            serialization.NoEncryption()))
-        private(cert_path, cert.public_bytes(serialization.Encoding.PEM))
+        private(cert_path, certificate(key, subject, x509.SubjectAlternativeName(names)))
     if not cert_path.exists() or not tls_path.exists():
         raise SystemExit('TLS certificate/key pair is incomplete; restore the missing file before continuing.')
+    renew_certificate(cert_path, tls_path)
     settings.database, settings.key_file = str(data / 'dirigentenstab.db'), str(master)
     settings.cmk = '/usr/local/bin/cmk'
     store = Store(settings.database, settings.key_file)
+    match_image(env_path)
     service = Service(store, settings)
     if not store.one('SELECT id FROM agents WHERE id=?', (GLOBAL_ADMIN_AGENT,)):
         credentials_file = args.credentials_file or values.get('CLOUDSTACK_BOOTSTRAP_CREDENTIALS_FILE')

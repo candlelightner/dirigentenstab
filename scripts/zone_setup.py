@@ -12,6 +12,7 @@ import ipaddress
 import os
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import sys
 import time
@@ -167,7 +168,7 @@ def agent_certificate(cloud):
     if (path / 'cloud.jks').exists():
         import_system_cas(path)
         return
-    certificate = cloud.job('issueCertificate', domain='homeserver,dirigentenstab.internal',
+    certificate = cloud.job('issueCertificate', domain=f'{socket.gethostname()},dirigentenstab.internal',
                              ipaddress=ADDRESS, duration=365)
     certificate = certificate.get('certificates', certificate)
     if not isinstance(certificate, dict):
