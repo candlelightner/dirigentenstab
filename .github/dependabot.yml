@@ -1,0 +1,20 @@
+# Note: Dependabot reads pip requirement files only as *.txt/*.in, so requirements*.lock is refreshed by hand
+# (see docs/TESTING.md). Changes to Python or Docker inputs also need a new test-runner image and digest pins.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /docker/agent-shell
+    schedule:
+      interval: weekly

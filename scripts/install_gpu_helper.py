@@ -21,7 +21,7 @@ def install_code():
     LIB.chmod(0o755)
     if not (LIB / 'venv/bin/pip').exists():
         run('/usr/bin/python3', '-m', 'venv', str(LIB / 'venv'))
-    run(str(LIB / 'venv/bin/pip'), 'install', '-r', str(ROOT / 'requirements.lock'))
+    run(str(LIB / 'venv/bin/pip'), 'install', '--require-hashes', '-r', str(ROOT / 'requirements.lock'))
     new = LIB / 'app.new'
     shutil.rmtree(new, ignore_errors=True)
     shutil.copytree(ROOT / 'dirigentenstab', new / 'dirigentenstab', ignore=shutil.ignore_patterns('__pycache__'))
