@@ -1,20 +1,39 @@
 # Note: Dependabot reads pip requirement files only as *.txt/*.in, so requirements*.lock is refreshed by hand
 # (see docs/TESTING.md). Changes to Python or Docker inputs also need a new test-runner image and digest pins.
+# One grouped version update pull request per ecosystem. pip and docker propose minor and patch releases only; major
+# versions are chosen by hand. Grouping, limits and update-types apply to version updates: security updates still
+# cover every version and open their own pull requests.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      github-actions:
+        patterns: ["*"]
   - package-ecosystem: pip
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      pip:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: docker
-    directory: /
+    directories: [/, /docker/agent-shell]
     schedule:
       interval: weekly
-  - package-ecosystem: docker
-    directory: /docker/agent-shell
-    schedule:
-      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      docker:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
