@@ -3,6 +3,7 @@ import copy
 import json
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -39,6 +40,11 @@ class Host:
 
     def devices(self):
         return copy.deepcopy(self.items)
+
+    def gpus(self):
+        return [{'address': '0000:07:00.0', 'managed': True, 'memory': 24576, 'slices': [
+            {'uuid': i, 'profile': self.profiles()[d['profile']]['name'], 'memory': self.profiles()[d['profile']]['memory']}
+            for i, d in self.items.items()]}]
 
     async def attachments(self):
         return set(self.attached)
@@ -1079,8 +1085,8 @@ async def test_periodic_cleanup_closes_only_proven_operations(controller, monkey
     await controller.dispatch(request('first'), 10001)
     vm_id = next(iter(controller.cloud.vms))
     for identifier, command in (('proven', 'startVirtualMachine'), ('unproven', 'stopVirtualMachine'),
-                                ('saved-plan', 'startVirtualMachine')):
-        saved = request(identifier, command, id=vm_id)
+                                ('saved-plan', 'deployVirtualMachine')):
+        saved = request(identifier, command, **({} if identifier == 'saved-plan' else {'id': vm_id}))
         controller.journal.write('INSERT INTO operations(id,fingerprint,request,phase,result,updated) VALUES(?,?,?,?,NULL,1)',
                                  (identifier, identifier, json.dumps(saved),
                                   'preparing' if identifier == 'saved-plan' else 'reconciliation'))
@@ -1174,3 +1180,133 @@ async def test_helper_start_closes_only_unchanged_preparations(controller, chang
     else:
         await controller.dispatch(request('later'), 10001)
     assert ('preparing' in operations(controller)) == bool(changed)
+
+
+async def interrupted_start(controller, state='Running'):
+    """The production case: a start interrupted after its preparation changed something, five weeks ago."""
+    await controller.dispatch(request('first'), 10001)
+    vm_id = next(iter(controller.cloud.vms))
+    controller.cloud.vms[vm_id]['state'] = state
+    saved = request('five-weeks', 'startVirtualMachine', id=vm_id)
+    identifier = operation_id(saved['context'])
+    controller.journal.write('INSERT INTO operations(id,fingerprint,request,phase,result,updated,changed) '
+                             "VALUES(?,'x',?,'preparing',NULL,?,1)", (identifier, json.dumps(saved), time.time() - 35 * 86400))
+    controller.service.store.execute("UPDATE chat_runs SET status='completed'")
+    controller.journal = Journal(controller.journal.path)  # the helper restarts and must keep the entry
+    return identifier, vm_id
+
+
+def phase_of(controller, identifier):
+    return controller.journal.rows('SELECT phase FROM operations WHERE id=?', (identifier,))[0]['phase']
+
+
+async def test_interrupted_start_is_closed_once_its_vm_runs_with_its_slice(controller):
+    identifier, _ = await interrupted_start(controller)
+    calls, host_calls = len(controller.cloud.calls), list(controller.host.calls)
+    await controller.reconcile_pending()
+    assert phase_of(controller, identifier) == 'completed'
+    assert controller.service.store.one("SELECT 1 FROM audit WHERE operation='gpu-reconcile' AND target=?", (identifier,))
+    assert all(command.startswith('list') for command, _ in controller.cloud.calls[calls:])
+    assert controller.host.calls == host_calls
+    controller.service.store.execute("UPDATE chat_runs SET status='running'")
+    await controller.dispatch(request('later'), 10001)  # no longer blocked
+
+
+@pytest.mark.parametrize('case', ['stopped', 'gone', 'no slice', 'other profile', 'unreachable'])
+async def test_unproven_interrupted_start_is_neither_closed_nor_repeated(controller, monkeypatch, case):
+    identifier, vm_id = await interrupted_start(controller, 'Stopped' if case == 'stopped' else 'Running')
+    device = next(d for d in controller.cloud.devices.values() if d.get('virtualmachineid') == vm_id)
+    if case == 'gone':
+        del controller.cloud.vms[vm_id]
+    elif case == 'no slice':
+        device.pop('virtualmachineid')
+    elif case == 'other profile':
+        device['vgpuprofilename'] = 'GRID P40-2Q'
+    elif case == 'unreachable':
+        async def down(command, params=None):
+            raise CloudError('unreachable')
+        monkeypatch.setattr(controller.cloud, 'raw', down)
+
+    async def never(*args, **kwargs):
+        raise AssertionError('An unproven action must not be repeated')
+    monkeypatch.setattr(controller.service, 'execute', never)
+    host_calls = list(controller.host.calls)
+    await controller.reconcile_pending()
+    assert phase_of(controller, identifier) == 'preparing' and controller.host.calls == host_calls
+    if case != 'unreachable':  # the manual check asks for the same proof
+        with pytest.raises(RuntimeError, match='not proven'):
+            await controller.dispatch({'action': 'reconcile', 'session': 'human-session', 'operation_id': identifier}, 10001)
+
+
+async def test_automatic_check_waits_for_a_running_operation(controller, monkeypatch):
+    identifier, vm_id = await interrupted_start(controller)
+    checked = []
+    reconcile = controller.reconcile
+
+    async def watched(op):
+        checked.append(op['id'])
+        return await reconcile(op)
+    monkeypatch.setattr(controller, 'reconcile', watched)
+    async with controller.lock:  # as execute() holds it while it prepares and dispatches
+        task = asyncio.create_task(controller.reconcile_pending())
+        await asyncio.sleep(.05)
+        assert not checked and phase_of(controller, identifier) == 'preparing'
+        controller.journal.phase(identifier, 'failed', {'rejected': True})  # the running operation ends by itself
+    await task
+    assert not checked and phase_of(controller, identifier) == 'failed'
+
+
+async def test_status_describes_unfinished_operations_and_limits_domain_administrators(controller):
+    identifier, vm_id = await interrupted_start(controller)
+    for number in range(40):
+        controller.journal.write("INSERT INTO operations(id,fingerprint,request,phase,result,updated) VALUES(?,'x',?,'completed',NULL,?)",
+                                 (str(number), json.dumps(request(str(number))), time.time()))
+    device = next(iter(controller.cloud.devices.values()))
+    device['gpucardname'] = 'Tesla P40'
+    status = await controller.dispatch({'action': 'status', 'session': 'human-session'}, 10001)
+    first = status['operations'][0]
+    assert len(status['operations']) == 30 and set(status['operations'][1]) == {'id', 'phase', 'updated'}
+    assert (first['id'], first['command'], first['agent_id'], first['vm_id']) == (
+        identifier, 'startVirtualMachine', APP_ROOT_AGENT, vm_id)
+    assert status['gpus'][0]['name'] == 'Tesla P40' and status['gpus'][0]['slices'][0]['memory'] == 8192
+    store = controller.service.store
+    store.execute('UPDATE sessions SET identity=?', (store.seal({'userid': 'human', 'account': 'admin', 'domainid': MAIN, 'type': 2}),))
+    controller.service.human_type = 2
+    limited = await controller.dispatch({'action': 'status', 'session': 'human-session'}, 10001)
+    assert set(status) - set(limited) == {'domains', 'policies'}
+    with pytest.raises(PermissionError):
+        await controller.dispatch({'action': 'reconcile', 'session': 'human-session', 'operation_id': identifier}, 10001)
+
+
+def fake_gpu(devices, address, types, physical=None):
+    root = devices / address / 'mdev_supported_types'
+    for name, (label, memory, maximum, slices) in types.items():
+        (root / name / 'devices').mkdir(parents=True)
+        (root / name / 'name').write_text(label + '\n')
+        (root / name / 'available_instances').write_text('1\n')
+        (root / name / 'description').write_text(f'num_heads=4, framebuffer={memory}M, max_instance={maximum}\n')
+        for item in slices:
+            (root / name / 'devices' / item).mkdir()
+    if physical:
+        (devices / physical).mkdir(exist_ok=True)
+        (devices / address / 'physfn').symlink_to(devices / physical)
+
+
+def test_host_lists_every_gpu_and_joins_virtual_functions(tmp_path):
+    from dirigentenstab.gpu_control import NativeHost
+    host = NativeHost('0000:07:00.0')
+    host.path = tmp_path / host.parent
+    assert host.gpus() == []
+    # The same type id means another profile on another GPU model.
+    fake_gpu(tmp_path, '0000:41:00.0', {'nvidia-51': ('GRID V100-16Q', 16384, 2, [])})
+    fake_gpu(tmp_path, '0000:07:00.0', {'nvidia-51': ('GRID P40-8Q', 8192, 3, ['a', 'b']), 'nvidia-53': ('GRID P40-24Q', 24576, 1, [])})
+    fake_gpu(tmp_path, '0000:81:00.4', {'nvidia-700': ('GRID A40-12Q', 12288, 4, ['c'])}, '0000:81:00.0')
+    fake_gpu(tmp_path, '0000:81:00.5', {'nvidia-700': ('GRID A40-12Q', 12288, 4, ['d'])}, '0000:81:00.0')
+    # One odd GPU is left out and hides no other: no profiles, or a description without the memory size.
+    (tmp_path / '0000:01:00.0' / 'mdev_supported_types').mkdir(parents=True)
+    fake_gpu(tmp_path, '0000:02:00.0', {'nvidia-1': ('GRID odd', 1, 1, [])})
+    (tmp_path / '0000:02:00.0/mdev_supported_types/nvidia-1/description').write_text('num_heads=4')
+    gpus = host.gpus()
+    assert [(g['address'], g['managed'], g['memory'], sorted(s['uuid'] for s in g['slices'])) for g in gpus] == [
+        ('0000:07:00.0', True, 24576, ['a', 'b']), ('0000:41:00.0', False, 32768, []), ('0000:81:00.0', False, 49152, ['c', 'd'])]
+    assert gpus[0]['slices'][0]['profile'] == 'GRID P40-8Q'

@@ -751,7 +751,27 @@ offerings. A policy that exceeds an ancestor is saved only after a confirmation 
 lists, per ancestor, exactly what widens (profiles, a maximum raised only as far as
 needed, flags) and which other descendants' explicit policies become more effective;
 ancestors are then saved top-down before the agent. Recovery of saved GPU operations
-(reconcile, resume) lives in Platform settings.
+(reconcile, resume) lives in Platform settings and beside the operation in Resources.
+
+With the GPU controller configured, the "Resources" section shows a GPU card to everyone who
+can sign in. It has one block per mdev-capable GPU of the host, ordered by PCI address: name,
+address, memory in use and total, and each slice with profile, size and state (its VM and
+agent, free with the agent that owns it, or reserved). Someone who may not see a VM or agent
+gets "in use" or "name hidden" instead of its name; the hub removes the names before the page
+gets them. The controller manages one GPU; other GPUs are shown and marked as not managed.
+Every unfinished operation (`preparing`, `dispatching`, `reconciliation`) appears with action,
+VM, agent and age and the note that it blocks new GPU work and `dirigentenstab update`. The
+platform administrator gets Reconcile (only checks) and, for a saved pre-dispatch plan, Resume
+(runs it, after a confirmation) right there. The card loads apart from the rest of Resources,
+only while the panel is open and at most once per 60 s per page, and says so when the
+controller is slow, unreachable or older than the app. While Resources is closed, the platform
+watchdog reports operations left open (see "Platform status").
+
+The controller closes an unfinished operation by itself only when a read proves its outcome.
+A VM start counts as proven when the VM is Running and its CloudStack job succeeded, or when
+it is Running and CloudStack has allocated it exactly the slices its offering calls for; this
+includes a start interrupted during its preparation. Everything else stays for the owner and
+is never repeated automatically.
 
 Agents can never change GPU policy or ownership themselves. When escalation requests
 are enabled and the GPU controller is configured, `request_gpu_profiles` queues a
@@ -823,6 +843,11 @@ guest licensing service, or development-workload orchestration to V1.
   refusal applies only when the VM is certain to land on the watchdog's host (every
   `Up` and `Enabled` host is that one, or the request or VM names it). A missing,
   invalid or older than 300 seconds status never refuses; the hub logs a warning.
+- The watchdog also reads the GPU controller's journal, if there is one, strictly read-only
+  and lists every unfinished GPU operation older than one hour in `issues` (unhealthy, so
+  the owner banner shows it): its age, the kind of action and the way to Reconcile, but no
+  VM or agent names, because every agent can read the status. A missing, locked or damaged
+  journal changes nothing else in the status.
 - The watchdog also flags `cloudstack-agent`/`cloudstack-management` whose JVM runs
   JDK files deleted by an upgrade (unhealthy; they cannot spawn processes, which
   CloudStack reports as insufficient capacity) and restarts them, only while no
@@ -844,7 +869,8 @@ guest licensing service, or development-workload orchestration to V1.
   `Authorization: Bearer <token>` only; without a token they do not exist. Neither
   exposes secrets.
 - A collapsible "Resources" section sits at the bottom of the sidebar, above Settings.
-  Its open/closed state is remembered per browser; collapsed it shows a one-line
+  Its open/closed state is remembered per browser; open, its content scrolls within about
+  a third of the window height, so the hierarchy stays usable; collapsed it shows a one-line
   summary such as `CPU 31% · RAM 43% · Disk 15%`. For the owner (root administrator)
   it renders the same `status.json` feed with no extra CloudStack calls: CPU, memory
   and local-storage bars (a marker at the CPU/memory allocation threshold, attention
@@ -857,6 +883,7 @@ guest licensing service, or development-workload orchestration to V1.
   expanded, the owner also sees real usage per host (CPU %, memory used of total) from
   CloudStack `listHostsMetrics`, called through the owner's session at most once per
   60 s per page and never while collapsed; a failed or missing API hides the lines.
+  The GPU card in this section is described under "vGPU support".
 
 ## Explicitly outside V1
 

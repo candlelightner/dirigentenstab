@@ -2,7 +2,7 @@
 """Root-run host watchdog: publish CloudStack platform health and repair one known agent failure.
 
 Read-only data sources: the CloudStack DB (root MySQL socket auth), the management API landing page,
-agent.properties, /proc/meminfo and the free space of the VM storage, database and Docker file systems. Low memory,
+agent.properties, the GPU controller's journal (only reported, never changed), /proc/meminfo and the free space of the VM storage, database and Docker file systems. Low memory,
 swap or disk space is only reported: nothing is killed, stopped or freed.
 The only changes it ever makes are fixing the agent's management address (with a backup), restarting cloudstack-agent, restarting cloudstack-agent/cloudstack-management only when their JVM
 runs deleted Java files (a JDK upgrade replaced them; the JVM can no longer spawn processes) and only while no
@@ -21,10 +21,12 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
 import urllib.request
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -38,6 +40,12 @@ STATE = DIRECTORY / 'state.json'
 PROPERTIES = Path('/etc/cloudstack/agent/agent.properties')
 MEMINFO = Path('/proc/meminfo')
 DOCKER_CONFIG = Path('/etc/docker/daemon.json')
+GPU_JOURNAL = Path('/var/lib/dirigentenstab/gpu-control.db')
+GPU_OPEN_SECONDS = 3600  # the controller itself ends an operation after 11 minutes
+GPU_ACTIONS = {'deployVirtualMachine': 'deployment', 'startVirtualMachine': 'start', 'stopVirtualMachine': 'stop',
+               'rebootVirtualMachine': 'reboot', 'destroyVirtualMachine': 'deletion', 'recoverVirtualMachine': 'recovery',
+               'restoreVirtualMachine': 'reinstallation', 'scaleVirtualMachine': 'resize',
+               'changeServiceForVirtualMachine': 'resize'}
 NOT_UP_SECONDS = 180
 RESTART_INTERVAL = 900
 AGENT_HOST_FIX_INTERVAL = 900
@@ -205,6 +213,20 @@ def resources():
     low += [f"Disk space low ({d['name']}): {gib(d['free_mb'])} free, limit {gib(d['min_free_mb'])}"
             for d in disks.values() if d['free_mb'] < d['min_free_mb']]
     return {'memory': memory, 'swap': swap, 'disks': list(disks.values())}, low
+
+
+def gpu_issues(now):
+    """One message per GPU operation left open; without VM or agent names, because every agent reads the status."""
+    if not GPU_JOURNAL.exists():
+        return []
+    with closing(sqlite3.connect(f'{GPU_JOURNAL.as_uri()}?mode=ro', uri=True, timeout=2)) as journal:
+        rows = journal.execute("SELECT json_extract(request,'$.command'), updated FROM operations WHERE updated<=? "
+                               "AND phase IN ('preparing','dispatching','reconciliation') ORDER BY updated, id",
+                               (now - GPU_OPEN_SECONDS,)).fetchall()
+    ages = [(command, int(now - updated) // 3600) for command, updated in rows]
+    return [f"GPU operation open for {f'{hours // 24} d' if hours >= 24 else f'{hours} h'}: "
+            f"{GPU_ACTIONS.get(command, 'action')} of a VM. It blocks new GPU work and updates. "
+            'Resources → GPUs → Reconcile.' for command, hours in ages]
 
 
 def add_resources(status, sample, hosts):
@@ -427,6 +449,12 @@ def main(dry_run=False, now=None, collector=collect, restart=systemctl_restart, 
         add_resources(status, sampler(), data['hosts'] if data else [])
     except (OSError, ValueError, KeyError, IndexError) as error:
         print(f'platform-watchdog: resources unreadable: {error}', file=sys.stderr, flush=True)
+    try:
+        stuck = gpu_issues(now)
+        status['issues'] += stuck
+        status['healthy'] = status['healthy'] and not stuck
+    except (OSError, sqlite3.Error, TypeError) as error:
+        print(f'platform-watchdog: GPU journal unreadable: {error}', file=sys.stderr, flush=True)
     if dry_run:
         print(json.dumps({'status': status, 'planned_actions': [{'action': a, 'detail': d} for a, d in steps]},
                          indent=2))
