@@ -269,6 +269,7 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
             .sidebar-tabs .q-btn{min-width:44px;padding:0 4px;font-size:13px;border-bottom:2px solid transparent;border-radius:4px 4px 0 0}
             .sidebar-tabs .q-btn[aria-pressed=true],.sidebar-revoked[aria-pressed=true]{background:#e4e8e6;border-bottom-color:currentColor;font-weight:700}
             button,.q-btn{min-height:44px}
+            @media(pointer:coarse){.gpu-action{min-width:44px!important;min-height:44px!important}}
             .dashboard-mobile{display:none;min-height:44px}
             @media(max-width:900px){.dashboard-header{display:none}.dashboard-mobile{display:flex;align-items:center}}
             .msg-actions{height:18px;color:#78716c;font-size:12px;line-height:18px}

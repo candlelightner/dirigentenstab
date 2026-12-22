@@ -24,6 +24,7 @@ from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 from dirigentenstab import runtime as runtime_module
+from dirigentenstab import service as service_module
 from dirigentenstab.auth import Auth, attach
 from dirigentenstab.cloud import Cloud
 from dirigentenstab.limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT
@@ -316,6 +317,12 @@ class FixtureService(Service):
         if action == 'release':
             self.store.execute("INSERT OR IGNORE INTO platform_settings VALUES('fixture_gpu_released','1')")
             return {'released': payload['uuid']}
+        if action in {'reconcile', 'resume'}:
+            status = json.loads(self.gpu_status.read_text())
+            status['operations'] = [o for o in status['operations'] if o['id'] != payload['operation_id']]
+            self.gpu_status.write_text(json.dumps(status))
+            self.store.audit(identity['userid'], 'fixture-gpu-' + action, payload['operation_id'])
+            return {'recovered': True}
         if action != 'status':
             raise PermissionError('Fixture GPU operation unavailable')
         return {'domains': DOMAINS, 'profiles': profiles, 'policies': policies, 'operations': [],
@@ -464,6 +471,13 @@ def main():
                         platform_status=str(args.state_dir / 'platform-status.json'),
                         cloudstack_ui_url='https://cloudstack.tailnet.invalid/client', gpu_helper_socket='/fixture-gpu')
     service = FixtureService(store, settings)
+    service.gpu_status = args.state_dir / 'gpu-status.json'
+
+    async def gpu_helper(settings, action, **payload):  # the Resources card; unreachable until a test writes the status
+        if action != 'status' or not service.gpu_status.exists():
+            raise RuntimeError('GPU controller unavailable')
+        return json.loads(service.gpu_status.read_text())
+    service_module.helper_call = gpu_helper
     service.sftp_root = args.state_dir / 'vm-files'
     service.paste_dir = args.state_dir / 'agent-pastes'
     service.paste_dir.mkdir()
