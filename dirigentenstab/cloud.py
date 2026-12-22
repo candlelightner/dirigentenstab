@@ -108,6 +108,21 @@ def validate(metadata: dict | None, params: dict):
 JOB_HOOK = ContextVar('cloud_job_hook', default=None)
 
 
+async def job_status(call, job_id, deadline):
+    """One job status, asked again with growing pauses until the deadline. Only the query is ever repeated."""
+    pause = 2
+    while True:
+        try:
+            return await call('queryAsyncJobResult', {'jobid': job_id})
+        except PermissionError:
+            raise
+        except (CloudError, TimeoutError, OSError) as exc:
+            if getattr(exc, 'rejected', False) or time.monotonic() + pause >= deadline:
+                raise
+        await asyncio.sleep(pause)
+        pause = min(pause * 2, 30)
+
+
 async def wait_for_job(call, result, detail_for):
     if result.get('jobid'):
         job_id = result['jobid']
@@ -116,8 +131,8 @@ async def wait_for_job(call, result, detail_for):
         deadline = time.monotonic() + 600
         while time.monotonic() < deadline:
             try:
-                job = await call('queryAsyncJobResult', {'jobid': job_id})
-            except (CloudError, PermissionError):
+                job = await job_status(call, job_id, deadline)
+            except (CloudError, TimeoutError, OSError):
                 raise CloudError(f'CloudStack job status unavailable; job ID {job_id}. '
                                  'Check status before retrying', job_id=job_id) from None
             if job.get('jobstatus') == 1:

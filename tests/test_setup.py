@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import textwrap
 
 import pytest
@@ -124,6 +125,10 @@ def test_gpu_helper_installer_creates_only_its_backend_group_socket_and_service(
         return SimpleNamespace(gr_name='dirigentenstab-gpu')
     monkeypatch.setattr(installer, 'ROOT', tmp_path)
     monkeypatch.setattr(installer, 'STATE', tmp_path / 'setup')
+    monkeypatch.setattr(installer, 'LIB', tmp_path / 'libexec')
+    for source in ('dirigentenstab/__init__.py', 'scripts/gpu_helper.py', 'scripts/admin.py'):
+        (tmp_path / source).parent.mkdir(exist_ok=True)
+        (tmp_path / source).write_text('')
     monkeypatch.setattr(installer.os, 'geteuid', lambda: 0)
     monkeypatch.setattr(installer, 'run', run)
     monkeypatch.setattr(installer.grp, 'getgrgid', group)
@@ -133,11 +138,33 @@ def test_gpu_helper_installer_creates_only_its_backend_group_socket_and_service(
     monkeypatch.setattr(control, 'NativeHost', lambda parent: SimpleNamespace(profiles=lambda: {'nvidia-51': {}}))
     installer.install('0000:07:00.0', '1bda91f5-3a27-43a4-8e52-4d955e8eed10')
     assert ('apt-get', 'install', '-y', '--no-install-recommends', 'mdevctl', 'xmlstarlet') in commands
+    unit = writes['/etc/systemd/system/dirigentenstab-gpu.service']
+    assert f'ExecStart={tmp_path}/libexec/venv/bin/python {tmp_path}/libexec/app/gpu_helper.py\n' in unit
+    assert f'WorkingDirectory={tmp_path}/libexec/app\n' in unit
     assert 'SocketGroup=dirigentenstab-gpu' in writes['/etc/systemd/system/dirigentenstab-gpu.socket']
     assert ('systemctl', 'is-active', 'dirigentenstab-gpu.socket') in commands
     assert all('cloudstack' not in ' '.join(c) and 'libvirtd' not in c and 'nvidia' not in ' '.join(c) for c in commands)
     assert 'COMPOSE_FILE=compose.yaml:compose.private.yaml:compose.gpu.yaml' in writes[str(tmp_path / '.env')]
     assert 'ENABLE_GPU_CONTROL=true' in writes[str(tmp_path / '.env')]
+
+
+def test_gpu_helper_copy_is_self_contained_and_not_writable_by_others(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'scripts'))
+    import install_gpu_helper as installer
+    commands = []
+    monkeypatch.setattr(installer, 'LIB', tmp_path / 'libexec')
+    monkeypatch.setattr(installer, 'run', lambda *args: commands.append(args))
+    installer.install_code()
+    installer.install_code()  # repeated on every release
+    assert commands[0] == ('/usr/bin/python3', '-m', 'venv', str(tmp_path / 'libexec/venv'))
+    assert commands[1][1:3] == ('install', '-r') and commands[1][0] == str(tmp_path / 'libexec/venv/bin/pip')
+    app = tmp_path / 'libexec/app'
+    assert all(not path.stat().st_mode & 0o022 for path in (app, *app.rglob('*')))
+    assert (app / 'dirigentenstab/migrations/001.sql').is_file()
+    check = ('import sys, gpu_helper; assert all(m.__file__.startswith(sys.argv[1]) for n, m in sys.modules.items() '
+             "if n.split('.')[0] in {'gpu_helper', 'admin', 'dirigentenstab'})")
+    subprocess.run([sys.executable, '-B', '-c', check, str(app)], cwd=app, check=True,
+                   env={k: v for k, v in os.environ.items() if k != 'PYTHONPATH'})
 
 
 def test_gpu_automatic_setup_checks_opt_in_and_detects_local_hardware(tmp_path, monkeypatch):
