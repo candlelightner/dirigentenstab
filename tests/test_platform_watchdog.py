@@ -14,7 +14,7 @@ NOW = 1_000_000.0
 
 
 def data(status='Up', resource='Enabled', api=True, vm='Running', agent_host=None, nfsd=(8, 8, 0), stale=(), jobs=0):
-    return {'hosts': [{'name': 'homeserver', 'status': status, 'resource_state': resource, 'address': '10.253.80.1'}],
+    return {'hosts': [{'name': 'kvm-host', 'status': status, 'resource_state': resource, 'address': '10.253.80.1'}],
             'system_vms': [{'name': 's-1-VM', 'type': 'SecondaryStorageVm', 'state': vm}],
             'capacity': {'cpu_allocated_pct': 50.0, 'memory_allocated_pct': 40.0, 'local_storage_used_pct': None,
                          'cpu_threshold_pct': 85.0, 'memory_threshold_pct': 85.0},
@@ -45,7 +45,7 @@ def run(d, now=NOW, dry_run=False, restarts=None):
 def test_collect_parses_queries_and_shape(monkeypatch):
     def query(sql):
         if 'FROM host ' in sql:
-            return [['homeserver', 'Up', 'Enabled', '10.253.80.1']]
+            return [['kvm-host', 'Up', 'Enabled', '10.253.80.1']]
         if 'vm_instance' in sql:
             return [['v-2-VM', 'ConsoleProxy', 'Running']]
         if 'async_job' in sql:
@@ -137,7 +137,7 @@ def test_agent_properties_fix_backs_up_and_preserves_other_lines():
 
 
 def test_agent_host_match_is_exact_on_the_host_part():
-    down = {'nfsd_blocked_runs': 0, 'hosts': {'homeserver': {'not_up_since': NOW - 300}}}
+    down = {'nfsd_blocked_runs': 0, 'hosts': {'kvm-host': {'not_up_since': NOW - 300}}}
     wrong_prefix = data(status='Disconnected', agent_host=f'{wd.ADDRESS}0@static')
     assert [s[0] for s in wd.plan(wrong_prefix, down, NOW)] == ['fix-agent-host', 'restart-cloudstack-agent']
     assert [s[0] for s in wd.plan(data(status='Disconnected'), down, NOW)] == ['restart-cloudstack-agent']
@@ -294,7 +294,7 @@ def test_stale_restart_rate_limited_per_unit():
 
 
 def test_stale_agent_not_restarted_twice_with_not_up_path():
-    down = {'nfsd_blocked_runs': 0, 'hosts': {'homeserver': {'not_up_since': NOW - 300}}}
+    down = {'nfsd_blocked_runs': 0, 'hosts': {'kvm-host': {'not_up_since': NOW - 300}}}
     steps = wd.plan(data(status='Disconnected', stale=wd.STALE_JVM_UNITS), down, NOW)
-    assert steps == [('restart-cloudstack-agent', 'host(s) not Up for 3+ minutes: homeserver'),
+    assert steps == [('restart-cloudstack-agent', 'host(s) not Up for 3+ minutes: kvm-host'),
                      ('restart-stale-jvm', 'cloudstack-management runs replaced Java files')]

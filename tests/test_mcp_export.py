@@ -216,9 +216,9 @@ async def test_mcp_hosts_placeholder_resolves_the_origin_hostname_and_is_empty_o
         calls.append(family)
         if family == mcp_export.socket.AF_INET:
             raise OSError('no ipv4')
-        return [(0, 0, 0, '', ('100.102.176.125', 0))]
+        return [(0, 0, 0, '', ('100.64.0.2', 0))]
     monkeypatch.setattr(mcp_export.socket, 'getaddrinfo', resolve)
-    assert await e.service.expand_secrets('child', 'H={{mcp_hosts}}') == 'H=100.102.176.125 hub.example'
+    assert await e.service.expand_secrets('child', 'H={{mcp_hosts}}') == 'H=100.64.0.2 hub.example'
     assert len(calls) == 2  # IPv4 preferred, then any family
     monkeypatch.setattr(mcp_export.socket, 'getaddrinfo', lambda *a: (_ for _ in ()).throw(OSError('NXDOMAIN')))
     assert await e.service.expand_secrets('child', '[{{mcp_hosts}}]') == '[]'
