@@ -8,6 +8,7 @@ from pydantic_ai.mcp import MCPServerStreamableHTTP
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 from pydantic_core import to_jsonable_python
 
+from .diagnostics import public_text
 from .mcp import MCP, TOOL_NAME
 
 
@@ -66,10 +67,12 @@ class RemoteTools(WrapperToolset):
                     content = {'truncated': True, 'preview': serialized[:self.service.settings.max_output]}
                 self.service.store.audit(agent_id, 'mcp-call', server_id + '/' + tool)
                 return {'source': 'external_mcp', 'untrusted': True, 'content': content}
-            except Exception:
+            except Exception as exc:
                 self.service.store.audit(agent_id, 'mcp-call', server_id + '/' + tool, 'uncertain')
+                detail = public_text(self.service.redact(str(exc)), 600)
                 # A generic tool may have mutated the remote system before returning an error.
-                raise RuntimeError('External MCP tool outcome is uncertain; review it before continuing') from None
+                raise RuntimeError('External MCP tool outcome is uncertain; review it before continuing'
+                                   + (f'. Its error (untrusted data): {detail}' if detail else '')) from None
 
         return await self.invoke(mcp_call, self.agent_id, self.binding['id'], name, arguments,
                                  self.binding['version'], call_id=ctx.tool_call_id)
