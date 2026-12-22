@@ -151,7 +151,11 @@ account or registration system; roles come solely from CloudStack.
   or conversation. Reopening the hub shows saved history and current status.
 - The hub session is an idle timeout: signed-in activity renews it and it ends after `SESSION_SECONDS` (default one hour) without any. The browser cookie has no expiry of its own; the server-side session is the only authority. The hub keeps the owner's CloudStack login alive server-side while that session lasts (the background keepalive revalidates it but does not extend it) and never signs the owner out because CloudStack was briefly unreachable; only a definitive CloudStack rejection ends the session early.
   Revalidation is retried every 5 minutes and an unreachable CloudStack is tolerated for 15 minutes since the last success. Reloading during an outage shows a "CloudStack unreachable, retrying" page that retries on its own, never the sign-in page, and open VM consoles stay up within that window.
-- Failed sign-ins are limited to 8 per account per 15 minutes and 40 in total; the client IP is not used because the hub sits behind a shared proxy address.
+- Only passwords CloudStack rejects count against sign-in limits: 8 per client address per 15 minutes and 40 in
+  total, never per user name, so nobody can lock out a chosen account. A CloudStack outage counts nothing. The
+  sign-in page says which it was: wrong details, CloudStack unreachable, or too many attempts. Forwarded client
+  addresses are believed only from the proxies in `FORWARDED_ALLOW_IPS`; without it, everyone behind a shared proxy
+  address shares that address's limit.
 - Signing out or expiration of a human's browser session does not stop accepted
   tasks. A valid human login authorizes submitting instructions; background work
   runs under the agent's own credentials and current native permissions, without
