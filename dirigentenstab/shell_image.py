@@ -11,6 +11,9 @@ import shlex
 from urllib.parse import urlparse
 
 BASE_IMAGE = 'dirigentenstab-shell:latest'
+# `docker exec -it` holds back and eats its detach keys, by default Ctrl+P Ctrl+Q. Only the first key of the sequence is
+# ever held (until the next one): Ctrl+\\, which readline and the harnesses leave unused and vim only takes as a prefix.
+DETACH_KEYS = 'ctrl-\\,ctrl-@,ctrl-^'
 # The one command of an agent's Terminal view (no user-controlled parts): attach to the container's lasting zellij
 # session. An image from before that script existed gets the plain login shell and says why.
 ATTACH = ('command -v dirigentenstab-terminal >/dev/null && exec dirigentenstab-terminal; '

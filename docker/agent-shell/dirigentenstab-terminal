@@ -4,9 +4,20 @@
 # connection, which `docker exec` does not end) are detached first, so no forgotten screen limits the size.
 config=/etc/dirigentenstab/zellij.kdl
 client="^zellij --config $config attach "
-if pkill -HUP -f "$client"; then
-    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "$client" >/dev/null || break; sleep 0.1; done
+run=/tmp/dirigentenstab-terminal  # .lock: one takeover at a time; .pid: the latest attach
+# Attaches that start together take turns; the kernel drops the lock if a holder dies.
+exec 9>"$run.lock"
+flock -w 10 9
+# The previous attach is found by its recorded pid too: right after its turn it may not yet have become zellij.
+previous=$(cat "$run.pid" 2>/dev/null)
+previous_runs() { [ "$previous" != $$ ] && grep -qaE 'dirigentenstab-terminal|zellij\.kdl' "/proc/${previous:-none}/cmdline" 2>/dev/null; }
+previous_runs && kill -HUP "$previous" 2>/dev/null
+if pkill -HUP -f "$client" || previous_runs; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do previous_runs || pgrep -f "$client" >/dev/null || break; sleep 0.1; done
+    previous_runs && kill -KILL "$previous" 2>/dev/null
     pkill -KILL -f "$client"
 fi
+echo $$ > "$run.pid"
+exec 9>&-
 export TERM=xterm-256color COLORTERM=truecolor
 exec zellij --config "$config" attach --create dirigentenstab

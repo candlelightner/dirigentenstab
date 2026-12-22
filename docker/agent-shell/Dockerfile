@@ -1,7 +1,8 @@
 # Per-agent shell container for Dirigentenstab "Agent shells". Build on the shell host:
 #   docker build -t dirigentenstab-shell:latest docker/agent-shell
 FROM ubuntu:24.04
-ENV DEBIAN_FRONTEND=noninteractive DISABLE_AUTOUPDATER=1
+# A UTF-8 locale: without one readline and curses programs mangle typed and pasted non-ASCII text.
+ENV DEBIAN_FRONTEND=noninteractive DISABLE_AUTOUPDATER=1 LANG=C.UTF-8
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git sudo less vim-tiny openssh-client procps \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \

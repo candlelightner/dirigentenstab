@@ -2056,7 +2056,8 @@ class Service:
         except BaseException:
             conn.close()
             raise
-        return conn, f'sudo -n docker exec -it -u dev -w /home/dev ws-{agent_id} bash -lc {shlex.quote(shell_image.ATTACH)}'
+        return conn, (f'sudo -n docker exec -it --detach-keys {shlex.quote(shell_image.DETACH_KEYS)} -u dev -w /home/dev ws-{agent_id} '
+                      f'bash -lc {shlex.quote(shell_image.ATTACH)}')
 
     async def ensure_agent_shell(self, conn, agent, key_id=None, token=None, progress=None, *, created_by=None):
         """Idempotently build the agent's image, create or start its container; the token travels only over SSH stdin.
@@ -2105,7 +2106,8 @@ class Service:
         name, env_file = 'ws-' + agent['id'], f"{SHELL_ENV_DIR}/{agent['id']}.env"
         share, gib = self.shell_share_logins(), self.shell_home_gib()
         secrets, skipped, marks = await self.shell_secrets(agent)
-        config = hashlib.sha256(json.dumps([marks, share, gib, url]).encode()).hexdigest()[:32]  # names and timestamps only
+        # names and timestamps only; '--init' stands for the run options, so containers created without it are recreated
+        config = hashlib.sha256(json.dumps([marks, share, gib, url, '--init']).encode()).hexdigest()[:32]
         inspect_format = '{{.State.Running}} {{index .Config.Labels "dirigentenstab.key"}} {{.Image}} {{index .Config.Labels "dirigentenstab.config"}}'
         found = await docker('inspect', '-f', inspect_format, name)
         state = found.stdout.split() if not found.returncode else None
@@ -2132,7 +2134,7 @@ class Service:
                                      + ''.join(f'{key}={value}\n' for key, value in secrets.items()))
         slug = re.sub(r'[^a-z0-9]+', '-', agent['name'].lower()).strip('-')[:32] or 'agent'
         created = written if written.returncode else await docker(
-            'run', '-d', '--name', name, '--hostname', slug, '--restart', 'unless-stopped', '--network', SHELL_NETWORK,
+            'run', '-d', '--init', '--name', name, '--hostname', slug, '--restart', 'unless-stopped', '--network', SHELL_NETWORK,
             '--label', 'dirigentenstab.key=' + key_id, '--label', 'dirigentenstab.config=' + config, '--env-file', env_file,
             '--label', 'dirigentenstab.grants=' + ','.join(shell_image.grants(marks, share)),
             '-v', f"ws-home-{agent['id']}:/home/dev",

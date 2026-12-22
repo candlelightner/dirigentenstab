@@ -609,12 +609,14 @@ current compaction settings.
 - Lasting agent terminals: each agent container runs at most one zellij session (pinned official static build,
   verified by SHA-256 in the image; VM SSH terminals are untouched and stay a plain SSH shell). Opening the Terminal view
   attaches to it or creates it; closing the tab, losing a connection or restarting the hub only detaches, so programs
-  keep running. It ends when its shell exits (`exit`; the next open starts a new one), when the container is recreated
+  keep running. It ends when its shell exits (`exit`, even with background jobs, which keep running; the next open starts a new one), when the container is recreated
   (changed or rebuilt image, changed grants, login sharing or home size, a new shell key or tunnel URL; on the next open,
   with a notice, or at once for a withdrawal, see above), or when the container or shell host restarts. The hub never
   stops idle containers. Nothing is serialized or resurrected. zellij only holds the session: locked mode with every key
   binding removed, no frames, bars or tips, and the programs inside get the keys they would get without it (a lone
-  `Alt+P`, `Alt+_` or `Alt+Esc` is delivered after about a second, because they also start escape sequences).
+  `Alt+P`, `Alt+_` or `Alt+Esc` is delivered after about a second, because they also start escape sequences). Docker's
+  detach keys are moved from Ctrl+P Ctrl+Q to Ctrl+\ Ctrl+@ Ctrl+^, so only a lone `Ctrl+\` waits for the next key.
+  The image runs in the `C.UTF-8` locale, and containers run with an init that reaps ended sessions.
   There is one view at a time: opening the terminal in another tab or on another device takes over (earlier clients are
   detached, so a forgotten phone does not shrink the desktop); the old view says it was opened elsewhere, offers
   **Reconnect**, drops `view=terminal` from its URL and never takes the session back on its own. Neither does an

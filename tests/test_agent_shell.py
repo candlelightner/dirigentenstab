@@ -6,6 +6,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,7 +22,7 @@ from dirigentenstab.web_vm import Mods, TerminalSession, XtermSSHSession, arrow,
 OWNER = {'userid': 'owner', 'type': 1}
 AGENT = 'a' * 32
 URL = f'http://172.30.0.1:3901/mcp/{"a" * 32}'
-CONFIG = hashlib.sha256(json.dumps([[], True, 5, URL]).encode()).hexdigest()[:32]  # no secrets, sharing on, 5 GiB, tunnel URL
+CONFIG = hashlib.sha256(json.dumps([[], True, 5, URL, '--init']).encode()).hexdigest()[:32]  # no secrets, sharing on, 5 GiB, tunnel URL, run options
 
 
 @pytest.fixture
@@ -164,7 +165,7 @@ async def test_ensure_creates_container_with_env_file_over_stdin_only(svc):
     install = next(c for c in conn.commands if 'install -D' in c)
     assert install == f'sudo -n install -D -m 600 /dev/stdin /var/lib/dirigentenstab-shells/{AGENT}.env'
     run = next(c for c in conn.commands if c.startswith('sudo -n docker run'))
-    assert run.startswith('sudo -n docker run -d --name ws-' + AGENT)
+    assert run.startswith('sudo -n docker run -d --init --name ws-' + AGENT)  # an init reaps ended sessions
     for part in ('--hostname team-alpha', '--restart unless-stopped', '--network dirigentenstab-shells',
                  '--label dirigentenstab.key=key1', f'-v ws-home-{AGENT}:/home/dev',
                  'dirigentenstab-shell:latest'):
@@ -189,6 +190,15 @@ async def test_ensure_starts_stopped_reuses_running_recreates_on_new_key_and_req
     assert any(c.startswith('sudo -n docker run') for c in rotated.commands)
     with pytest.raises(RuntimeError, match='run the agent-shell-host skill'):
         await svc.ensure_agent_shell(FakeConn(ready=False), agent, 'key1', 't')
+
+
+async def test_a_container_created_without_the_run_options_is_recreated(svc):
+    agent = await svc.agent(AGENT)
+    before = hashlib.sha256(json.dumps([[], True, 5, URL]).encode()).hexdigest()[:32]  # the label without '--init'
+    conn = FakeConn('true key1 sha256:base ' + before)
+    await svc.ensure_agent_shell(conn, agent, 'key1', 't')
+    assert any(c.startswith('sudo -n docker rm -f') for c in conn.commands)
+    assert any(c.startswith('sudo -n docker run -d --init ') for c in conn.commands)
 
 
 def test_shell_key_is_minted_once_reused_and_reminted_after_revocation(svc):
@@ -695,7 +705,8 @@ async def test_concurrent_open_agent_shell_mints_only_one_shell_key(svc, monkeyp
     monkeypatch.setattr(svc.shell_tunnel, 'wait_ready', lambda: asyncio.sleep(0, result=''))
     (_, command), _ = await asyncio.gather(svc.open_agent_shell(OWNER, AGENT), svc.open_agent_shell(OWNER, AGENT))
     # One fixed command: nothing but the validated agent id varies.
-    assert command == f'sudo -n docker exec -it -u dev -w /home/dev ws-{AGENT} bash -lc {shlex.quote(shell_image.ATTACH)}'
+    assert command == (f"sudo -n docker exec -it --detach-keys 'ctrl-\\,ctrl-@,ctrl-^' -u dev -w /home/dev ws-{AGENT} "
+                       f'bash -lc {shlex.quote(shell_image.ATTACH)}')
     assert svc.store.one("SELECT COUNT(*) AS n FROM mcp_export_keys WHERE agent_id=? AND label='shell'", (AGENT,))['n'] == 1
 
 
@@ -849,12 +860,43 @@ def test_attach_script_detaches_earlier_clients_before_it_attaches_the_one_sessi
     for name in ('pkill', 'pgrep', 'zellij'):
         (tmp_path / name).write_text(f'#!/bin/sh\necho "{name} $*" >> {log}\n' + ('exit 1\n' if name == 'pgrep' else ''))
         (tmp_path / name).chmod(0o755)
-    subprocess.run(['sh', str(IMAGE_DIR / 'dirigentenstab-terminal')], check=True, timeout=30,
-                   env={'PATH': f'{tmp_path}:/usr/bin:/bin'})
+    subprocess.run(['sh', str(terminal_script(tmp_path))], check=True, timeout=30, env={'PATH': f'{tmp_path}:/usr/bin:/bin'})
     calls = log.read_text().splitlines()
     client = '^zellij --config /etc/dirigentenstab/zellij.kdl attach '
     assert calls[0] == f'pkill -HUP -f {client}' and calls[1] == f'pgrep -f {client}'
     assert calls[-1] == 'zellij --config /etc/dirigentenstab/zellij.kdl attach --create dirigentenstab'
+
+
+def terminal_script(tmp_path):
+    """The attach script with its lock and pid file in the test's own directory."""
+    script = tmp_path / 'dirigentenstab-terminal'
+    text = (IMAGE_DIR / 'dirigentenstab-terminal').read_text()
+    script.write_text(text.replace('run=/tmp/dirigentenstab-terminal ', f'run={tmp_path}/run '))
+    return script
+
+
+def test_attaches_take_turns_and_end_the_one_that_has_not_become_zellij_yet(tmp_path):
+    # pgrep and pkill find nothing: only the lock and the recorded pid can end the earlier attach. (No exec in the
+    # zellij stub: its command line must keep naming zellij.kdl, as zellij's does.)
+    for name, body in (('pkill', 'exit 1'), ('pgrep', 'exit 1'), ('zellij', 'sleep 10')):
+        (tmp_path / name).write_text(f'#!/bin/sh\n{body}\n')
+        (tmp_path / name).chmod(0o755)
+    script = terminal_script(tmp_path)
+    env = {'PATH': f'{tmp_path}:/usr/bin:/bin'}
+    attaches = [subprocess.Popen(['sh', str(script)], env=env) for _ in range(8)]
+    try:
+        deadline = time.monotonic() + 20
+        while sum(p.poll() is None for p in attaches) > 1 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        time.sleep(0.5)
+        running = [p for p in attaches if p.poll() is None]
+        assert [p.pid for p in running] == [int((tmp_path / 'run.pid').read_text())]
+    finally:
+        for p in attaches:
+            p.kill()
+            p.wait()
+    # The lock went with its holders: the next attach does not wait for it.
+    assert subprocess.run(['flock', '-n', str(tmp_path / 'run.lock'), 'true']).returncode == 0
 
 
 def test_image_pins_verified_zellij_and_its_config_takes_nothing_from_the_programs_inside():
@@ -869,7 +911,8 @@ def test_image_pins_verified_zellij_and_its_config_takes_nothing_from_the_progra
                  'default_layout "zellij-layout"', 'layout_dir "/etc/dirigentenstab"'):
         assert line in config
     layout = (IMAGE_DIR / 'zellij-layout.kdl').read_text()
-    assert 'plugin' not in layout and 'close_on_exit=true' in layout
+    assert 'plugin' not in layout and 'close_on_exit=true' in layout and 'action write 0' in layout
+    assert 'LANG=C.UTF-8' in dockerfile
     skill = (Path(__file__).parent.parent / 'dirigentenstab' / 'skills' / 'agent-shell-host.md').read_text()
     for name in ('dirigentenstab-terminal', 'zellij.kdl', 'zellij-layout.kdl'):
         assert name in skill  # the setup downloads the build context file by file
