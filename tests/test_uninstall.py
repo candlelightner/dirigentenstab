@@ -240,6 +240,8 @@ def test_every_path_the_installers_write_is_known_to_uninstall(tmp_path, monkeyp
         monkeypatch.setattr(module.os, 'umask', lambda mask: 0)
     monkeypatch.setattr(install_gpu_helper, 'ROOT', tmp_path)
     monkeypatch.setattr(install_gpu_helper, 'install_code', lambda: writes.add(install_gpu_helper.LIB))
+    monkeypatch.setattr(install_gpu_helper.grp, 'getgrgid', lambda gid: type('Group', (), {'gr_name': 'backend'}))
+    monkeypatch.setattr(install_gpu_helper.shutil, 'which', lambda name: f'/usr/bin/{name}')
     monkeypatch.setattr(install_gpu_helper.subprocess, 'run', lambda *args, **options: type('Done', (), {'returncode': 1}))
     monkeypatch.setattr('dirigentenstab.gpu_control.NativeHost', lambda parent: type('Host', (), {'profiles': lambda self: {}})())
     native_setup.guest_ssh()

@@ -318,3 +318,8 @@ def test_virtual_environment_belongs_to_the_owner_of_the_checkout(tmp_path, monk
     assert len(made) == 3
     assert all(options['user'] == tmp_path.stat().st_uid and options['umask'] == 0o022 for options in made)
     assert 'configure_app.py' in calls[-1][0] and 'user' not in calls[-1][1]  # needs root for secrets and the volume
+
+
+def test_no_test_reaches_the_real_sudo():
+    done = subprocess.run(['sudo', '-n', 'true'], capture_output=True, text=True)
+    assert done.returncode == 97 and 'A test called sudo' in done.stderr
