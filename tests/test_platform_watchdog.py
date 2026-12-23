@@ -342,10 +342,26 @@ def test_memory_and_swap_thresholds_and_overrides(paths, monkeypatch):
                                  'Host swap high: 6.0 GB of 8.0 GB used, limit 75%']
     meminfo(paths, swap=0, swap_free=0)
     assert wd.resources()[1] == []
-    monkeypatch.setitem(wd.CONFIG, 'HOST_MIN_AVAILABLE_MEMORY_MB', '30000')
+    meminfo(paths, available=6551, swap_free=0)  # just below twice the memory limit
+    assert wd.resources()[1] == ['Host swap high: 8.0 GB of 8.0 GB used, limit 75%']
+    meminfo(paths, available=6552, swap_free=0)
+    assert wd.resources()[1] == []
     monkeypatch.setitem(wd.CONFIG, 'HOST_MAX_SWAP_USED_PCT', '0')
     meminfo(paths, swap_free=8000)
+    assert wd.resources()[1] == []  # an explicit swap limit does not bypass the memory condition
+    monkeypatch.setitem(wd.CONFIG, 'HOST_MIN_AVAILABLE_MEMORY_MB', '30000')
+    meminfo(paths, swap_free=8000)
     assert [issue.split(':')[0] for issue in wd.resources()[1]] == ['Host memory low', 'Host swap high']
+
+
+@pytest.mark.parametrize('available, issues', [
+    (17408, []),  # idle pages in swap with plenty of memory
+    (4096, ['Host swap high: 6.6 GB of 8.0 GB used, limit 75%']),
+])
+def test_high_swap_is_reported_only_when_memory_is_short(paths, available, issues):
+    meminfo(paths, available=available, swap_free=1434)
+    status, _ = run(data())
+    assert status['issues'] == issues and status['healthy'] is (not issues)
 
 
 def test_disk_thresholds_report_each_file_system_once(paths, monkeypatch):

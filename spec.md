@@ -199,6 +199,8 @@ account or registration system; roles come solely from CloudStack.
   agent for a new conversation), saved about 500 ms after typing stops, restored when the
   conversation or agent opens, and cleared on send. Text only (image attachments are not kept), at
   most 64 KiB, drafts older than 30 days are dropped, and storage failures are ignored.
+  After a short loss of connection the page catches up without a reload: it shows the current state, and
+  text typed meanwhile stays in the message field.
 - Each human and agent message shows a small quiet action row (visible on hover on desktop, always
   subtly visible on touch; reserved height, so no layout shift; on touch devices each of its buttons,
   the code copy button and the round icon buttons take at least 44x44 px, without a taller row): a relative time from the stored
@@ -939,10 +941,12 @@ guest licensing service, or development-workload orchestration to V1.
   first in `issues` and makes the status unhealthy. It only observes and warns: it
   never kills processes, stops VMs or frees memory. Default limits: available
   memory below a tenth of the host's (at least 2 GB, a quarter on hosts under
-  8 GB; at most 8 GB), swap more than 75% used, free disk space below a tenth of
-  the file system (at most 20 GB). `HOST_MIN_AVAILABLE_MEMORY_MB`,
+  8 GB; at most 8 GB), swap more than 75% used while available memory is below
+  twice the memory limit (idle pages left in swap are normal), free disk space
+  below a tenth of the file system (at most 20 GB). `HOST_MIN_AVAILABLE_MEMORY_MB`,
   `HOST_MAX_SWAP_USED_PCT` and `HOST_MIN_FREE_DISK_GB` in `.env` override them
-  once the watchdog installer has run again.
+  once the watchdog installer has run again. `HOST_MAX_SWAP_USED_PCT` changes only
+  the swap percentage: the memory condition still applies.
 - The hub refuses, before anything is sent, an agent, MCP export or owner-approved
   request that would take more host memory than the memory limit leaves: deploy
   (also from a backup or as a VNF appliance) unless `startvm=false`, start of a

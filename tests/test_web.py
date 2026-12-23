@@ -2157,3 +2157,38 @@ def test_composer_and_server_share_one_message_limit():
     assert runtime.MAX_MESSAGE == web_chat.MAX_MESSAGE == 32768
     source = inspect.getsource(web_chat)
     assert 'maxlength={MAX_MESSAGE}' in source and '16000' not in source
+
+
+def test_a_reconnected_page_gets_the_current_state_in_place_of_the_updates_it_missed():
+    from collections import deque
+    from types import SimpleNamespace
+    from weakref import WeakValueDictionary
+
+    from nicegui.outbox import Outbox, deleted
+
+    from dirigentenstab import web
+
+    assert Outbox.try_rewind is web.resend_missed
+
+    class Element:
+        pass
+
+    transcript, dialog, status = Element(), Element(), Element()
+    client = SimpleNamespace(id='page', elements={1: transcript, 2: dialog, 3: status})
+    outbox = object.__new__(Outbox)
+    outbox._client, outbox._enqueue_event, outbox._loaded_components = (lambda: client), None, {'dialog'}
+    client.check_existence = lambda: None
+    outbox.updates = WeakValueDictionary({1: transcript, 3: status})  # changed while the page was away
+    outbox.messages = deque([('page', 'notify', {'message': 'later'})])
+    missed = [('update', {1: {'children': [10]}, 4: {'tag': 'div'}}), ('load_js_components', {'components': []}),
+              ('update', {2: {'tag': 'nicegui-dialog'}, 5: None}), ('run_javascript', {'code': 'scroll()'})]
+    outbox.message_history = deque((7 + n, 0, ('page', kind, data | {'_id': 7 + n})) for n, (kind, data) in enumerate(missed))
+    outbox.next_message_id = 11
+    outbox.try_rewind(7)
+    assert outbox.next_message_id == 7
+    # The elements as they are now, once; the lost dialog component is named again before the dialog is used.
+    assert dict(outbox.updates) == {1: transcript, 2: dialog, 3: status, 4: deleted, 5: deleted}
+    assert outbox._loaded_components == set()
+    # Everything else keeps its order; the text typed meanwhile is put back last.
+    assert [data.get('code', data.get('message')) for _, _, data in outbox.messages] == [
+        'scroll()', 'later', 'window.dsDraft?.keep()']

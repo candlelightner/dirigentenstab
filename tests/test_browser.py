@@ -13,6 +13,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import weakref
 from pathlib import Path
 
 import pytest
@@ -35,6 +36,25 @@ def fixture_certificate_accepted(monkeypatch):
         return await launch(browser_type, *args, **kwargs)
 
     monkeypatch.setattr(playwright.BrowserType, 'launch', launch_accepting)
+
+
+@pytest.fixture(autouse=True)
+def closing_menus_take_no_clicks(monkeypatch):
+    """A closed menu stays on the page for 300 ms while it fades, and drops every click. A menu reopened within that time
+    first shows its old copy, because the new one needs an answer from the server: clicks on its items were lost. Without
+    pointer events the old copy fails Playwright's hit test, and click() waits for the new one."""
+    goto = playwright.Page.goto
+    prepared = weakref.WeakSet()
+
+    async def goto_prepared(page, *args, **kwargs):
+        if page not in prepared:
+            prepared.add(page)
+            await page.add_init_script("""{ const sheet = new CSSStyleSheet();
+                sheet.replaceSync('.q-menu[class*="-leave-active"], .q-menu[class*="-leave-active"] * { pointer-events: none !important }');
+                document.adoptedStyleSheets.push(sheet); }""")
+        return await goto(page, *args, **kwargs)
+
+    monkeypatch.setattr(playwright.Page, 'goto', goto_prepared)
 
 
 async def test_browser_accepts_the_fixture_certificate_without_retrying(browser_app):
@@ -228,6 +248,17 @@ def conversation_name(title):
     return re.compile(r'(^|\s)' + re.escape(title) + r'( · Pinned)? · [^·]+$')
 
 
+async def filter_conversations(page, text):
+    """Type into the conversation select as a person does: open it first. While the list is closed, a changed label
+    (marker, age) replaces the text of the field, also between the two steps of fill(): the filter was then appended to
+    the label and matched nothing."""
+    select = page.get_by_label('Conversation', exact=True)
+    if await select.get_attribute('aria-expanded') != 'true':
+        await select.click()
+    await playwright.expect(select).to_have_attribute('aria-expanded', 'true')
+    await select.fill(text)
+
+
 async def click_settled(locator):
     """Click once the element has stopped moving inside the viewport. Drawer and dialog transitions can leave an
     otherwise visible, stable-looking element offscreen or under a fading overlay, which makes click() retry until
@@ -344,7 +375,7 @@ async def test_browser_secure_login_direct_chat_history_provider_and_logout(brow
         assert all(secret not in content for secret in PRIVATE_VALUES)
         await page.get_by_role('button', name='New conversation', exact=True).click()
         await page.get_by_text(output, exact=True).wait_for(state='detached')
-        await page.get_by_label('Conversation', exact=True).fill('Inspect the research VM')
+        await filter_conversations(page, 'Inspect the research VM')
         await page.get_by_role('option', name=conversation_name('Inspect the research VM')).click()
         await page.get_by_text(output, exact=True).wait_for()
         await open_sidebar(page)
@@ -412,7 +443,7 @@ async def test_browser_composer_draft_survives_reload_and_clears_on_send(browser
         await page.get_by_role('button', name='New conversation', exact=True).click()
         await playwright.expect(message).to_have_value('')
         await message.fill('Second draft')
-        await page.get_by_label('Conversation', exact=True).fill('Draft for a new conversation')
+        await filter_conversations(page, 'Draft for a new conversation')
         await page.get_by_role('option', name=conversation_name('Draft for a new conversation')).click()
         await playwright.expect(message).to_have_value('Follow-up draft')
         await page.wait_for_timeout(700)
@@ -442,8 +473,7 @@ async def test_browser_remembers_last_open_conversation_per_agent(browser_app):
             await page.get_by_text(title, exact=True).last.wait_for()
             await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).wait_for()
             await page.get_by_role('button', name='New conversation', exact=True).click()
-        selector = page.get_by_label('Conversation', exact=True)
-        await selector.fill('First research conversation')
+        await filter_conversations(page, 'First research conversation')
         await page.get_by_role('option', name=conversation_name('First research conversation')).click()
         await page.locator('.q-message').get_by_text('First research conversation', exact=True).wait_for()
         await message.fill('Unsent research draft')
@@ -656,7 +686,7 @@ async def test_browser_long_task_completes_without_budget_pause_and_restores(bro
         await page.get_by_text('Bounded lifecycle complete', exact=True).wait_for()
         await page.reload()
         await wait_ready(page)
-        await page.get_by_label('Conversation', exact=True).fill('bounded lifecycle')
+        await filter_conversations(page, 'bounded lifecycle')
         await page.get_by_role('option', name=conversation_name('bounded lifecycle')).click()
         await page.get_by_text('Bounded lifecycle complete', exact=True).wait_for()
         await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).wait_for()
@@ -1094,7 +1124,7 @@ async def test_browser_thinking_settings_follow_model_metadata_and_pending_anima
         await wait_ready(page)
         assert not await indicator.is_visible()
         await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
-        await page.get_by_label('Conversation', exact=True).fill('thinking indicator')
+        await filter_conversations(page, 'thinking indicator')
         await page.get_by_role('option', name=conversation_name('thinking indicator')).click()
         await page.get_by_text('Pending response complete.', exact=True).wait_for()
         assert not await indicator.is_visible()
@@ -1122,7 +1152,7 @@ async def test_browser_stop_agent_current_and_restored_running_conversation(brow
                 await page.reload()
                 await wait_ready(page)
                 await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
-                await page.get_by_label('Conversation', exact=True).fill(title)
+                await filter_conversations(page, title)
                 await page.get_by_role('option', name=conversation_name(title)).click()
                 await page.get_by_role('button', name='Stop conversation', exact=True).wait_for()
             await page.get_by_role('button', name='Stop conversation', exact=True).click()
@@ -1212,7 +1242,7 @@ async def test_browser_compaction_configuration_and_context_meter_persist(browse
         await page.reload()
         await wait_ready(page)
         await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
-        await page.get_by_label('Conversation', exact=True).fill(title)
+        await filter_conversations(page, title)
         await page.get_by_role('option', name=conversation_name(title)).click()
         await playwright.expect(meter).not_to_be_visible()
         await playwright.expect(page.get_by_role('button', name='Stop conversation', exact=True)).not_to_be_visible()
@@ -1235,7 +1265,7 @@ async def test_browser_compaction_configuration_and_context_meter_persist(browse
         await page.reload()
         await wait_ready(page)
         await page.get_by_role('button', name='Agent details', exact=True).get_by_text('Research Admin', exact=True).wait_for()
-        await page.get_by_label('Conversation', exact=True).fill(title)
+        await filter_conversations(page, title)
         await page.get_by_role('option', name=conversation_name(title)).click()
         await page.get_by_role('button', name='Run details', exact=True).click()
         await page.get_by_text('Context usage unavailable for this activity.', exact=True).wait_for()
@@ -1312,7 +1342,7 @@ async def test_browser_independent_conversations_interrupt_and_logout(browser_ap
             # A marker-driven option refresh can re-render the open popup between mousedown and mouseup under load,
             # which silently drops the click; retry the selection instead of waiting out the whole timeout.
             for attempt in range(3):
-                await page.get_by_label('Conversation', exact=True).fill(title)
+                await filter_conversations(page, title)
                 await page.get_by_role('option', name=conversation_name(title)).click()
                 try:
                     await page.locator(f'.conversation[data-operation-id="{run(title)["id"]}"]').wait_for(timeout=8000)
@@ -1321,7 +1351,7 @@ async def test_browser_independent_conversations_interrupt_and_logout(browser_ap
                     if attempt == 2:
                         raise
         async def conversation_options():
-            await page.get_by_label('Conversation', exact=True).fill('')
+            await filter_conversations(page, '')
             await playwright.expect(page.get_by_role('option')).to_have_count(2)
             await page.get_by_role('option', name=conversation_name('stop fixture first independent conversation')).wait_for()
             await page.get_by_role('option', name=conversation_name('stop fixture second independent conversation')).wait_for()
@@ -1407,7 +1437,7 @@ async def test_browser_large_running_history_keeps_socket_and_transcript_nodes(b
         browser = await p.chromium.launch()
         page = await browser.new_page(ignore_https_errors=True)
         await login(page, url)
-        await page.get_by_label('Conversation', exact=True).fill('Large history fixture')
+        await filter_conversations(page, 'Large history fixture')
         await page.get_by_role('option', name=conversation_name('Large history fixture')).click()
         await page.get_by_text('Previous answer 149', exact=True).wait_for()
         await page.evaluate("window.socketFailures = []; window.socket.on('disconnect', reason => socketFailures.push(reason))")
@@ -1423,7 +1453,7 @@ async def test_browser_large_running_history_keeps_socket_and_transcript_nodes(b
         # Reopening an active conversation must use the same incremental refresh path.
         await page.reload()
         await wait_ready(page)
-        await page.get_by_label('Conversation', exact=True).fill('Large history fixture')
+        await filter_conversations(page, 'Large history fixture')
         await page.get_by_role('option', name=conversation_name('Large history fixture')).click()
         await page.get_by_text('Heartbeat 0.', exact=False).wait_for()
         await page.evaluate("window.retainedMessage = document.querySelector('.q-message'); window.socketFailures = []; window.socket.on('disconnect', reason => socketFailures.push(reason))")
@@ -2481,8 +2511,8 @@ async def test_browser_agent_mcp_export_key_is_shown_once_with_snippets_and_revo
         async def open_log_option():
             # The filtered popup is not re-filtered when a poll adds the new conversation, so retype until it is listed.
             for _ in range(10):
-                await page.get_by_label('Conversation', exact=True).fill('')
-                await page.get_by_label('Conversation', exact=True).fill('MCP')
+                await filter_conversations(page, '')
+                await filter_conversations(page, 'MCP')
                 try:
                     await option.wait_for(timeout=3000)
                     return
@@ -4116,7 +4146,11 @@ async def test_browser_first_run_leads_from_the_first_provider_to_the_first_vm(b
             await playwright.expect(dialog.get_by_label('Preset (fills in protocol and address)', exact=True)).to_be_hidden()
             await dialog.get_by_label('API key (blank keeps existing)', exact=True).fill('test-key')
             await dialog.get_by_role('button', name='Discover models', exact=True).click()
-            await dialog.get_by_text(re.compile(r'^3 model\(s\) discovered')).wait_for()
+            try:
+                await dialog.get_by_text(re.compile(r'^3 model\(s\) discovered')).wait_for()
+            except playwright.TimeoutError as error:  # seen once in CI: "rejected the API key" although the page had sent it
+                raise AssertionError('The provider received ' + repr([
+                    (path, headers.get('x-api-key')) for path, headers in zip(claude.paths, claude.headers, strict=False)])) from error
             await dialog.get_by_role('button', name='Test tool calling', exact=True).click()
             await dialog.get_by_text(re.compile('Tool calling: True')).wait_for()
             await dialog.get_by_role('button', name='Close', exact=True).click()
@@ -4647,3 +4681,101 @@ async def test_browser_touch_targets_are_finger_sized_without_a_taller_chat(brow
     assert 0 <= code - plain <= 4, (code, plain)
     assert heights[True] == heights[False], heights
     assert set(heights[True]['rows']) == {18}, heights
+
+
+async def route_websocket(page, route):
+    """Let `route(websocket, server)` decide what passes between the page and the server, for every connection."""
+    async def connect(websocket):
+        await route(websocket, websocket.connect_to_server())
+    await page.route_web_socket(re.compile('socket[.]io'), connect)
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_shows_the_newest_state_after_missed_updates_and_a_reconnect(browser_app, width, height):
+    # The line dies while a run is being drawn: the page misses those updates, and the run ends before it is back.
+    # NiceGUI sent the end first and the missed updates after it, so the page showed a finished run as active for good.
+    url, state = browser_app
+    from dirigentenstab.store import Store
+
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    online, missed = asyncio.Event(), asyncio.Event()
+    online.set()
+    dead, lines = False, []
+
+    async def route(websocket, server):
+        await online.wait()
+        lines[:] = [websocket, server]
+        websocket.on_message(server.send)
+
+        def deliver(message):
+            if not dead:
+                websocket.send(message)
+            elif 'Background work accepted.' in message:
+                missed.set()
+        server.on_message(deliver)
+
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': width, 'height': height})
+        await route_websocket(page, route)
+        await login(page, url)
+        await page.evaluate('window.samePage = true')
+        message = page.get_by_label('Message', exact=True)
+        await message.fill('background fixture')
+        send = page.get_by_role('button', name='Send', exact=True)
+        await playwright.expect(send).to_be_enabled()
+        dead = True
+        await send.click()
+        await asyncio.wait_for(missed.wait(), 20)
+        online.clear()
+        for end in lines:
+            closing = end.close()
+            if closing is not None:
+                await closing
+        await message.fill('Written while offline')
+        for _ in range(100):  # the server keeps an absent page for 3 s: the run takes 2 s
+            if store.one("SELECT 1 FROM chat_runs WHERE status='completed'"):
+                break
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)  # the server draws the end of the run for the absent page
+        dead = False
+        online.set()
+        await page.get_by_text('Background work accepted. Background work completed.', exact=True).wait_for()
+        await page.wait_for_timeout(1500)  # anything old would follow the newest state
+        await playwright.expect(page.locator('.thinking-indicator')).to_be_hidden()
+        await playwright.expect(page.get_by_role('button', name='Stop conversation', exact=True)).to_be_hidden()
+        await playwright.expect(page.locator('.q-message')).to_have_count(2)
+        await playwright.expect(message).to_have_value('Written while offline')
+        await playwright.expect(send).to_be_enabled()
+        assert await page.evaluate('window.samePage')  # caught up without a reload
+        await browser.close()
+
+
+async def test_browser_domain_reopens_at_once_over_a_slow_connection(browser_app):
+    # The domain used to stay selected until the server had heard of the closed dialog: a click within that round trip
+    # only unselected it.
+    url, _ = browser_app
+    delay = 0
+
+    async def route(websocket, server):
+        def forward(send):
+            return lambda message: asyncio.get_running_loop().call_later(delay, send, message)
+        websocket.on_message(forward(server.send))
+        server.on_message(forward(websocket.send))
+
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        await route_websocket(page, route)
+        await login(page, url)
+        await page.locator('.q-drawer .sidebar-show-domains').click()
+        await page.get_by_label('Search agents and domains', exact=True).fill('Foreign')
+        await click_tree_node(page, 'Foreign Empty')
+        dialog = page.get_by_role('dialog')
+        await dialog.get_by_label('Agent name', exact=True).wait_for()
+        delay = 0.5
+        await dialog.get_by_role('button', name='Close', exact=True).click()
+        await dialog.wait_for(state='hidden')
+        await page.locator('.q-drawer .q-tree').get_by_text('Foreign Empty', exact=True).click()
+        await dialog.get_by_label('Agent name', exact=True).wait_for()
+        await browser.close()
