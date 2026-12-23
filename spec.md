@@ -631,6 +631,9 @@ current compaction settings.
   does: with the owner's click the hub syncs the built-in
   `agent-shell-host` skill on the root Main Agent and starts a new conversation asking it to prepare the host
   (Docker, image, isolated network, sshd drop-in, firewall, tag) or, when re-running, to check and repair it idempotently.
+  The image is either built on the host from `docker/agent-shell/` or pulled from the published
+  `ghcr.io/candlelightner/dirigentenstab-shell` (amd64; weekly `latest`, one tag per release) and tagged locally;
+  the hub only ever uses the local name.
   Opening the terminal needs only the normal right to operate the agent: the hub connects with the
   host's managed key and runs fixed `sudo -n docker` commands (never a host shell for the human):
   it ensures container `ws-<agent id>` from image `dirigentenstab-shell:latest` on the
