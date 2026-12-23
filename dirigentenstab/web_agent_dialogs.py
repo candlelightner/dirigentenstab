@@ -959,9 +959,10 @@ def setup_agent_dialogs(ctx):
                     selected_conversation = state['conversation']
                     selected_draft = ctx.prompt.value or ''
                     await ctx.show_agent(agent['id'])
-                    if selected_conversation:
-                        await ctx.render_history(await runtime.restore(await actor(), selected_conversation))
-                        ctx.prompt.set_value(selected_draft)
+                    if selected_conversation and state['conversation'] == selected_conversation:
+                        await ctx.redraw(await actor(), selected_conversation)
+                        if state['conversation'] == selected_conversation:
+                            ctx.prompt.set_value(selected_draft)
                     if not dialog.is_deleted:
                         dialog.close()
                 finally:
