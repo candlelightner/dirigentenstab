@@ -35,6 +35,8 @@ python -m playwright install --with-deps --only-shell --no-remove chromium
 python -m pytest -q -m browser tests/test_browser.py -n 2 --timeout=120 --basetemp=browser-results
 ```
 
+If a change is visible in the images of the README, retake them with `python scripts/readme_images.py` and look at each one; [docs/TESTING.md](docs/TESTING.md#images-of-the-readme) says how they are made.
+
 Every fix needs a test that fails without it, where practical. [docs/TESTING.md](docs/TESTING.md) explains the test layers, known timing problems and how to change the locked dependencies.
 
 ## Branch and pull request
@@ -43,6 +45,8 @@ Every fix needs a test that fails without it, where practical. [docs/TESTING.md]
 2. Keep the diff to one topic. Database changes are a new numbered file in `dirigentenstab/migrations/` and keep existing data.
 3. Open a pull request against `main`. Its title becomes a line of the release notes, so say what changes for the user. The label `enhancement`, `bug` or `documentation` puts it into that section; a maintainer adds it if you cannot.
 4. The `test`, `container` and `chromium` checks must pass.
+
+Merging a version change in `pyproject.toml` publishes `ghcr.io/candlelightner/dirigentenstab:<version>` and creates its release tag; pushing an explicit version tag also works. Neither deploys anything to a host.
 
 Never commit secrets, `.env`, databases, logs, host names, addresses or other details of a real installation.
 
