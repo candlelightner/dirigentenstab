@@ -3,7 +3,7 @@
 
 import os
 
-from native_setup import ROOT, STATE, install_network_config, run, save
+from native_setup import ROOT, STATE, install_network_config, maintenance, run, save
 
 
 def install():
@@ -12,9 +12,10 @@ def install():
     os.umask(0o077)
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     install_network_config()
-    save('/usr/local/libexec/dirigentenstab-console.py',
+    timer, service = maintenance.unit_files(maintenance.CONSOLE_UNIT)
+    save(maintenance.program(maintenance.CONSOLE_UNIT),
          (ROOT / 'scripts/console_forwarding.py').read_text(), 0o755)
-    save('/etc/systemd/system/dirigentenstab-console.service', '''[Unit]
+    save(service, '''[Unit]
 Description=Private Tailscale to CloudStack VM forwarding
 Wants=network-online.target tailscaled.service cloudstack-agent.service cloudstack-management.service
 After=network-online.target tailscaled.service cloudstack-agent.service cloudstack-management.service dirigentenstab-network.service
@@ -32,7 +33,7 @@ PrivateTmp=yes
 [Install]
 WantedBy=multi-user.target
 ''', 0o644)
-    save('/etc/systemd/system/dirigentenstab-console.timer', '''[Unit]
+    save(timer, '''[Unit]
 Description=Repair scoped Tailscale VM rules after asynchronous firewall initialization
 
 [Timer]
@@ -44,11 +45,10 @@ AccuracySec=1s
 WantedBy=timers.target
 ''', 0o644)
     run('systemctl', 'daemon-reload')
-    run('systemd-analyze', 'verify', '/etc/systemd/system/dirigentenstab-console.service',
-        '/etc/systemd/system/dirigentenstab-console.timer')
-    run('systemctl', 'enable', 'dirigentenstab-console.service')
-    run('systemctl', 'enable', '--now', 'dirigentenstab-console.timer')
-    run('systemctl', 'start', 'dirigentenstab-console.service')
+    run('systemd-analyze', 'verify', str(service), str(timer))
+    run('systemctl', 'enable', service.name)
+    run('systemctl', 'enable', '--now', timer.name)
+    run('systemctl', 'start', service.name)
     print('Tailscale VM access persistence installed; native services were not restarted.')
 
 

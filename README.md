@@ -18,28 +18,25 @@ CloudStack owns domains, permissions, quotas, KVM, storage, templates, consoles,
 
 ## Install
 
-Ubuntu Server 24.04 LTS with hardware KVM, at least 8 GiB available memory and 50 GiB free disk is required for native installation. Review the preflight output before installation on an existing server.
+With an existing CloudStack 4.23 or later you need a Linux host with Docker, a CloudStack API key and four lines in `.env`:
 
 ```sh
 git clone https://github.com/candlelightner/dirigentenstab.git
 cd dirigentenstab
-cp .env.example .env
-nano .env
-sudo ./setup.sh --preflight
-sudo ./setup.sh --install
+# create .env and the key file as shown in docs/INSTALLATION.md
+sudo ./setup.sh --install --existing
 sudo docker compose up -d
-sudo ./setup.sh --verify
 ```
 
-The default application address is **https://localhost:3000**, bound to **127.0.0.1:3000**. Choose a free port in `.env` when another service uses 3000. Setup creates a local TLS certificate, a separate encryption master key, a persistent Docker volume, a dedicated CloudStack domain administrator Main Agent, and a separate Global Admin with its own native root administrator account. Use the CloudStack human administrator identity to sign in. There is no public registration.
+[Installation](docs/INSTALLATION.md) describes this step by step, and the full installation of CloudStack and the app on an empty Ubuntu 24.04 server. Setup first checks everything, names all problems at once and changes nothing until they are solved.
 
-For an existing CloudStack installation, use `sudo ./setup.sh --install --existing`; provide the private endpoint and a root-private administrator API credential file as described in [installation](docs/INSTALLATION.md). This path does not install or reconfigure the hypervisor.
+The default application address is **https://localhost:3000**, bound to **127.0.0.1:3000**. Choose a free port in `.env` when another service uses 3000. Setup creates a local TLS certificate, a separate encryption master key, a persistent Docker volume, a dedicated CloudStack domain administrator Main Agent, and a separate Global Admin with its own native root administrator account. Use the CloudStack human administrator identity to sign in. There is no public registration.
 
 Existing installations can add Global Admin without rotating Main Agent keys or changing its history:
 `sudo .venv/bin/python scripts/admin.py provision-global-admin` (authenticate as the human CloudStack root administrator).
 Global Admin appears above the existing tree and initially copies Main Agent's model/thinking/compaction settings while enabling all central provider, MCP server/tool and owner SSH access. Save individual settings to narrow these defaults; running provisioning again preserves them. Native APIs, including `createServiceOffering` and `updateServiceOffering` with `domainid=public`, run with the selected agent's own identity. Host GPU policies remain enforced.
 
-Configure a provider in the web UI, set an optional **Request timeout (seconds)** (10–1800 s, default 60 s for slow local inference), run **Test tool calling**, and assign its model to an agent. OpenAI-compatible Chat Completions and Responses are supported. Local inference is a separate service; see the [tested llama.cpp example](docs/LOCAL_INFERENCE.md) and [troubleshooting](docs/TROUBLESHOOTING.md). No commercial API is required.
+Configure a provider in the web UI, set an optional **Request timeout (seconds)** (10–1800 s, default 60 s for slow local inference), run **Test tool calling**, and assign its model to an agent. OpenAI-compatible Chat Completions, OpenAI Responses and Claude's own API (Anthropic Messages, with prompt caching) are supported; presets for OpenAI, Claude, OpenRouter, Ollama and llama.cpp fill in protocol and address. After the first sign-in, a short guide leads from the first provider to the first message and VM. If the test fails, it names the cause and quotes the provider's message. Local inference is a separate service; see the [tested llama.cpp example](docs/LOCAL_INFERENCE.md) and [troubleshooting](docs/TROUBLESHOOTING.md). No commercial API is required.
 
 ## Agent prompts, skills and external tools
 
@@ -101,7 +98,7 @@ See [recovery](docs/RECOVERY.md) for what each command does and how to continue 
 - Guest SSH uses a dedicated non-root user, a unique per-VM client key and a verified host-key pin. Transfers are confined to the agent's application workspace. No Docker socket or arbitrary host directories are mounted in the application.
 - Infrastructure operations can change or delete resources within the agent's CloudStack permissions. Only configure agents and providers you intend to authorize.
 
-Read [architecture](docs/ARCHITECTURE.md), [security](docs/SECURITY.md), [skills guide](docs/SKILLS.md), [troubleshooting](docs/TROUBLESHOOTING.md), [recovery](docs/RECOVERY.md), and [testing](docs/TESTING.md) before operating a cloud containing valuable data.
+Read [architecture](docs/ARCHITECTURE.md), [security](docs/SECURITY.md), [skills guide](docs/SKILLS.md), [sharing agent setups](docs/AGENT_SETUPS.md), [troubleshooting](docs/TROUBLESHOOTING.md), [recovery](docs/RECOVERY.md), and [testing](docs/TESTING.md) before operating a cloud containing valuable data.
 
 Moving from Agentor: the operator-only [workspace migration](docs/MIGRATION.md) and [conversation import](docs/HISTORY_MIGRATION.md) retain the original VMs and volumes for rollback. Imported conversations are read-only references; continuing starts a fresh model conversation.
 

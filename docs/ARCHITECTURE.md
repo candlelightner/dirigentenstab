@@ -12,7 +12,7 @@ Every agent gets a distinct CloudStack account in its own domain and one encrypt
 
 ## Execution
 
-Pydantic AI builds the selected Chat Completions or Responses model using a reusable encrypted provider configuration. Model messages, tool events and action checkpoints are encrypted in SQLite and owned by the human and agent. Submitting a message durably saves it before launching an in-process background task. Browser lifetime and human session expiry do not control accepted execution: an internal identity authorizes each subsequent action with the acting agent’s own native credentials.
+Pydantic AI builds the selected Chat Completions, Responses or Anthropic Messages model (`claude.py`) using a reusable encrypted provider configuration. Model messages, tool events and action checkpoints are encrypted in SQLite and owned by the human and agent. Submitting a message durably saves it before launching an in-process background task. Browser lifetime and human session expiry do not control accepted execution: an internal identity authorizes each subsequent action with the acting agent’s own native credentials.
 
 Each conversation has an independent execution, including conversations on the same agent. New messages and Stop affect only that conversation. On application startup, work interrupted by restart resumes from saved history; explicit owner stops and agent pauses remain paused. Interrupted tool exchanges are closed with an unknown-outcome result instead of replaying pending tool calls. The model receives saved action details and inspection tools, including inspection/binding of its managed VM or template operations. It decides whether to investigate, explicitly retry, continue safe work or pause for the owner.
 

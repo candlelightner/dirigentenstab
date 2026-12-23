@@ -77,6 +77,9 @@ def model_settings(provider, model_id, level):
         return {}
     if not isinstance(level, str) or not LEVEL.fullmatch(level):
         raise ValueError('Invalid thinking level')
+    if provider['protocol'] == 'anthropic':
+        return ({'anthropic_thinking': {'type': 'disabled'}} if level == 'off' else
+                {'anthropic_thinking': {'type': 'adaptive'}, 'anthropic_effort': level})
     if _deepseek(provider) and provider['protocol'] == 'chat':
         settings = {'extra_body': {'thinking': {'type': 'disabled' if level == 'off' else 'enabled'}}}
         if level not in {'off', 'on'}:

@@ -2488,7 +2488,7 @@ class Service:
                             headers=_UNSET, timeout_seconds=_UNSET):
         if identity.get('_agent_id') or identity['type'] != 1:
             raise PermissionError('Provider configuration requires platform administrator')
-        if protocol not in {'chat', 'responses'} or not name.strip() or len(name) > 100:
+        if protocol not in {'chat', 'responses', 'anthropic'} or not name.strip() or len(name) > 100:
             raise ValueError('Invalid provider name or protocol')
         provider_id = provider_id or str(uuid.uuid4())
         base_url = endpoint(base_url)

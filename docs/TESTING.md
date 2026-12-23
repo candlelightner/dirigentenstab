@@ -52,7 +52,7 @@ CI workflows (`.github/workflows/ci.yaml` and `.github/workflows/browser.yaml`) 
 
 ```yaml
 container:
-  image: ghcr.io/candlelightner/dirigentenstab:test-runner-py3.12-pw1.64.1-b576d8176bc1d7d0@sha256:dab8447633e731e1c50977ed67eace55ed6417df5b351dc0d0060534e377f4f7
+  image: ghcr.io/candlelightner/dirigentenstab:test-runner-py3.12-pw1.64.1-b0a5bdddcdd61c10@sha256:95953864cefd4a5ad09c3988470954a052b5e7eef6ae87e4ee1730210a2aef56
 ```
 
 - **Image composition**: `Dockerfile.test-runner` bakes Python 3.12, CloudMonkey 6.6.0, locked dependencies, and Playwright Chromium and Firefox browser binaries (`/ms-playwright`) into `/opt/venv`.

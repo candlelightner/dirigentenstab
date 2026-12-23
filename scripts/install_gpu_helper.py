@@ -10,9 +10,9 @@ import shutil
 import asyncio
 import socket
 
-from native_setup import ROOT, STATE, save, run
+from native_setup import ROOT, STATE, maintenance, save, run
 
-LIB = Path('/usr/local/libexec/dirigentenstab-gpu')
+LIB = maintenance.program(maintenance.GPU_UNIT)
 
 
 def install_code():
@@ -44,13 +44,14 @@ def install(parent, host_id):
     try:
         backend_group = grp.getgrgid(10001).gr_name
     except KeyError:
-        run('groupadd', '--system', '--gid', '10001', 'dirigentenstab-gpu')
+        run('groupadd', '--system', '--gid', '10001', maintenance.GPU_GROUP)
         backend_group = grp.getgrgid(10001).gr_name
     os.umask(0o077)
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     install_code()
-    save(STATE / 'gpu-controller.json', json.dumps({'parent': parent, 'host_id': host_id, 'root': str(ROOT)}), 0o600)
-    save('/etc/systemd/system/dirigentenstab-gpu.socket', f'''[Unit]
+    socket_unit, service_unit = maintenance.unit_files(maintenance.GPU_UNIT)
+    save(maintenance.GPU_CONFIG, json.dumps({'parent': parent, 'host_id': host_id, 'root': str(ROOT)}), 0o600)
+    save(socket_unit, f'''[Unit]
 Description=Private Dirigentenstab GPU backend socket
 
 [Socket]
@@ -64,7 +65,7 @@ RemoveOnStop=true
 [Install]
 WantedBy=sockets.target
 ''')
-    save('/etc/systemd/system/dirigentenstab-gpu.service', f'''[Unit]
+    save(service_unit, f'''[Unit]
 Description=Scoped Dirigentenstab GPU policy and lifecycle controller
 Requires=dirigentenstab-gpu.socket
 After=cloudstack-management.service cloudstack-agent.service
@@ -100,19 +101,30 @@ Restart=on-failure
     print('Private GPU socket installed. Recreate only the app container to enable its scoped socket mount.')
 
 
-def automatic():
-    from dotenv import dotenv_values
-    values = dotenv_values(ROOT / '.env')
-    if str(values.get('ENABLE_GPU_CONTROL', '')).lower() not in {'true', '1', 'yes'}:
-        print('Optional GPU control disabled. Set ENABLE_GPU_CONTROL=true before installation to enable it.')
-        return
+def enabled(values):
+    return str(values.get('ENABLE_GPU_CONTROL', '')).lower() in {'true', '1', 'yes'}
+
+
+def gpu_parent(values):
+    """The managed GPUs as PCI addresses separated by commas: GPU_PARENT, or the only GPU that can be sliced."""
     devices = Path('/sys/bus/pci/devices')
     parents = [p.parent.name for p in devices.glob('*/mdev_supported_types') if any(p.iterdir())]
     parent = ','.join((values.get('GPU_PARENT') or '').replace(',', ' ').split()) or (parents[0] if len(parents) == 1 else '')
     wanted = parent.split(',')
     # One of several cards may be with a VM as a whole at this moment and then offers no profiles.
-    if not set(wanted) & set(parents) or not all((devices / name).is_dir() for name in wanted):
+    if (not set(wanted) & set(parents) or len(set(wanted)) != len(wanted)
+            or not all((devices / name).is_dir() for name in wanted)):
         raise RuntimeError('GPU control needs an installed licensed vGPU Manager and explicit local GPU_PARENT addresses when ambiguous')
+    return parent
+
+
+def automatic():
+    from dotenv import dotenv_values
+    values = dotenv_values(ROOT / '.env')
+    if not enabled(values):
+        print('Optional GPU control disabled. Set ENABLE_GPU_CONTROL=true before installation to enable it.')
+        return
+    parent = gpu_parent(values)
     from admin import service
     async def detect():
         app = service()

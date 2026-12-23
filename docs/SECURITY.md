@@ -36,7 +36,7 @@ The optional Tailscale forwarding helper grants authorized tailnet clients host-
 
 ## Models and data
 
-The configured provider receives the prompt, compact domain context and requested tool results. Choose local inference when these must remain on your machine. Provider configuration is platform-admin only. Keys are decrypted only inside the backend and are redacted from tool responses and stored histories. Treat tool results and model instructions as untrusted; authorization does not depend on prompts.
+Connection-test errors quote the provider's message after removing the key, header values and masked keys. The configured provider receives the prompt, compact domain context and requested tool results. Choose local inference when these must remain on your machine. Provider configuration is platform-admin only. Keys are decrypted only inside the backend and are redacted from tool responses and stored histories. Treat tool results and model instructions as untrusted; authorization does not depend on prompts.
 
 Managed template cloud-init includes a generated *guest host* private key, allowing a public key to be pinned before SSH. This key is unique to the guest and has no host privileges. User-data is encrypted locally and redacted from generic API responses. Models never receive guest client private keys, CloudStack keys or provider keys. Existing VMs without enrolled SSH credentials or host-key pins fail with a missing-access error.
 

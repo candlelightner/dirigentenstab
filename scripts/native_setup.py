@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Conservative native Ubuntu installer. Does not change the host uplink or SSH."""
+"""Set the app up for an existing CloudStack (--existing), or install CloudStack on this server first (--install).
+
+All checks run before anything on the host is changed. Does not change the host uplink or SSH.
+"""
 import argparse
+import errno
 import ipaddress
 import json
 import os
@@ -10,25 +14,48 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
+import sqlite3
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
-from network_config import load_network
-
+if sys.version_info < (3, 12):
+    sys.exit(f'ERROR: Setup needs Python 3.12 or newer; python3 is {platform.python_version()} here. Use a system that '
+             'has it, for example Ubuntu 24.04 or Debian 13. Nothing was changed.')
 ROOT = Path(__file__).resolve().parent.parent
-NETWORK_CONFIG = load_network(ROOT / '.env')
+sys.path.insert(0, str(ROOT))
+sys.dont_write_bytecode = True  # root must not leave files in the checkout
+# Standard library only, like everything used before the virtual environment exists.
+from dirigentenstab import maintenance  # noqa: E402
+from dirigentenstab.settings import Settings, dashboard_endpoint, endpoint  # noqa: E402
+from dirigentenstab.signing import sign  # noqa: E402
+from network_config import DEFAULTS, load_network  # noqa: E402
+
+try:
+    NETWORK_CONFIG, NETWORK_PROBLEMS = load_network(ROOT / '.env'), []
+except ValueError as exc:  # reported with all other problems; install_network_config() refuses these values
+    NETWORK_CONFIG, NETWORK_PROBLEMS = DEFAULTS, str(exc).splitlines()
 STATE = Path('/var/lib/dirigentenstab/setup')
 VERSION = '4.23.0.0'
 BRIDGE = NETWORK_CONFIG['CLOUDSTACK_BRIDGE']
 NETWORK = ipaddress.ip_network(NETWORK_CONFIG['CLOUDSTACK_NETWORK'])
 ADDRESS = NETWORK_CONFIG['CLOUDSTACK_GATEWAY']
+CREDENTIALS = STATE / 'cloudstack-admin.json'  # written by zone_setup.py
+NATIVE_UNITS = ['cloudstack-management.service', 'cloudstack-agent.service', 'mysql.service', 'nfs-server.service',
+                'rpcbind.service', 'rpcbind.socket']
+# What the agents' domain and accounts are made with. The key-pair APIs are new in CloudStack 4.23.
+NEEDED_APIS = {'createDomain', 'createAccount', 'registerUserKeys', 'listUserKeys', 'deleteUserKeys'}
 
 
-def run(*args, input=None, check=True, quiet=False):
+def run(*args, input=None, check=True, quiet=False, owner=None):
+    """`owner` is the status of a file: the command then runs as the user it belongs to, not as root."""
+    drop = {'user': owner.st_uid, 'group': owner.st_gid, 'extra_groups': [], 'umask': 0o022} if owner else {}
     result = subprocess.run(args, input=input, text=True, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, timeout=1800,
+                            stderr=subprocess.STDOUT, timeout=1800, **drop,
                             env={**os.environ, 'DEBIAN_FRONTEND': 'noninteractive',
                                  'NEEDRESTART_MODE': 'l'})
     if STATE.exists():
@@ -85,47 +112,292 @@ def properties(path, values):
     save(path, old)
 
 
-def check_routes(routes):
+def look(*args):
+    """Output of a command that only reads, or None if it is missing or fails. Not logged, unlike run()."""
+    return maintenance.run(*args, check=False)
+
+
+def route_problems(routes, existing=False):
+    app = ipaddress.ip_network(NETWORK_CONFIG['APP_NETWORK'])
     for route in routes:
-        if route.get('dst') == 'default' or route.get('dev') == BRIDGE:
+        if route.get('dst') == 'default':
             continue
-        subnet = ipaddress.ip_network(route['dst'], strict=False)
+        subnet, device = ipaddress.ip_network(route['dst'], strict=False), route.get('dev') or ''
+        if subnet.overlaps(app) and not device.startswith('br-'):  # br-: Docker's own bridge of an earlier start
+            yield (f'APP_NETWORK {app} conflicts with the route {route["dst"]} ({device}). Set APP_NETWORK and '
+                   'APP_ADDRESS in .env to a free private network.')
+        if existing or device == BRIDGE:
+            continue
         if subnet.overlaps(NETWORK):
-            raise RuntimeError(f'Private network {NETWORK} conflicts with route {route["dst"]}. Use a separately prepared CloudStack network/host.')
-        if route.get('dev') != 'cloud0' and subnet.overlaps(ipaddress.ip_network('169.254.0.0/16')):
-            raise RuntimeError('Existing link-local route conflicts with the CloudStack control network; prepare a separate KVM host.')
+            yield (f'Private network {NETWORK} conflicts with route {route["dst"]}. Set the CLOUDSTACK_* addresses in '
+                   '.env to a free private network.')
+        if device != 'cloud0' and subnet.overlaps(ipaddress.ip_network('169.254.0.0/16')):
+            yield 'Existing link-local route conflicts with the CloudStack control network; prepare a separate KVM host.'
+
+
+def complaint(rule, *args, **values):
+    """What one of the app's own rules for settings objects to, or None."""
+    try:
+        rule(*args, **values)
+    except ValueError as exc:
+        return str(exc)
+
+
+def setting_problems(env, existing):
+    yield from (f'{problem}. Correct it in .env.' for problem in NETWORK_PROBLEMS)
+    origin = env.get('PUBLIC_ORIGIN', '')
+    if wrong := complaint(endpoint, origin) or complaint(lambda: urllib.parse.urlsplit(origin).port):
+        yield f'PUBLIC_ORIGIN must be the address you open in the browser, such as https://localhost:3000. {wrong}.'
+    else:
+        address = urllib.parse.urlsplit(origin)
+        host = f'[{address.hostname}]' if ':' in address.hostname else address.hostname
+        exact = f'https://{host}' + (f':{address.port}' if address.port not in (None, 443) else '')
+        if address.scheme != 'https':
+            yield (f'PUBLIC_ORIGIN must start with https://, because sign-in cookies need it: {exact}. Setup makes a '
+                   'certificate by itself.')
+        elif origin.rstrip('/') != exact:
+            yield f'PUBLIC_ORIGIN must be written exactly as browsers send it, without a path: {exact}'
+        yield from name_problems('PUBLIC_ORIGIN', address.hostname)
+    url = env.get('CLOUDSTACK_URL', '')
+    if wrong := complaint(endpoint, url):
+        yield f'CLOUDSTACK_URL must be the API address, such as http://192.0.2.10:8080/client/api. {wrong}.'
+    if (interface := env.get('CLOUDSTACK_UI_URL')) and (wrong := complaint(dashboard_endpoint, interface)):
+        yield f'CLOUDSTACK_UI_URL: {wrong}. Correct it or leave it empty.'
+    if wrong := complaint(Settings, url, origin, instance_name=env.get('INSTANCE_NAME', '')):
+        yield f'{wrong}.'
+    if wrong := complaint(lambda: Settings(url, origin, session_seconds=int(env.get('SESSION_SECONDS') or 3600))):
+        yield f'SESSION_SECONDS must be a positive whole number. {wrong}.'
+    for network in filter(None, (value.strip() for value in env.get('SSH_NETWORKS', '').split(','))):
+        if wrong := complaint(ipaddress.ip_network, network):
+            yield f'SSH_NETWORKS must list networks such as 10.1.0.0/16, separated by commas. {wrong}.'
+
+
+def name_problems(key, name):
+    try:
+        socket.getaddrinfo(name, None)
+    except OSError:
+        yield (f'{key}: this host cannot resolve the name {name}. Correct the name, or add it to your DNS or to '
+               '/etc/hosts.')
+
+
+def port_problems(env, existing):
+    address, port = env.get('BIND_ADDRESS') or '127.0.0.1', env.get('BIND_PORT') or '3000'
+    if not re.fullmatch(r'[0-9]{1,5}', port) or not 0 < int(port) < 65536:
+        yield f'BIND_PORT must be a port number from 1 to 65535, not {port!r}.'
+        return
+    try:
+        with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET) as listener:
+            # Without this, connections that were just closed count as a busy port.
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((address, int(port)))
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            yield f'BIND_ADDRESS {address} is not usable on this host: {exc.strerror}.'
+        elif f':{port}->8088/tcp' not in (look('docker', 'ps', *maintenance.APP_CONTAINER, '--format', '{{.Ports}}') or ''):
+            yield (f'Port {port} on {address} is used by another program (`sudo ss -ltnp` shows it). Set a free '
+                   'BIND_PORT in .env, and the same port in PUBLIC_ORIGIN.')
+
+
+def docker_problems(env, existing):
+    if not shutil.which('docker'):
+        if existing:
+            yield ('Docker is not installed. Install Docker Engine with its Compose plugin: '
+                   'https://docs.docker.com/engine/install/')
+        elif shutil.which('containerd'):
+            yield ('Existing containerd detected. Install a compatible Docker Engine/Compose without replacing that '
+                   'service, then retry.')
+        return
+    if look('docker', 'version', '--format', '{{.Server.Version}}') is None:
+        yield 'Docker does not answer. Start it: sudo systemctl start docker'
+    if look('docker', 'compose', 'version') is None:
+        yield ('Docker has no Compose plugin. Install docker-compose-plugin from Docker, or docker-compose-v2 from '
+               'Ubuntu.')
+
+
+def app_database():
+    """The database of an earlier installation, or None."""
+    data = maintenance.volume() if shutil.which('docker') else None
+    path = Path(data or '/nonexistent', maintenance.DATABASE)
+    return path if path.exists() else None
+
+
+def data_problems(env, existing):
+    """An earlier installation's data must still have its keys: setup never replaces them."""
+    paths = {name: ROOT / (env.get(key) or default) for name, (key, default) in maintenance.SECRETS.items()}
+    if app_database() and not paths['master_key'].exists():
+        yield (f'The volume {maintenance.VOLUME} holds a database, but its master key {paths["master_key"]} is missing. '
+               'Restore the key or a backup.')
+    present = [paths[name] for name in ('tls.crt', 'tls.key') if paths[name].exists()]
+    if len(present) == 1:
+        yield f'Only {present[0]} exists of the TLS certificate and its key. Restore the other file, or move this one away.'
+
+
+def needs_credentials():
+    """Whether the agents' accounts in CloudStack are still to be made; later runs do without the administrator's key."""
+    if not (path := app_database()):
+        return True
+    with maintenance.open_read_only(path) as conn:
+        try:
+            # limits.GLOBAL_ADMIN_AGENT, whose module needs installed packages: the last account setup makes
+            return not conn.execute("SELECT 1 FROM agents WHERE id='00000000000000000000000000000002'").fetchone()
+        except sqlite3.OperationalError:  # no tables yet
+            return True
+
+
+def credentials_path(env):
+    return ROOT / (env.get('CLOUDSTACK_BOOTSTRAP_CREDENTIALS_FILE') or CREDENTIALS)
+
+
+def cloudstack_problems(env, existing):
+    path = credentials_path(env)
+    if not existing:
+        if path != CREDENTIALS and not path.exists():
+            yield (f'CLOUDSTACK_BOOTSTRAP_CREDENTIALS_FILE names {path}, which does not exist. Leave it empty: setup '
+                   'makes the key itself.')
+        return
+    url, credentials = env.get('CLOUDSTACK_URL', '').rstrip('/'), None
+    if needs_credentials():
+        example = '{"apikey": "...", "secretkey": "..."}'
+        try:
+            credentials = json.loads(path.read_text())
+            credentials = {key: credentials[key] for key in ('apikey', 'secretkey')}
+        except FileNotFoundError:
+            yield (f'The CloudStack API key is missing. Write the key pair of a root administrator to {path} as '
+                   f'{example}, or name another file in CLOUDSTACK_BOOTSTRAP_CREDENTIALS_FILE.')
+        except (ValueError, KeyError, TypeError):
+            credentials = None
+            yield f'{path} must have exactly this form: {example}'
+        else:
+            if path.stat().st_mode & 0o077:
+                yield f'{path} can be read by other users. Run: sudo chmod 600 {path}'
+    if complaint(endpoint, url):
+        return  # already reported
+    host = urllib.parse.urlsplit(url).hostname
+    if host in ('localhost', '::1') or host.startswith('127.'):
+        yield (f'CLOUDSTACK_URL uses {host}, which inside the container is the container itself. Use an address of the '
+               'CloudStack management server in your network.')
+        return
+    if unknown := list(name_problems('CLOUDSTACK_URL', host)):
+        yield from unknown
+        return
+    for level, text in maintenance.cloudstack_api(url):
+        if level == 'fail':
+            yield (f'CloudStack at {url}: {text}. Check CLOUDSTACK_URL (it usually ends in /client/api), the management '
+                   'server and firewalls.')
+            return
+    if not credentials:
+        return
+    request = urllib.request.Request(url, headers=maintenance.CLIENT, data=urllib.parse.urlencode(
+        sign({'command': 'listApis', 'response': 'json'}, credentials)).encode())
+    try:
+        with urllib.request.urlopen(request, timeout=30) as reply:
+            allowed = {api['name'] for api in json.load(reply)['listapisresponse'].get('api', [])}
+    except urllib.error.HTTPError as exc:
+        yield (f'CloudStack does not accept the API key in {path} (status {exc.code}). Check both parts of it, and that '
+               'the clocks of both hosts agree.')
+        return
+    if missing := NEEDED_APIS - allowed:
+        yield (f'The API key in {path} cannot be used for setup: missing {", ".join(sorted(missing))}. Use the key of a '
+               'root administrator; CloudStack must be 4.23 or later.')
+
+
+def gpu_problems(env, existing):
+    import install_gpu_helper
+    if not install_gpu_helper.enabled(env):
+        return
+    try:
+        install_gpu_helper.gpu_parent(env)
+    except RuntimeError as exc:
+        yield f'{exc}. Set ENABLE_GPU_CONTROL=false if you do not need vGPUs; it can be added later.'
+    if existing and not CREDENTIALS.exists():
+        yield f'GPU control reads the CloudStack administrator API key from {CREDENTIALS}. Save it there (chmod 600).'
+
+
+def host_problems(env, existing):
+    memory = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines())
+    available = int(memory['MemAvailable'].split()[0]) // 1024
+    x86 = platform.machine() in {'x86_64', 'amd64'}
+    if existing:
+        image = env.get('IMAGE', '')
+        if not x86 and (not image or maintenance.released(image)):
+            yield (f'The published image is for x86-64, this host is {platform.machine()}. Build the image here and name '
+                   'it in IMAGE.')
+        if not (ROOT / '.venv/bin/python').exists() and look(sys.executable, '-c', 'import ensurepip') is None:
+            yield 'Python cannot create virtual environments. On Debian and Ubuntu: sudo apt install python3-venv'
+        # A running app already has its memory.
+        if available < 1024 and not look('docker', 'ps', '--quiet', *maintenance.APP_CONTAINER):
+            yield f'Only {available} MiB of memory are available; the app needs 1 GiB.'
+        folder = Path(look('docker', 'info', '--format', '{{.DockerRootDir}}') or '/var/lib/docker')
+        if (disk := maintenance.free(folder)) < 3 * maintenance.GIB:
+            yield f'Only {maintenance.size(disk)} are free at {folder}; the app and its image need 3 GiB.'
+        return
+    osinfo = dict(line.split('=', 1) for line in Path('/etc/os-release').read_text().splitlines() if '=' in line)
+    if osinfo.get('ID', '').strip('"') != 'ubuntu' or osinfo.get('VERSION_ID', '').strip('"') != '24.04':
+        yield 'Native installation supports Ubuntu 24.04 LTS. Use --existing for another CloudStack host.'
+    if not x86:
+        yield 'This native installer pins the x86-64 system templates. Use --existing with a separately prepared host.'
+    if not Path('/dev/kvm').exists() or not re.search(r'\b(vmx|svm)\b', Path('/proc/cpuinfo').read_text()):
+        yield 'Hardware KVM is unavailable; enable CPU virtualization in firmware.'
+    # Once CloudStack runs, it and its VMs have taken their share.
+    if not (STATE / 'services.done').exists():
+        disk = shutil.disk_usage('/var/lib').free // 2**30
+        if available < 8192:
+            yield f'Insufficient memory: {available} MiB are available, CloudStack needs 8 GiB (8192 MiB).'
+        if disk < 50:
+            yield f'Insufficient disk space: {disk} GiB are free at /var/lib, CloudStack needs 50 GiB.'
+    if (STATE / 'packages.done').exists():
+        return
+    if shutil.which('virsh') and look('virsh', '-c', 'qemu:///system', 'list', '--all', '--name'):
+        yield 'Existing libvirt VMs detected; use an empty KVM host or --existing. No VM is adopted or deleted.'
+    for unit in NATIVE_UNITS:
+        override = maintenance.UNITS / unit
+        if override.exists() and not (override.is_symlink() and os.readlink(override) == '/dev/null'):
+            yield f'Existing override {override}; inspect it manually before native installation.'
+    if (STATE / 'packages.started').exists():
+        return
+    mysql_data = Path('/var/lib/mysql')
+    if mysql_data.is_dir() and any(mysql_data.iterdir()):
+        yield ('Existing MySQL data detected. Use --existing or a separately prepared CloudStack host; no database is '
+               'adopted or upgraded.')
+    for service in ['nfs-server', 'rpcbind']:
+        if maintenance.active(service):
+            yield f'Existing {service} service detected; use --existing or a separate CloudStack host to preserve it.'
+
+
+def network_problems(env, existing):
+    if not NETWORK_PROBLEMS:  # otherwise the defaults stand in for the operator's addresses
+        yield from route_problems(json.loads(maintenance.run('ip', '-json', 'route')), existing)
+
+
+def problems(existing):
+    """Every reason known in advance why setup would fail. Only looks, and one failed check hides no other."""
+    path, found = ROOT / '.env', []
+    env = maintenance.env_values(path.read_text()) if path.exists() else {}
+    checks = {'This host': host_problems, 'Docker': docker_problems}
+    if env:
+        checks |= {'.env': setting_problems, 'The port': port_problems, 'The network': network_problems,
+                   'Existing data': data_problems, 'CloudStack': cloudstack_problems, 'GPU control': gpu_problems}
+    else:
+        found.append('There is no .env, or it is empty. docs/INSTALLATION.md shows what belongs in it.')
+    for subject, probe in checks.items():
+        try:
+            for problem in probe(env, existing):
+                found.append(problem)
+        except Exception as exc:
+            found.append(f'{subject} could not be checked: {exc or type(exc).__name__}')
+    return found
 
 
 def preflight(existing=False):
-    osinfo = dict(line.split('=', 1) for line in Path('/etc/os-release').read_text().splitlines() if '=' in line)
-    if osinfo.get('ID', '').strip('"') != 'ubuntu' or osinfo.get('VERSION_ID', '').strip('"') != '24.04':
-        raise RuntimeError('Native installation supports Ubuntu 24.04 LTS. Use --existing for another CloudStack host.')
-    if platform.machine() not in {'x86_64', 'amd64'}:
-        raise RuntimeError('This native installer pins the x86-64 system templates. Use --existing with a separately prepared host.')
-    if not existing and (not Path('/dev/kvm').exists() or not re.search(r'\b(vmx|svm)\b', Path('/proc/cpuinfo').read_text())):
-        raise RuntimeError('Hardware KVM is unavailable; enable CPU virtualization in firmware.')
-    memory = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines())
-    available = int(memory['MemAvailable'].split()[0]) // 1024
-    disk = shutil.disk_usage('/var/lib').free // 2**30
-    if not existing and (available < 8192 or disk < 50):
-        raise RuntimeError(f'Insufficient resources: {available} MiB available RAM, {disk} GiB free disk. Need 8 GiB and 50 GiB.')
-    routes = json.loads(run('ip', '-json', 'route'))
-    check_routes(routes)
-    if not existing and shutil.which('virsh'):
-        domains = run('virsh', '-c', 'qemu:///system', 'list', '--all', '--name', check=False).strip()
-        if domains and not (STATE / 'packages.done').exists():
-            raise RuntimeError('Existing libvirt VMs detected; use an empty KVM host or --existing. No VM is adopted or deleted.')
-    mysql_data = Path('/var/lib/mysql')
-    if not existing and mysql_data.is_dir() and any(mysql_data.iterdir()) and not (STATE / 'packages.started').exists() and not (STATE / 'packages.done').exists():
-        raise RuntimeError('Existing MySQL data detected. Use --existing or a separately prepared CloudStack host; no database is adopted or upgraded.')
-    if not existing and not (STATE / 'packages.started').exists() and not (STATE / 'packages.done').exists():
-        for service in ['nfs-server', 'rpcbind']:
-            if run('systemctl', 'is-active', service, check=False).strip() == 'active':
-                raise RuntimeError(f'Existing {service} service detected; use --existing or a separate CloudStack host to preserve it.')
-    print(f'Ubuntu 24.04; KVM={Path("/dev/kvm").exists()}; available RAM={available} MiB; free disk={disk} GiB')
-    print('Existing virtualization:', run('pgrep', '-a', 'qemu-system', check=False).split(' -')[0] or 'none')
-    print('Existing ports:', run('ss', '-lnt').strip())
-    print('PCI/NVIDIA inventory:', run('lspci', '-nn', check=False).strip())
+    if found := problems(existing):
+        raise RuntimeError(f'Setup cannot start; nothing was changed. Correct {"this" if len(found) == 1 else "these"} '
+                           'and run it again:\n' + '\n'.join(f'  {i}. {text}' for i, text in enumerate(found, 1)))
+    print('All checks passed.')
+    if existing:
+        return
+    print('Existing virtualization:', (look('pgrep', '-a', 'qemu-system') or 'none').split(' -')[0])
+    print('Existing ports:', look('ss', '-lnt'))
+    print('PCI/NVIDIA inventory:', look('lspci', '-nn'))
     print(f'Native plan: dedicated {BRIDGE} {ADDRESS}/{NETWORK.prefixlen}, local storage, private native CloudStack services.')
     print('Host uplink, SSH, Incus, NVIDIA/vGPU, Cloudflare Tunnel and Tailscale are preserved.')
 
@@ -160,11 +432,7 @@ def repositories():
 
 
 def packages():
-    for service in ['cloudstack-management', 'cloudstack-agent', 'mysql', 'nfs-server', 'rpcbind', 'rpcbind.socket']:
-        unit = service if service.endswith('.socket') else service + '.service'
-        override = Path('/etc/systemd/system') / unit
-        if override.exists() and not (override.is_symlink() and os.readlink(override) == '/dev/null'):
-            raise RuntimeError(f'Existing override for {service}; inspect manually before native installation.')
+    for unit in NATIVE_UNITS:  # preflight() refuses to start over an operator's own unit files
         run('systemctl', 'mask', unit)
     run('apt-get', 'install', '-y', '--no-install-recommends',
         f'cloudstack-management={VERSION}', f'cloudstack-agent={VERSION}',
@@ -216,22 +484,23 @@ def network():
 
 
 def install_network_config():
-    save('/usr/local/libexec/network_config.py', (ROOT / 'scripts/network_config.py').read_text(), 0o644)
-    save('/etc/dirigentenstab-network.env',
+    if NETWORK_PROBLEMS:
+        raise RuntimeError('Correct .env first: ' + '; '.join(NETWORK_PROBLEMS))
+    save(maintenance.LIBEXEC / 'network_config.py', (ROOT / 'scripts/network_config.py').read_text(), 0o644)
+    save(maintenance.NETWORK_CONFIG,
          ''.join(f'{key}={value}\n' for key, value in NETWORK_CONFIG.items()), 0o600)
 
 
 def guest_ssh():
     """Install scoped SSH and native-SG routed guest forwarding without restarting native services."""
     install_network_config()
-    save('/usr/local/libexec/dirigentenstab-guest-ssh.py',
-         (ROOT / 'scripts/guest_ssh_forwarding.py').read_text(), 0o755)
-    for kind in ('service', 'timer'):
-        save(f'/etc/systemd/system/dirigentenstab-guest-ssh.{kind}',
-             (ROOT / f'scripts/guest-ssh-forwarding.{kind}').read_text())
+    unit = maintenance.GUEST_SSH_UNIT
+    save(maintenance.program(unit), (ROOT / 'scripts/guest_ssh_forwarding.py').read_text(), 0o755)
+    for path in maintenance.unit_files(unit):
+        save(path, (ROOT / f'scripts/guest-ssh-forwarding{path.suffix}').read_text())
     run('systemctl', 'daemon-reload')
-    run('systemctl', 'enable', '--now', 'dirigentenstab-guest-ssh.timer')
-    run('systemctl', 'start', 'dirigentenstab-guest-ssh.service')
+    run('systemctl', 'enable', '--now', f'{unit}.timer')
+    run('systemctl', 'start', f'{unit}.service')
 
 
 def gpu_control():
@@ -323,12 +592,14 @@ def prepare_application():
         run('systemctl', 'enable', '--now', 'docker')
     run('docker', 'compose', 'version')
     environment = ROOT / '.venv'
+    # The checkout's owner uses it for `dirigentenstab update` and the like; made by root, it would be closed to them.
+    owner = (environment if environment.exists() else ROOT).stat()
     if not (environment / 'bin/python').exists():
-        run(sys.executable, '-m', 'venv', str(environment))
-    run(str(environment / 'bin/pip'), 'install', '--require-hashes', '-r', str(ROOT / 'requirements.lock'))
-    run(str(environment / 'bin/pip'), 'install', '--no-deps', '--no-build-isolation', '-e', str(ROOT))
+        run(sys.executable, '-m', 'venv', str(environment), owner=owner)
+    run(str(environment / 'bin/pip'), 'install', '--require-hashes', '-r', str(ROOT / 'requirements.lock'), owner=owner)
+    run(str(environment / 'bin/pip'), 'install', '--no-deps', '--no-build-isolation', '-e', str(ROOT), owner=owner)
     # The application owns .env, master-key creation and its CloudStack identity bootstrap.
-    result = subprocess.run([str(environment / 'bin/python'), str(ROOT / 'scripts/configure_app.py'), '--resume'], check=False)
+    result = subprocess.run([str(environment / 'bin/python'), str(ROOT / 'scripts/configure_app.py')], check=False)
     if result.returncode:
         raise RuntimeError('Application configuration incomplete. Correct .env/prerequisites and rerun --existing; CloudStack is preserved.')
 
@@ -337,20 +608,21 @@ def verify_existing():
     python = ROOT / '.venv/bin/python'
     if not python.exists():
         raise RuntimeError('Run --install --existing to prepare the application first.')
-    code = '''import asyncio,json
+    code = '''import asyncio,json,sys
 from pathlib import Path
 from dotenv import dotenv_values
 from dirigentenstab.cloud import Cloud
 from dirigentenstab.settings import Settings
 v=dotenv_values('.env')
-p=Path(v['CLOUDSTACK_BOOTSTRAP_CREDENTIALS_FILE'])
+p=Path(sys.argv[1])
 if p.stat().st_mode & 0o077: raise SystemExit('Bootstrap credentials must remain private (chmod 600).')
 k=json.loads(p.read_text())
 c=Cloud(Settings(v['CLOUDSTACK_URL'],v['PUBLIC_ORIGIN']),{n:k[n] for n in ('apikey','secretkey')})
 asyncio.run(c.raw('listCapabilities'))
 print('Existing CloudStack API verified; native services were not changed.')
 '''
-    if subprocess.run([str(python), '-c', code], cwd=ROOT, check=False).returncode:
+    env = maintenance.env_values((ROOT / '.env').read_text())
+    if subprocess.run([str(python), '-c', code, str(credentials_path(env))], cwd=ROOT, check=False).returncode:
         raise RuntimeError('Existing CloudStack API verification failed; check the private endpoint and bootstrap credential validity.')
 
 
@@ -366,11 +638,13 @@ def main():
     if os.geteuid() != 0:
         parser.error('Run with sudo. Preflight reads protected virtualization and network state.')
     os.umask(0o077)
+    if not args.verify and not args.guest_ssh:
+        preflight(existing=args.existing)
+        if args.preflight:
+            return
     STATE.mkdir(parents=True, exist_ok=True)
     if args.guest_ssh:
         guest_ssh()
-    elif args.preflight:
-        preflight(existing=args.existing)
     elif args.verify:
         verify_existing() if args.existing else verify()
     elif args.existing:
@@ -379,11 +653,11 @@ def main():
         if (STATE / 'services.done').exists():
             platform_watchdog()
         else:
-            print('Platform watchdog not installed: on the KVM host itself run sudo python3 scripts/install_platform_watchdog.py.')
+            print('Host health is not set up; the app works without it. On the KVM host itself you can add it: '
+                  'sudo python3 scripts/install_platform_watchdog.py.')
         prepare_application()
         gpu_control()
     else:
-        preflight()
         for name, action in [('repositories', repositories), ('packages', packages), ('network', network),
                              ('database', database), ('services', services)]:
             step(name, action)
@@ -400,6 +674,6 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+    except (RuntimeError, maintenance.Problem, OSError, subprocess.TimeoutExpired) as exc:
         print(f'ERROR: {exc}', file=sys.stderr)
         sys.exit(1)

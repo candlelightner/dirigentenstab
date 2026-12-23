@@ -1,4 +1,5 @@
-"""Host-side maintenance: `dirigentenstab update | backup | schedule | restore | doctor`; without one it runs the app.
+"""Host-side maintenance: `dirigentenstab update | backup | schedule | restore | doctor | uninstall`; without one
+it runs the app.
 
 The operator runs these from the release checkout, as the checkout's owner. Single steps that need root go through
 sudo: Docker, systemd, and the functions in ROOT_STEPS (the data volume and the secrets are readable by root only).
@@ -11,6 +12,7 @@ from contextlib import closing, suppress
 from datetime import UTC, datetime
 import errno
 import fcntl
+import grp
 import hashlib
 import http.client
 import io
@@ -48,14 +50,28 @@ VOLUME = 'dirigentenstab_data'
 STATE = Path('/var/lib/dirigentenstab')
 BACKUPS = STATE / 'backups'
 GPU_JOURNAL = STATE / 'gpu-control.db'
-PLATFORM_STATUS = STATE / 'platform/status.json'
+GPU_CONFIG = STATE / 'setup/gpu-controller.json'
+PLATFORM = STATE / 'platform'
+PLATFORM_STATUS = PLATFORM / 'status.json'
 SCHEDULE = STATE / 'backup-schedule.json'  # settings and result; the watchdog reads it too
+NETWORK_CONFIG = Path('/etc/dirigentenstab-network.env')
 CLOUDSTACK = Path('/etc/cloudstack')
 UNITS = Path('/etc/systemd/system')
 LIBEXEC = Path('/usr/local/libexec')
 GPU_UNIT = 'dirigentenstab-gpu'
 WATCHDOG_UNIT = 'dirigentenstab-platform-watchdog'
 BACKUP_UNIT = 'dirigentenstab-backup'
+GUEST_SSH_UNIT = 'dirigentenstab-guest-ssh'
+CONSOLE_UNIT = 'dirigentenstab-console'
+# Every host helper with its kinds of unit files. The installers write to the paths that helper_files() gives, and
+# `uninstall` removes them.
+HELPERS = {GPU_UNIT: ('socket', 'service'), WATCHDOG_UNIT: ('timer', 'service'), BACKUP_UNIT: ('timer', 'service'),
+           GUEST_SSH_UNIT: ('timer', 'service'), CONSOLE_UNIT: ('timer', 'service')}
+# These two serve the VMs, not only the app: their way to the Internet and their access through Tailscale.
+VM_NETWORK = (GUEST_SSH_UNIT, CONSOLE_UNIT)
+GPU_GROUP = 'dirigentenstab-gpu'
+APP_LABELS = ('--filter', 'label=com.docker.compose.project=dirigentenstab')
+APP_CONTAINER = (*APP_LABELS, '--filter', 'label=com.docker.compose.service=app')
 
 APP_USER = 10001
 DATABASE = 'dirigentenstab.db'
@@ -165,6 +181,13 @@ def open_read_only(path):
     return closing(sqlite3.connect(f'{Path(path).absolute().as_uri()}?mode=ro', uri=True, timeout=15))
 
 
+def free(path):
+    """Free bytes where `path` is, or will be created."""
+    while not path.exists():
+        path = path.parent
+    return shutil.disk_usage(path).free
+
+
 def integrity(conn):
     return conn.execute('PRAGMA integrity_check').fetchone()[0]
 
@@ -198,11 +221,6 @@ def inspect(root, data, full=False):
     def query(path, sql):
         with open_read_only(path) as conn:
             return conn.execute(sql).fetchone()[0]
-
-    def free(path):
-        while not path.exists():
-            path = path.parent
-        return shutil.disk_usage(path).free
 
     def certificate():
         return secret_paths(root, Path(root, '.env').read_text())['tls.crt'].read_text()
@@ -504,6 +522,93 @@ def swap(folder, root, data, image=None, only_database=False):
     return {'aside': str(aside), 'skipped': skipped}
 
 
+def unit_files(unit):
+    return [UNITS / f'{unit}.{kind}' for kind in HELPERS[unit]]
+
+
+def program(unit):
+    return LIBEXEC / (unit if unit == GPU_UNIT else f'{unit}.py')
+
+
+def helper_files(unit):
+    """Everything one helper has on the host. The program is last: by it, `doctor` and `update` see it as installed."""
+    settings = {GPU_UNIT: [GPU_CONFIG], WATCHDOG_UNIT: [PLATFORM], BACKUP_UNIT: [SCHEDULE]}.get(unit, [])
+    return [*unit_files(unit), *settings, program(unit)]
+
+
+def shared_files(units):
+    """The network settings go with the last of the helpers that read them."""
+    users = {WATCHDOG_UNIT, *VM_NETWORK}
+    if not users & set(units) or any(program(unit).exists() for unit in users - set(units)):
+        return []
+    return [LIBEXEC / 'network_config.py', NETWORK_CONFIG]
+
+
+def gpu_group():
+    try:
+        return grp.getgrnam(GPU_GROUP).gr_name
+    except KeyError:
+        return None
+
+
+def stored_data(root, data):
+    """What only `uninstall --data` deletes. The volume itself is Docker's to remove."""
+    beside = [folder / 'maintenance' for folder in (Path(data).parent, Path(data))] if data else []
+    return [*beside, *(Path(f'{GPU_JOURNAL}{suffix}') for suffix in ('', '-wal', '-shm')), BACKUPS,
+            Path(root, 'secrets'), Path(root, '.env')]
+
+
+def remains(root, data, units):
+    """What is still there of these helpers and of the data. Reads only."""
+    def present(paths):
+        return [str(path) for path in paths if os.path.lexists(path)]
+
+    root = Path(root)
+    env = (root / '.env').read_text() if (root / '.env').exists() else ''
+    try:
+        target = json.loads(SCHEDULE.read_text())['target']
+    except (OSError, ValueError, KeyError):
+        target = None
+    return {'helpers': present([path for unit in units for path in helper_files(unit)] + shared_files(units)),
+            'group': gpu_group(), 'vm_network': present(program(unit) for unit in VM_NETWORK if unit not in units),
+            'data': present(stored_data(root, data)), 'archives': target,
+            'elsewhere': present(path for path in secret_paths(root, env).values()
+                                 if root / 'secrets' not in Path(os.path.normpath(path)).parents)}
+
+
+def delete(path):
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def remove_helpers(units):
+    """Stop and delete these helpers, or whatever an interrupted installation or removal left of them."""
+    shared = shared_files(units)
+    for unit in units:
+        installed = [path.name for path in unit_files(unit) if path.exists()]
+        if installed:
+            run('systemctl', 'disable', '--quiet', '--now', *installed, sudo=True)
+        if unit in VM_NETWORK and program(unit).exists():
+            run('/usr/bin/python3', '-B', program(unit), '--remove', sudo=True)  # its firewall rules
+        if unit == BACKUP_UNIT and SCHEDULE.exists():
+            with suppress(OSError, ValueError, KeyError):  # the folder with the archives may not be mounted
+                Path(json.loads(SCHEDULE.read_text())['target'], MARKER).unlink()
+        for path in helper_files(unit):
+            delete(path)
+    for path in shared:
+        delete(path)
+    run('systemctl', 'daemon-reload', sudo=True)
+    if GPU_UNIT in units and gpu_group():
+        run('groupdel', GPU_GROUP, sudo=True)
+
+
+def remove_data(root, data):
+    for path in stored_data(root, data):
+        delete(path)
+
+
 def read_schedule():
     try:
         return json.loads(SCHEDULE.read_text())
@@ -575,7 +680,8 @@ def install_schedule(root, **changes):
     state = {'keep': 7, **old, 'root': root, **changes}
     if 'target' not in state:
         raise Problem('Name the folder for the archives: --to FOLDER')
-    folder, program = Path(state['target']), LIBEXEC / f'{BACKUP_UNIT}.py'
+    folder, copy = Path(state['target']), program(BACKUP_UNIT)
+    timer, service = unit_files(BACKUP_UNIT)
     if 'target' in changes:
         state['marker'] = mark_folder(folder)
         if old and old['target'] != state['target']:
@@ -587,9 +693,9 @@ def install_schedule(root, **changes):
         state['overdue'] = overdue_after(state['calendar'], time.time())
     for parent, mode in ((SCHEDULE.parent, 0o700), (LIBEXEC, 0o755)):
         parent.mkdir(mode=mode, parents=True, exist_ok=True)
-    write_file(program, Path(root, 'dirigentenstab/maintenance.py').read_bytes(), 0o644, 0, 0)
-    write_file(UNITS / f'{BACKUP_UNIT}.service', SERVICE.format(target=folder, program=program).encode(), 0o644, 0, 0)
-    write_file(UNITS / f'{BACKUP_UNIT}.timer', TIMER.format(calendar=state['calendar']).encode(), 0o644, 0, 0)
+    write_file(copy, Path(root, 'dirigentenstab/maintenance.py').read_bytes(), 0o644, 0, 0)
+    write_file(service, SERVICE.format(target=folder, program=copy).encode(), 0o644, 0, 0)
+    write_file(timer, TIMER.format(calendar=state['calendar']).encode(), 0o644, 0, 0)
     save_schedule(state)
     run('systemctl', 'daemon-reload', sudo=True)
     run('systemctl', 'enable', '--quiet', f'{BACKUP_UNIT}.timer', sudo=True)
@@ -599,14 +705,7 @@ def install_schedule(root, **changes):
 def remove_schedule():
     """Returns the folder with the archives, which stay."""
     state = read_schedule() or {}
-    run('systemctl', 'disable', '--quiet', '--now', f'{BACKUP_UNIT}.timer', sudo=True)
-    if state:
-        with suppress(OSError):
-            Path(state['target'], MARKER).unlink()
-    for path in (UNITS / f'{BACKUP_UNIT}.timer', UNITS / f'{BACKUP_UNIT}.service', SCHEDULE,
-                 LIBEXEC / f'{BACKUP_UNIT}.py'):  # the copy last: it is what counts as installed
-        path.unlink(missing_ok=True)
-    run('systemctl', 'daemon-reload', sudo=True)
+    remove_helpers([BACKUP_UNIT])
     return state.get('target')
 
 
@@ -696,7 +795,8 @@ def scheduled():
 
 
 ROOT_STEPS = {step.__name__: step for step in (inspect, archive, stage, discard, swap, install_schedule,
-                                               remove_schedule, schedule_facts)}
+                                               remove_schedule, schedule_facts, remains, remove_helpers,
+                                               remove_data)}
 
 
 def root_step(action, arguments):
@@ -709,7 +809,7 @@ def root_step(action, arguments):
 def root_main():
     action, arguments = sys.argv[1:]
     for number in SIGNALS:  # these take moments and must not stop halfway; the others clean up after themselves
-        moments = action in ('swap', 'install_schedule', 'remove_schedule')
+        moments = action in ('swap', 'install_schedule', 'remove_schedule', 'remove_helpers', 'remove_data')
         signal.signal(number, signal.SIG_IGN if moments else signal.default_int_handler)
     try:
         if action == 'scheduled':
@@ -904,7 +1004,7 @@ def gpu_installed():
 
 
 def gpu_outdated():
-    copy = LIBEXEC / 'dirigentenstab-gpu/app'
+    copy = program(GPU_UNIT) / 'app'
     package = [path.relative_to(ROOT) for path in (ROOT / 'dirigentenstab').rglob('*')
                if path.suffix in ('.py', '.sql')]
     return (any(differs(copy / path, ROOT / path) for path in package)
@@ -912,23 +1012,22 @@ def gpu_outdated():
 
 
 def watchdog_installed():
-    return (LIBEXEC / f'{WATCHDOG_UNIT}.py').exists()
+    return program(WATCHDOG_UNIT).exists()
 
 
 def watchdog_outdated():
     scripts = ROOT / 'scripts'
-    return (differs(LIBEXEC / f'{WATCHDOG_UNIT}.py', scripts / 'platform_watchdog.py')
+    return (differs(program(WATCHDOG_UNIT), scripts / 'platform_watchdog.py')
             or differs(LIBEXEC / 'network_config.py', scripts / 'network_config.py')
-            or any(differs(UNITS / f'{WATCHDOG_UNIT}.{kind}', scripts / f'platform-watchdog.{kind}')
-                   for kind in ('service', 'timer')))
+            or any(differs(path, scripts / f'platform-watchdog{path.suffix}') for path in unit_files(WATCHDOG_UNIT)))
 
 
 def schedule_installed():
-    return (LIBEXEC / f'{BACKUP_UNIT}.py').exists()
+    return program(BACKUP_UNIT).exists()
 
 
 def schedule_outdated():
-    return differs(LIBEXEC / f'{BACKUP_UNIT}.py', ROOT / 'dirigentenstab/maintenance.py')
+    return differs(program(BACKUP_UNIT), ROOT / 'dirigentenstab/maintenance.py')
 
 
 def refresh_host_tools(journal):
@@ -978,6 +1077,12 @@ def stop_writers():
     return helper
 
 
+def refuse_gpu_work(facts):
+    if facts['gpu_pending'] != 0:
+        raise Problem('A GPU operation is unfinished, or its record is unreadable: see Platform settings, GPU '
+                      'operation recovery.')
+
+
 def prepare_update(options, env):
     """All checks, and the image download. Returns the journal, or None if there is nothing to do."""
     image, origin = env.get('IMAGE', ''), env['PUBLIC_ORIGIN']
@@ -1010,9 +1115,7 @@ def prepare_update(options, env):
     facts = as_root(inspect, root=str(ROOT), data=data, full=True)
     if facts['integrity'] != 'ok':
         raise Problem(f"The database cannot be read or is damaged: {facts['integrity']}")
-    if facts['gpu_pending'] != 0:
-        raise Problem('A GPU operation is unfinished, or its record is unreadable: see Platform settings, GPU '
-                      'operation recovery.')
+    refuse_gpu_work(facts)
     # The volume gets the app's own copy before a migration and, on a rollback, the restored database.
     if (facts['data_free'] < 3 * facts['bytes'] + 3 * GIB or facts['backups_free'] < 2 * facts['bytes'] + GIB):
         raise Problem('Not enough free disk space for the image and the database copies.')
@@ -1204,10 +1307,12 @@ def show_schedule(facts):
         say('The platform watchdog is not installed, so the app cannot show an overdue backup; `doctor` does.')
 
 
-def confirm(question):
+def confirm(question, word=None):
+    """Ask for y or yes; with `word`, only that word typed out counts."""
     signal.signal(signal.SIGINT, signal.default_int_handler)  # Ctrl+C must end the prompt itself
     try:
-        return input(f'{question} [y/N] ').strip().lower() in ('y', 'yes')
+        answer = input(f'{question} ' if word else f'{question} [y/N] ').strip()
+        return answer == word if word else answer.lower() in ('y', 'yes')
     except (EOFError, KeyboardInterrupt):
         say('')
         return False
@@ -1259,9 +1364,98 @@ def restore(options):
     say(f'Restored and healthy. {kept}; delete that folder once you no longer need it.')
 
 
+def app_containers():
+    """Names of the app's containers, running or not, after checking that they belong to this checkout."""
+    if not shutil.which('docker'):
+        return []
+    names = []
+    for line in run('docker', 'ps', '--all', *APP_CONTAINER, '--format',
+                    '{{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}', sudo=True).splitlines():
+        name, _, folder = line.partition('\t')
+        if folder and Path(folder).resolve() != ROOT and Path(folder, 'compose.yaml').exists():
+            raise Problem(f'The app on this host was started from {folder}. Run the command there.')
+        names.append(name)
+    return names
+
+
+def uninstall(options):
+    """Remove the app and its helpers. Every step skips what is already gone, so it can be repeated at any point."""
+    require_owner()
+    units = [unit for unit in HELPERS if options.vm_network or unit not in VM_NETWORK]
+    containers = app_containers()
+    docker = shutil.which('docker')
+    networks = run('docker', 'network', 'ls', *APP_LABELS, '--format', '{{.Name}}', sudo=True).split() if docker else []
+    data = volume() if docker else None
+    refuse_gpu_work(as_root(inspect, root=str(ROOT), data=data))
+    found = as_root(remains, root=str(ROOT), data=data, units=units)
+    app = [*(f'container {name}' for name in containers), *(f'Docker network {name}' for name in networks),
+           *found['helpers'], *([f"system group {found['group']}"] if found['group'] else [])]
+    stored = [*([f'Docker volume {VOLUME} with the database: all conversations, settings and credentials']
+                if data else []), *found['data']]
+    if journal := read_journal():
+        say(f'WARNING: {recovery(journal)}')
+    if not app and not (options.data and stored):
+        say('Nothing of the app is installed on this host.')
+    if app:
+        say('This will be stopped and removed:\n' + '\n'.join(f'  {item}' for item in app))
+    if stored and not options.data:
+        say('Your data stays (`uninstall --data` deletes it):\n' + '\n'.join(f'  {item}' for item in stored))
+    for path in found['elsewhere']:
+        say(f'This secret is outside secrets/ and stays: {path}')
+    if found['archives']:
+        say(f"The archives of the scheduled backup stay: {found['archives']}")
+    if found['vm_network']:
+        say("These helpers stay, because the VMs' way to the Internet or your access to them can depend on them "
+            '(`uninstall --vm-network` removes them too):\n' + '\n'.join(f'  {path}' for path in found['vm_network']))
+    say('CloudStack with its VMs, networks and the accounts made for the agents, Docker with the downloaded images, '
+        f'and the checkout {ROOT} are not touched.')
+    if not app and not (options.data and stored):
+        return
+    if app and not confirm('Type "uninstall" to remove the app:', 'uninstall'):
+        raise Problem('Cancelled. Nothing was changed.')
+    if options.data and stored:
+        say('This data will be DELETED for good. Without a backup elsewhere, nothing brings it back:\n'
+            + '\n'.join(f'  {item}' for item in stored))
+        if not confirm('Type "delete data" to delete it:', 'delete data'):
+            raise Problem('Cancelled. Nothing was changed.')
+    if containers:
+        run('docker', 'stop', *containers, sudo=True)
+    try:  # again: agents went on working until now
+        refuse_gpu_work(as_root(inspect, root=str(ROOT), data=data))
+    except Problem:
+        if containers:
+            run('docker', 'start', *containers, sudo=True)
+        raise
+    as_root(remove_helpers, units=units)
+    if containers:
+        run('docker', 'rm', *containers, sudo=True)
+    for name in networks:
+        if run('docker', 'network', 'rm', name, sudo=True, check=False) is None:
+            say(f'WARNING: the Docker network {name} is used by another container and stays.')
+    if options.data:
+        if data:  # first: if another container uses it, nothing is deleted
+            run('docker', 'volume', 'rm', VOLUME, sudo=True)
+        as_root(remove_data, root=str(ROOT), data=data)
+        clear_journal()
+    say('The app is uninstalled. To install it again: sudo ./setup.sh --install --existing')
+
+
 def days_left(pem):
     from cryptography import x509
     return (x509.load_pem_x509_certificate(pem.encode()).not_valid_after_utc - datetime.now(UTC)).days
+
+
+def cloudstack_api(url):
+    request = urllib.request.Request(url + '?command=listCapabilities&response=json', headers=CLIENT)
+    try:
+        with urllib.request.urlopen(request, timeout=5) as reply:
+            status = reply.status
+    except urllib.error.HTTPError as exc:  # an unauthenticated call is answered with 401
+        status = exc.code
+    except OSError as exc:
+        yield 'fail', f'API not reachable ({exc})'
+        return
+    yield ('ok', 'API reachable') if status < 500 and status != 404 else ('fail', f'API answers with status {status}')
 
 
 def doctor(options):
@@ -1314,19 +1508,6 @@ def doctor(options):
         address = urlsplit(origin)
         yield from expiry(ssl.get_server_certificate((address.hostname, address.port or 443), timeout=5))
 
-    def cloudstack():
-        request = urllib.request.Request(env['CLOUDSTACK_URL'] + '?command=listCapabilities&response=json',
-                                         headers=CLIENT)
-        try:
-            with urllib.request.urlopen(request, timeout=5) as reply:
-                status = reply.status
-        except urllib.error.HTTPError as exc:  # an unauthenticated call is answered with 401
-            status = exc.code
-        except OSError as exc:
-            yield 'fail', f'API not reachable ({exc})'
-            return
-        yield ('ok', 'API reachable') if status < 500 else ('fail', f'API answers with status {status}')
-
     def gpu():
         if not gpu_installed():
             yield 'ok', 'not installed'
@@ -1365,7 +1546,7 @@ def doctor(options):
         check('App', health)
         check('Certificate at PUBLIC_ORIGIN', served)
     if env.get('CLOUDSTACK_URL'):
-        check('CloudStack', cloudstack)
+        check('CloudStack', lambda: cloudstack_api(env['CLOUDSTACK_URL']))
     check('GPU helper', gpu)
     check('Platform watchdog', watchdog)
     check('Scheduled backup', timer)
@@ -1444,6 +1625,11 @@ def main():
     command.add_argument('--yes', action='store_true', help='do not ask for confirmation')
     command = commands.add_parser('doctor', help='read-only checks; exit code 1 if one fails')
     command.add_argument('--no-sudo', action='store_true', help='skip the checks that need root')
+    command = commands.add_parser('uninstall', help='remove the app and its host helpers, after asking; keeps your data')
+    command.add_argument('--data', action='store_true', help='also delete the data volume, secrets/, .env and '
+                         f'{BACKUPS}, after asking again')
+    command.add_argument('--vm-network', action='store_true', help="also remove the helpers for the VMs' Internet and "
+                         'Tailscale access')
     options = parser.parse_args()
     if not (ROOT / 'compose.yaml').exists():
         sys.exit('Run this on the host, from the installation\'s checkout.')
@@ -1452,12 +1638,13 @@ def main():
     try:
         if options.command != 'doctor' and vars(options).get('time', True):  # both only look
             lock()
-        return {'update': update, 'backup': backup, 'schedule': schedule, 'restore': restore,
-                'doctor': doctor}[options.command](options)
+        return {'update': update, 'backup': backup, 'schedule': schedule, 'restore': restore, 'doctor': doctor,
+                'uninstall': uninstall}[options.command](options)
     except Interrupted:
         changed = options.command in ('update', 'restore')
         say('\nInterrupted. ' + (recovery(read_journal()) if changed else '`dirigentenstab schedule` shows what is set.'
-                                 if options.command == 'schedule' else 'Nothing was changed.'))
+                                 if options.command == 'schedule' else 'Run `dirigentenstab uninstall` again to see '
+                                 'what is left.' if options.command == 'uninstall' else 'Nothing was changed.'))
         return 130
     except (Problem, OSError) as exc:
         say(f'\nFAILED: {exc}')

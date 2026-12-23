@@ -55,7 +55,7 @@ def test_invalid_network_config_fails_before_any_host_mutation(tmp_path, key, va
 def test_installed_helpers_receive_only_validated_network_settings(monkeypatch):
     import native_setup
     writes = {}
-    monkeypatch.setattr(native_setup, 'save', lambda path, text, mode: writes.update({path: (text, mode)}))
+    monkeypatch.setattr(native_setup, 'save', lambda path, text, mode: writes.update({str(path): (text, mode)}))
     native_setup.install_network_config()
     config, mode = writes['/etc/dirigentenstab-network.env']
     assert mode == 0o600

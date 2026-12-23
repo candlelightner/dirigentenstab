@@ -3,7 +3,10 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:  # setup checks .env with the rules below before any package is installed
+    load_dotenv = None
 
 
 def endpoint(url: str) -> str:

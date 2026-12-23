@@ -1,12 +1,13 @@
 import json
 import math
+import re
 import time
 from contextlib import contextmanager
 
 import httpx
 from nicegui import ui
 
-from . import shell_image
+from . import agent_setup, shell_image
 from .diagnostics import diagnose
 from .gpu import FLAG_LABELS, FLAGS, PASSTHROUGH, describe_plan
 from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT
@@ -1014,6 +1015,81 @@ def setup_agent_dialogs(ctx):
         await load()
     ctx.activity_dialog = activity_dialog
 
+    async def export_dialog():
+        ctx.details_menu.close()
+        setup, notes = await agent_setup.export_setup(service, await actor(), state['agent'])
+        data = agent_setup.dump(setup)
+        if ctx.client.is_deleted:
+            return
+        tools, model = setup['tools'], setup['model']
+        with ui.dialog() as dialog, ui.card().classes('w-full max-w-xl min-w-0 gap-3 flex-nowrap').mark('export-setup'):
+            ui.label('Export ' + setup['name']).classes('text-xl font-semibold break-words')
+            ui.label('This is everything the file contains. Prompt and skills can hold private text: read them before you '
+                     'share the file.').classes('text-sm text-amber-900')
+            for note in notes:
+                ui.label(note).classes('text-sm break-words')
+            for title, value in (
+                    ('Model', f"{model.get('name', 'not configured')} · thinking level {model['thinking']}"),
+                    ('Usual VM size', agent_setup.size_text(setup['vm_size']) if 'vm_size' in setup else 'none'),
+                    *((label, 'on' if tools[key] else 'off') for key, label in agent_setup.SWITCHES.items()),
+                    *(('MCP server ' + server['name'], 'all tools' if server['tools'] == 'all' else ', '.join(server['tools']))
+                      for server in tools['mcp_servers']),
+                    ('Built-in skills (names only)', ', '.join(setup['builtin_skills']) or 'none')):
+                ui.label(f'{title}: {value}').classes('text-sm w-full').style('overflow-wrap:anywhere')
+            for title, texts in (('Prompt', [setup['prompt'] or 'Empty']),
+                                 *(('Skill: ' + skill['name'], [skill['description'], skill['text']]) for skill in setup['skills'])):
+                with ui.expansion(title).classes('w-full min-w-0').style('overflow-wrap:anywhere'):
+                    for text in texts:
+                        ui.label(text).classes('text-sm w-full whitespace-pre-wrap').style('overflow-wrap:anywhere')
+            slug = re.sub(r'[^a-z0-9]+', '-', setup['name'].lower()).strip('-') or 'agent'
+            with ui.row().classes('w-full justify-end'):
+                ui.button('Close', on_click=dialog.close).props('flat')
+                ui.button('Download', icon='download', on_click=lambda: ui.download(data, f'{slug}-setup.json'))
+        dialog.on('hide', lambda: safe_delete(dialog))
+        dialog.open()
+    ctx.export_dialog = export_dialog
+
+    def imported_fields(found):
+        """What a setup file adds to the form for a new subgroup; returns the function that collects it."""
+        finger = 'min-height:44px'
+        ui.label('From the file').classes('font-semibold')
+        for note in found['notes']:
+            ui.label(note).classes('text-sm text-amber-900 w-full').style('overflow-wrap:anywhere').mark('import-note')
+        thinking = ui.select(found['thinking_options'], value=found['thinking'], label='Thinking level').classes(
+            'w-full') if found['thinking'] else None
+        switches = {key: ui.checkbox(label, value=found['switches'][key]['value']).style(finger) for key, label in agent_setup.SWITCHES.items()}
+        for key, box in switches.items():
+            box.set_enabled(found['switches'][key]['allowed'])
+        servers = []
+        for server in found['servers']:
+            servers.append(ui.checkbox('MCP server ' + server['name'], value=server['enabled']).style(finger))
+            ui.label('Tools: ' + ('all the parent has' if server['tools'] is None else ', '.join(server['tools']) or 'none')).classes(
+                'text-sm w-full').style('overflow-wrap:anywhere')
+        sentence, mention = '', None
+        if found['vm_size']:
+            sentence = f"Usual VM size: {agent_setup.size_text(found['vm_size'])}."
+            ui.label(sentence + (f" Matching compute offering here: {found['offering']}." if found['offering'] else '')).classes(
+                'text-sm w-full').style('overflow-wrap:anywhere')
+            if sentence not in found['prompt']:
+                mention = ui.checkbox('Add this size to the system prompt', value=bool(found['offering'])).style(finger)
+        skills = []
+        for skill in found['skills']:
+            with ui.expansion('Skill: ' + skill['name']).classes('w-full min-w-0').style('overflow-wrap:anywhere').mark('import-skill'):
+                skills.append((
+                    ui.checkbox('Create this skill', value=True).style(finger),
+                    ui.input('Skill name', value=skill['name']).props('maxlength=100').classes('w-full'),
+                    ui.textarea('Short description', value=skill['description']).props('rows=2 maxlength=500').classes('w-full'),
+                    ui.textarea('Full text', value=skill['text']).props('rows=8 maxlength=60000').classes('w-full')))
+
+        def collect():
+            return {'sentence': sentence if mention and mention.value else '',
+                    'thinking': thinking.value if thinking else None,
+                    'switches': {key: bool(box.value) for key, box in switches.items() if found['switches'][key]['allowed']},
+                    'servers': [{**server, 'enabled': bool(box.value)} for server, box in zip(found['servers'], servers, strict=True)],
+                    'skills': [{'name': name.value or '', 'description': description.value or '', 'text': text.value or ''}
+                               for wanted, name, description, text in skills if wanted.value]}
+        return collect
+
     async def subgroup_dialog():
         ctx.details_menu.close()
         current = await actor()
@@ -1022,10 +1098,56 @@ def setup_agent_dialogs(ctx):
             return
         with ui.dialog() as dialog, ui.card().classes('w-full max-w-xl gap-4'):
             ui.label('Create subgroup under ' + parent['name']).classes('text-xl font-semibold')
+            imported = {}
+
+            async def load_file(event):
+                try:
+                    if event.file.size() > agent_setup.MAX_BYTES:
+                        raise ValueError(too_large)
+                    setup = agent_setup.parse(await event.file.read())
+                    found = await agent_setup.review(service, runtime, await actor(), parent['id'], setup)
+                finally:
+                    if not dialog.is_deleted:
+                        upload.reset()
+                if dialog.is_deleted or not create_button.enabled:
+                    return
+                name.set_value(found['name'])
+                model.set_value(found['model'])
+                instructions.set_value(found['prompt'])
+                imported.update(found)
+                import_box.clear()
+                with import_box:
+                    imported['collect'] = imported_fields(found)
+
+            too_large = f'The agent setup file is larger than {agent_setup.MAX_BYTES // 1024} KiB'
+            upload = ui.upload(auto_upload=True, max_file_size=agent_setup.MAX_BYTES,
+                               on_upload=lambda event: protect(lambda: load_file(event)),
+                               on_rejected=lambda: ui.notify(too_large, type='negative')).props('accept=".json"').classes('hidden')
+            upload.on('failed', lambda: ui.notify('Upload failed', type='negative'))
+            ui.button('Import from file', icon='upload_file').props('outline').on(
+                'click', js_handler=f'() => getElement({upload.id}).$refs.qRef.pickFiles()')
             name = ui.input('Name').props('autofocus maxlength=64').classes('w-full')
             model = ui.input('Model ID (blank inherits parent)').classes('w-full')
             instructions = ui.textarea('System prompt (blank inherits parent)').classes('w-full')
+            import_box = ui.column().classes('w-full min-w-0 gap-2')
             result_label = ui.label('').classes('text-sm')
+
+            async def create_imported():
+                choice = imported['collect']()
+                chosen_model, prompt = (model.value or '').strip(), instructions.value or ''
+                thinking = choice['thinking']
+                problems = []
+                if thinking and chosen_model != imported['model']:
+                    thinking = None  # it was checked for the model from the file only
+                    problems.append('The thinking level was left at the parent’s because you chose another model.')
+                if choice['sentence']:
+                    prompt = (prompt or parent['instructions']).rstrip() + '\n\n' + choice['sentence']
+                child, failed = await agent_setup.create(
+                    service, await actor(), parent['id'], (name.value or '').strip(), chosen_model or None, prompt or None,
+                    thinking=thinking, switches=choice['switches'], servers=choice['servers'], skills=choice['skills'])
+                for problem in problems + failed:
+                    ui.notify(f'{child["name"]} was created, but: {problem}', type='warning', timeout=0, close_button=True)
+                return child
 
             async def create():
                 if not create_button.enabled:
@@ -1036,9 +1158,8 @@ def setup_agent_dialogs(ctx):
                     await service.authorize(await actor(), parent['id'])
                     if dialog.is_deleted:
                         return
-                    child = await service.create_subgroup(parent['id'], (name.value or '').strip(),
-                                                          (model.value or '').strip() or None,
-                                                          instructions.value or None)
+                    child = await create_imported() if imported else await service.create_subgroup(
+                        parent['id'], (name.value or '').strip(), (model.value or '').strip() or None, instructions.value or None)
                     if not dialog.is_deleted:
                         dialog.close()
                     await ctx.refresh()

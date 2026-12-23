@@ -3828,6 +3828,8 @@ async def test_browser_export_global_search_compact_inbox_and_skill_usage(browse
         md_text = (state / 'export.md').read_text()
         assert 'First research message' in md_text and 'Second research message' in md_text
 
+        # The export closes the menu: a click that lands in the closing menu does nothing.
+        await playwright.expect(page.locator('.run-details-menu')).to_be_hidden()
         await menu_button.click()
         async with page.expect_download() as json_dl:
             await page.get_by_role('button', name='Export JSON', exact=True).click()
@@ -3838,6 +3840,7 @@ async def test_browser_export_global_search_compact_inbox_and_skill_usage(browse
         assert exported['agent_id'] == 'research' and len(exported['messages']) >= 4 and len(exported['runs']) == 2
 
         # 2. Manual Compact now + Compaction summary inspection.
+        await playwright.expect(page.locator('.run-details-menu')).to_be_hidden()
         await menu_button.click()
         await page.get_by_role('button', name='Compact now', exact=True).click()
         await page.get_by_text('Compacted 5 of 8 messages.', exact=True).wait_for()
@@ -4053,6 +4056,94 @@ async def test_browser_deletes_provider_and_reads_revoked_conversations(browser_
         await browser.close()
 
 
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_first_run_leads_from_the_first_provider_to_the_first_vm(browser_app, width, height):
+    from dirigentenstab.store import Store
+    from fake_anthropic import serve
+
+    def reply(body):
+        last = body['messages'][-1]['content'][0]
+        if 'probe' not in str(body.get('tools')):
+            return [{'type': 'text', 'text': 'Hello from Claude.'}]
+        if last['type'] == 'tool_result':
+            return [{'type': 'text', 'text': 'pong'}]
+        return [{'type': 'tool_use', 'id': 'toolu_1', 'name': 'probe',
+                 'input': {'value': last['text'].split('value ')[1].split(',')[0]}}]
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    store.execute('UPDATE agents SET provider_id=NULL,model=\'\'')
+    store.execute('DELETE FROM providers')
+
+    async def fits(name):
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        for box in await page.locator('[data-marker~="first_run"], .q-dialog .q-card').all():
+            assert await box.evaluate('el => el.scrollWidth <= el.clientWidth')
+        await page.screenshot(path=str(state / f'{name}-{width}.png'), animations='disabled')
+
+    with serve(reply) as claude:
+        async with playwright.async_playwright() as p:
+            browser = await p.chromium.launch()
+            context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height})
+            page = await context.new_page()
+            await login(page, url)
+            await page.get_by_text('Get started', exact=True).wait_for()
+            await fits('first-run-start')
+            await page.get_by_role('button', name='Open model providers', exact=True).click()
+            dialog = page.get_by_role('dialog').first
+            for preset, protocol, address in (
+                    ('Ollama', 'OpenAI-compatible Chat Completions', 'http://ollama:11434/v1'),
+                    ('OpenAI', 'OpenAI Responses', 'https://api.openai.com/v1'),
+                    ('Claude', 'Anthropic Messages (Claude)', 'https://api.anthropic.com/v1')):
+                await dialog.get_by_label('Preset (fills in protocol and address)', exact=True).click()
+                await page.get_by_role('option', name=preset, exact=True).click()
+                await playwright.expect(dialog.get_by_label('Base URL (including /v1)', exact=True)).to_have_value(address)
+                await playwright.expect(dialog.get_by_label('Protocol', exact=True)).to_have_value(protocol)
+            await playwright.expect(dialog.get_by_label('Name', exact=True)).to_have_value('')
+            await dialog.get_by_label('Name', exact=True).fill('Claude')
+            await fits('first-run-preset')
+            await dialog.get_by_label('Base URL (including /v1)', exact=True).fill(claude.url + '/v1')
+            await dialog.get_by_label('API key (blank keeps existing)', exact=True).fill('wrong-key-value')
+            await dialog.get_by_label('Default model / test model', exact=True).fill('claude-new')
+            await dialog.get_by_role('button', name='Test tool calling', exact=True).click()
+            refused = dialog.get_by_text(re.compile('The provider rejected the API key'))
+            await refused.scroll_into_view_if_needed()
+            assert 'wrong-key-value' not in await refused.inner_text()
+            await fits('first-run-wrong-key')
+            await playwright.expect(dialog.get_by_label('Preset (fills in protocol and address)', exact=True)).to_be_hidden()
+            await dialog.get_by_label('API key (blank keeps existing)', exact=True).fill('test-key')
+            await dialog.get_by_role('button', name='Discover models', exact=True).click()
+            await dialog.get_by_text(re.compile(r'^3 model\(s\) discovered')).wait_for()
+            await dialog.get_by_role('button', name='Test tool calling', exact=True).click()
+            await dialog.get_by_text(re.compile('Tool calling: True')).wait_for()
+            await dialog.get_by_role('button', name='Close', exact=True).click()
+            await dialog.wait_for(state='hidden')
+
+            await page.get_by_role('button', name='Open agent settings', exact=True).click()
+            dialog = page.get_by_role('dialog').first
+            await dialog.get_by_label('Model provider', exact=True).click()
+            await page.get_by_role('option', name='Claude', exact=True).click()
+            await playwright.expect(dialog.get_by_label('Model ID', exact=True)).to_have_value('claude-new')
+            await dialog.get_by_role('button', name='Save', exact=True).click()
+            await dialog.wait_for(state='hidden')
+            await page.get_by_text('Write to the agent in the message field below.', exact=True).wait_for()
+            await fits('first-run-message')
+            await page.get_by_label('Message', exact=True).fill('Hello')
+            await page.get_by_role('button', name='Send', exact=True).click()
+            await page.get_by_text('Hello from Claude.', exact=True).wait_for()
+            await page.get_by_role('button', name='Write the request', exact=True).wait_for()
+            await fits('first-run-vm')
+            await page.get_by_role('button', name='Write the request', exact=True).click()
+            await playwright.expect(page.get_by_label('Message', exact=True)).to_have_value(re.compile('^Please create a small first VM'))
+            await page.get_by_text('Get started', exact=True).wait_for(state='detached')
+            await page.reload()  # an installation with a working provider sees no guide
+            await wait_ready(page)
+            await page.get_by_label('Message', exact=True).wait_for()
+            assert not await page.get_by_text('Get started', exact=True).count()
+            await browser.close()
+    assert all(body['tools'][-1].get('cache_control') for body in claude.requests if 'probe' not in str(body['tools']))
+
+
 SIDEBAR_KEY = 'dirigentenstab.sidebar.00000000-0000-0000-0000-000000000003'
 
 
@@ -4098,6 +4189,103 @@ async def test_browser_sidebar_view_tabs_fit_the_drawer_and_load_saved_choices(b
         assert await page.locator('.q-drawer .q-scrollarea__container').first.evaluate('el => el.scrollWidth <= el.clientWidth')
         assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
         await page.screenshot(path=str(state / f'sidebar-tabs-{width}x{height}.png'), animations='disabled')
+        await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_agent_setup_is_exported_and_fills_in_the_form_for_a_new_agent(browser_app, width, height):
+    from dirigentenstab.store import Store
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    store.execute("UPDATE agents SET instructions=?,thinking='high' WHERE id='research'",
+                  ('Shared prompt <img src=x onerror="window.injected=true"> fixture-provider-key-DO-NOT-EXPOSE',))
+    store.execute('INSERT INTO skills(id,creator_agent_id,name,description,text,created,updated) VALUES(?,?,?,?,?,0,0)',
+                  ('weekly', 'research', 'Weekly report', 'Writes the report', store.seal('Steps ' + 'long' * 100)))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height},
+                                            has_touch=width < 900, accept_downloads=True)
+        page = await context.new_page()
+        await login(page, url)
+        await select_agent(page, 'Research Admin')
+        dialog = page.get_by_role('dialog')
+
+        async def fits(*buttons):
+            for button in buttons:
+                box = await button.bounding_box()
+                assert box['height'] >= 44 and box['width'] >= 44 and box['x'] >= 0 and box['x'] + box['width'] <= width, box
+            assert await dialog.locator('.q-card').evaluate('el => el.scrollWidth <= el.clientWidth')
+            assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+
+        await page.get_by_role('button', name='Agent details', exact=True).click()
+        export = page.locator('.agent-details').get_by_role('button', name='Export agent setup', exact=True)
+        await export.wait_for()
+        await click_settled(export)
+        await dialog.get_by_text('Prompt and skills can hold private text', exact=False).wait_for()
+        await dialog.get_by_text('Prompt', exact=True).click()
+        await dialog.get_by_text('Shared prompt <img', exact=False).wait_for()
+        await dialog.get_by_text('Skill: Weekly report', exact=True).click()
+        await dialog.get_by_text('Steps long', exact=False).wait_for()
+        download_button = dialog.get_by_role('button', name='Download', exact=True)
+        # The opened texts are readable at full height, not cut off by the dialog's limited height.
+        text = dialog.get_by_text('Steps long', exact=False)
+        await page.wait_for_function('el => { const box = el.closest(".q-expansion-item").getBoundingClientRect(), own = '
+                                     'el.getBoundingClientRect(); return own.height > 20 && own.bottom <= box.bottom + 1 }',
+                                     arg=await text.element_handle())
+        await fits(download_button)
+        await page.screenshot(path=str(state / f'setup-export-{width}.png'), animations='disabled')
+        async with page.expect_download() as download:
+            await download_button.click()
+        saved = await download.value
+        assert saved.suggested_filename == 'research-admin-setup.json'
+        await saved.save_as(state / 'exported-setup.json')
+        setup = json.loads((state / 'exported-setup.json').read_text())
+        assert setup['prompt'].endswith('> [redacted]') and setup['model'] == {'name': 'fixture-model', 'thinking': 'high'}
+        assert [skill['name'] for skill in setup['skills']] == ['Weekly report'] and 'research-account' not in str(setup)
+        await dialog.get_by_role('button', name='Close', exact=True).click()
+        await dialog.wait_for(state='hidden')
+
+        # Another person's file: a skill of the same name with other content, and parts this installation lacks.
+        setup.update(name='Imported Agent', vm_size={'cpu': 2, 'memory_mib': 4096, 'disk_gib': 20})
+        setup['skills'][0]['text'] = 'Different steps'
+        setup['tools'] = {'request_escalation': False, 'mcp_servers': [{'name': 'Elsewhere', 'tools': 'all'}]}
+        await page.get_by_role('button', name='Agent details', exact=True).click()
+        await click_settled(page.locator('.agent-details').get_by_role('button', name='Create subgroup', exact=True))
+        choose = dialog.get_by_role('button', name='Import from file', exact=True)
+        await choose.wait_for()
+
+        async def upload(content):
+            async with page.expect_file_chooser() as chooser:
+                await choose.click()
+            await (await chooser.value).set_files(files=[{
+                'name': 'setup.json', 'mimeType': 'application/json', 'buffer': json.dumps(content).encode()}])
+
+        await upload({**setup, 'version': 2})
+        await page.get_by_text('Update Dirigentenstab, then import it again.', exact=False).wait_for()
+        await playwright.expect(dialog.get_by_label('Name', exact=True)).to_have_value('')
+        await upload(setup)
+        await playwright.expect(dialog.get_by_label('Name', exact=True)).to_have_value('Imported Agent')
+        await playwright.expect(dialog.get_by_label('Model ID (blank inherits parent)')).to_have_value('fixture-model')
+        await playwright.expect(dialog.get_by_label('System prompt (blank inherits parent)')).to_have_value(setup['prompt'])
+        await dialog.get_by_text('MCP server "Elsewhere" is not set up here.', exact=True).wait_for()
+        await dialog.get_by_text('No compute offering found here', exact=False).wait_for()
+        await playwright.expect(dialog.get_by_role('checkbox', name='Request permission escalation')).not_to_be_checked()
+        await dialog.get_by_text('Skill: Weekly report (2)', exact=True).click()
+        await playwright.expect(dialog.get_by_label('Full text', exact=True)).to_have_value('Different steps')
+        create = dialog.get_by_role('button', name='Create subgroup', exact=True)
+        await create.scroll_into_view_if_needed()
+        await fits(create, dialog.get_by_role('checkbox', name='Create this skill', exact=True))
+        await page.screenshot(path=str(state / f'setup-import-{width}.png'), animations='disabled')
+        await choose.scroll_into_view_if_needed()
+        await fits(choose)
+        await page.screenshot(path=str(state / f'setup-import-top-{width}.png'), animations='disabled')
+        # Nothing exists before the person confirms; the ordinary creation then answers.
+        assert not store.one("SELECT 1 FROM provisioning WHERE name='Imported Agent'")
+        await create.click()
+        await page.get_by_text('This CI fixture only supports listing domains and VMs', exact=False).wait_for()
+        assert store.one("SELECT parent_id FROM provisioning WHERE name='Imported Agent'")['parent_id'] == 'research'
+        assert await page.evaluate('window.injected') is None
         await browser.close()
 
 
