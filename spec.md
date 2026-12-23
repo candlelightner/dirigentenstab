@@ -812,12 +812,24 @@ guest licensing service, or development-workload orchestration to V1.
   connection to an existing CloudStack installation, and verification. Preserve
   supported installation outcomes without treating every current implementation
   mechanism as a permanent requirement.
+- Connecting to an existing CloudStack is the main path: a container, an
+  administrator API key and the browser. It installs no packages or host services;
+  host health and vGPU control are optional host helpers. The full installation on
+  an empty Ubuntu 24.04 server remains supported.
+- Setup checks `.env`, names, port, networks, Docker, resources and, for an existing
+  CloudStack, its API and key before it changes anything. It reports every problem
+  at once and exits nonzero. The port of the already running app is not a problem.
 - The operator maintains an installation from its checkout on the host with
-  `dirigentenstab update`, `backup`, `restore` and `doctor`; without a command
+  `dirigentenstab update`, `backup`, `restore`, `doctor` and `uninstall`; without a command
   `dirigentenstab` runs the application. `update` installs a published release and
   returns to the previous image, and to the previous database if it was migrated,
   when the new release is not healthy. No command discards a database without
-  keeping it aside, and an interrupted one can be continued.
+  keeping it aside, except `uninstall --data`, and an interrupted one can be continued.
+- `uninstall` lists and, after a typed confirmation, removes the container and the
+  app's host helpers. Data, secrets, `.env` and backups go only with `--data` and a
+  second typed confirmation. Helpers that VMs can depend on for networking go only
+  with `--vm-network`. It refuses while a GPU operation is unfinished, can be
+  repeated, and never touches CloudStack, its VMs, Docker or the checkout.
 - Retain the current stack unless an agreed requirement cannot reasonably be met
   with it. Do not add frameworks, service layers, or general-purpose orchestration
   abstractions just to implement this specification.
