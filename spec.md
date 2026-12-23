@@ -751,7 +751,20 @@ current compaction settings.
 ## vGPU support: explicit host-level exception
 
 Retain the current vGPU capability: detect available vGPU profiles and prepare
-capacity so CloudStack can use it. Full physical GPU passthrough is excluded.
+capacity so CloudStack can use it.
+
+Whole-GPU passthrough is supported without the host GPU controller, because CloudStack
+prepares and assigns whole cards itself. An SSH-managed VM whose offering certainly gives
+whole cards (CloudStack 4.21 and later: positive `gpucount`, `gpucardid`, `vgpuprofileid`
+and `vgpuprofilename` `passthrough`) is deployed, started, stopped and changed through
+CloudStack's normal path with the hub's normal durable handling. An offering that cannot be
+classified with certainty takes the controller path, which refuses what it does not know.
+CloudStack's offering visibility and the GPU quotas of every ancestor apply, controller or
+not. Where the controller is installed, its ancestor policies apply too: taking a whole GPU
+needs the profile "Whole GPU (passthrough)" on the agent's own domain and every ancestor,
+otherwise it is refused; stopping and destroying need no policy. The hub refuses a whole
+card that carries vGPU slices CloudStack has not discovered (CloudStack keeps back the ones
+it knows), and the controller never slices a card that a VM, running or stopped, holds as a whole.
 
 The existing host GPU controller is the explicit exception to CloudStack-only
 infrastructure enforcement. Retain its host safety checks, ownership rules,
@@ -773,11 +786,18 @@ ancestors are then saved top-down before the agent. Recovery of saved GPU operat
 (reconcile, resume) lives in Platform settings and beside the operation in Resources.
 
 With the GPU controller configured, the "Resources" section shows a GPU card to everyone who
-can sign in. It has one block per mdev-capable GPU of the host, ordered by PCI address: name,
+can sign in; without it, the platform administrator sees the card if CloudStack knows whole
+GPUs. It has one block per mdev-capable GPU of the host, ordered by PCI address: name,
 address, memory in use and total, and each slice with profile, size and state (its VM and
 agent, free with the agent that owns it, or reserved). Someone who may not see a VM or agent
 gets "in use" or "name hidden" instead of its name; the hub removes the names before the page
-gets them. The controller manages one GPU; other GPUs are shown and marked as not managed.
+gets them. A card held by a VM as a whole, or one that cannot be sliced, is one block with the
+entry "Whole GPU" and its VM or "free". GPUs that the controller does not manage are marked so.
+The controller manages the GPUs named at its installation. It places new slices on a GPU with
+room, and only if none has room does it switch the unused slices of another; slices and VMs of
+the other GPUs stay untouched. One unfinished operation still blocks new vGPU work on all of
+them, because CloudStack picks a slice by profile, not by GPU, and the outcome of an operation
+is proven against all running CloudStack jobs. Whole-GPU operations are not blocked by it.
 Every unfinished operation (`preparing`, `dispatching`, `reconciliation`) appears with action,
 VM, agent and age and the note that it blocks new GPU work and `dirigentenstab update`. The
 platform administrator gets Reconcile (only checks) and, for a saved pre-dispatch plan, Resume
@@ -914,7 +934,6 @@ guest licensing service, or development-workload orchestration to V1.
 - Duplicate CloudStack permission enforcement or a replacement CloudStack dashboard.
 - Direct VM lifecycle buttons in the hub's informational VM list.
 - External notification integrations other than Web Push for escalation requests.
-- Full GPU passthrough.
 
 Previous audit suggestions, such as conversation archiving or a broad refactor,
 are not approved requirements merely because they appeared in the audit.
@@ -950,8 +969,8 @@ are not approved requirements merely because they appeared in the audit.
 9. A long task continues through configurable context compaction without losing
    the full transcript or pausing solely because an artificial task budget expired.
 10. Authorized vGPU preparation makes detected profile capacity available to
-    CloudStack while preserving existing host-controller safeguards. No full
-    passthrough workflow is introduced.
+    CloudStack while preserving existing host-controller safeguards. A whole-GPU
+    offering is deployed, started and stopped without the controller.
 
 These are behavioral checks for later implementation. They do not prescribe a
 new testing framework, scheduler, or distributed execution architecture.

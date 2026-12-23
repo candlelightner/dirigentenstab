@@ -83,7 +83,7 @@ Set optional `CLOUDSTACK_UI_URL` to the native dashboard URL reachable from the 
 
 Creating the private reverse proxy is an operator action. On the reference host only, the added tailnet-only route is `tailscale serve --bg --https=3002 http://10.253.80.1:8080`, with browser URL `https://<host>.<tailnet>.ts.net:3002/client`. Existing 3000/3001/9443 routes were preserved. Do not enable Funnel or bind CloudStack's management API publicly. A fresh installation leaves the URL blank until its operator supplies a suitable private endpoint.
 
-GPU build preparation is optional; see [GPU_PREPARATION.md](GPU_PREPARATION.md). Set `ENABLE_GPU_CONTROL=true` before standard setup to install its dependencies and persistent private controller automatically. The standard installer requires no imported hierarchy/workspaces and does not automatically install NVIDIA drivers, partition GPUs or grant policies/change quotas. NVIDIA's licensed host manager and any private guest bundle remain operator-supplied prerequisites.
+GPU build preparation is optional and only for vGPUs; see [GPU_PREPARATION.md](GPU_PREPARATION.md). Whole GPUs need none; see [GPU_QUOTAS.md](GPU_QUOTAS.md#whole-gpus-passthrough). Set `ENABLE_GPU_CONTROL=true` before standard setup to install its dependencies and persistent private controller automatically. The standard installer requires no imported hierarchy/workspaces and does not automatically install NVIDIA drivers, partition GPUs or grant policies/change quotas. NVIDIA's licensed host manager and any private guest bundle remain operator-supplied prerequisites.
 
 ## Network configuration
 
