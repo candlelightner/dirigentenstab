@@ -1,5 +1,6 @@
 import asyncio
 import html
+import inspect
 import logging
 from types import SimpleNamespace
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 from fastapi import Request
 from fastapi.responses import HTMLResponse
 from nicegui import app, ui
+from nicegui.outbox import Outbox, deleted
 
 from . import push
 from .auth import transient
@@ -76,6 +78,35 @@ DARK_CSS = r"""@layer quasar_importants {
     body.body--dark .q-tree__node-header.q-tree__node--selected,body.body--dark .sidebar-tabs .q-btn[aria-pressed=true],body.body--dark .sidebar-revoked[aria-pressed=true]{background:#34463d!important}
 }
 """
+
+replay_missed = inspect.unwrap(Outbox.try_rewind)  # NiceGUI's own, also when this module is loaded a second time
+
+
+def resend_missed(outbox, next_message_id):
+    """After a lost connection NiceGUI replays the messages that the page missed, but behind the changes made while it
+    was away: an old update then overwrote a newer one, and the page kept a Stop button for a finished run or the first
+    lines of a transcript. Send the elements of the missed updates as they are now instead. They may clear the message
+    field after a sent message, so the page then puts back what its owner has typed since."""
+    replay_missed(outbox, next_message_id)
+    elements, others = outbox.client.elements, []
+    for message in outbox.messages:
+        _, kind, data = message
+        if kind == 'update':
+            for key in data:
+                if key != '_id':
+                    outbox.updates[key] = elements.get(key, deleted)
+        elif kind == 'load_js_components':  # needed before the updates; the outbox names them again
+            outbox._loaded_components.clear()
+        else:
+            others.append(message)
+    outbox.messages.clear()
+    outbox.messages.extend(others)
+    if outbox.next_message_id:  # not on the first connection
+        outbox.enqueue_message('run_javascript', {'code': 'window.dsDraft?.keep()'}, outbox.client.id)
+
+
+resend_missed.__wrapped__ = replay_missed
+Outbox.try_rewind = resend_missed
 
 
 def build_ui(service, auth, runtime=None):

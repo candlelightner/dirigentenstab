@@ -199,6 +199,8 @@ account or registration system; roles come solely from CloudStack.
   agent for a new conversation), saved about 500 ms after typing stops, restored when the
   conversation or agent opens, and cleared on send. Text only (image attachments are not kept), at
   most 64 KiB, drafts older than 30 days are dropped, and storage failures are ignored.
+  After a short loss of connection the page catches up without a reload: it shows the current state, and
+  text typed meanwhile stays in the message field.
 - Each human and agent message shows a small quiet action row (visible on hover on desktop, always
   subtly visible on touch; reserved height, so no layout shift; on touch devices each of its buttons,
   the code copy button and the round icon buttons take at least 44x44 px, without a taller row): a relative time from the stored
