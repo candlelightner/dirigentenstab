@@ -2972,11 +2972,17 @@ async def test_browser_desktop_notification_fires_on_run_completion_while_hidden
               close() {} static get permission() { return 'granted'; } static async requestPermission() { return 'granted'; } };
             Object.defineProperty(document, 'hidden', {get: () => !!window.__hidden});''')
         page = await context.new_page()
+        # The page sends each run that a poll first sees finished, also while it is visible. The answer text can show
+        # before that poll, and a page hidden by then rightly notifies.
+        polled = asyncio.Event()
+        page.on('websocket', lambda ws: ws.on('framereceived',
+                                              lambda frame: re.search(r'run:[^:]+:completed', str(frame)) and polled.set()))
         await login(page, url)
         await select_agent(page, 'Research Admin')
         await page.get_by_label('Message', exact=True).fill(title)
         await page.get_by_role('button', name='Send', exact=True).click()
         await page.get_by_text('Infrastructure checked. The research VM is running.', exact=True).wait_for()
+        await asyncio.wait_for(polled.wait(), 30)
         await page.get_by_role('button', name='Settings', exact=True).click()
         await page.get_by_role('switch', name='Desktop notifications', exact=True).click()
         await page.wait_for_function('localStorage.getItem("dirigentenstab.notifications") === "1"')

@@ -14,6 +14,9 @@ from dirigentenstab.web import build_ui, hierarchy_nodes, history_parts
 async def user_simulation():
     async with nicegui_user_simulation() as user:
         user.javascript_rules[re.compile(r'dsDraft\.open\(')] = lambda _: ''  # no stored draft in the simulated browser
+        # Nothing stored for the reads made on page load: unanswered, each times out after 1 s and notifies, so a slow run fails.
+        user.javascript_rules[re.compile(r'try \{ return localStorage\.getItem\("dirigentenstab\.(theme|sidebar|notifications)')] = (
+            lambda _: None)
         yield user
 
 
