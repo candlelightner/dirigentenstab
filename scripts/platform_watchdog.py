@@ -211,7 +211,9 @@ def resources():
     low = []
     if memory['available_mb'] < memory['min_available_mb']:
         low.append(f"Host memory low: {gib(memory['available_mb'])} available, limit {gib(memory['min_available_mb'])}")
-    if 100 * swap['used_mb'] > swap['max_used_pct'] * swap['total_mb']:
+    # Linux leaves idle pages in swap; that is harmless while memory is plentiful.
+    if (100 * swap['used_mb'] > swap['max_used_pct'] * swap['total_mb']
+            and memory['available_mb'] < 2 * memory['min_available_mb']):
         low.append(f"Host swap high: {gib(swap['used_mb'])} of {gib(swap['total_mb'])} used, "
                    f"limit {swap['max_used_pct']}%")
     low += [f"Disk space low ({d['name']}): {gib(d['free_mb'])} free, limit {gib(d['min_free_mb'])}"

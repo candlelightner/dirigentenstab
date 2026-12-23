@@ -173,8 +173,10 @@ A safe cutover must inventory each workload's root disk **and every attached cus
 | Limit | Default | Override in `.env` |
 | --- | --- | --- |
 | Available memory to keep | a tenth of the host, at least 2 GB (a quarter below 8 GB of RAM), at most 8 GB | `HOST_MIN_AVAILABLE_MEMORY_MB` |
-| Swap in use (warning only) | 75% | `HOST_MAX_SWAP_USED_PCT` |
+| Swap in use (warning only, and only while available memory is below twice the memory limit) | 75% | `HOST_MAX_SWAP_USED_PCT` |
 | Free disk space (warning only) | a tenth of the file system, at most 20 GB | `HOST_MIN_FREE_DISK_GB` |
+
+Linux leaves idle pages in swap, so high swap use alone is not reported; `HOST_MAX_SWAP_USED_PCT`, even when set explicitly, changes only the percentage and does not bypass the memory condition.
 
 After changing a limit, run the installer below again; it takes effect at the next run of the timer. When a refusal is wrong for your host, lower `HOST_MIN_AVAILABLE_MEMORY_MB` (0 disables the reserve, not the check that the VM fits). Stop and delete are never refused.
 
