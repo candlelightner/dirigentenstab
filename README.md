@@ -83,10 +83,11 @@ On the host, from the checkout, as its owner (the commands ask for sudo where ne
 .venv/bin/dirigentenstab doctor        # read-only checks of the installation
 .venv/bin/dirigentenstab update        # latest release; goes back by itself if it is not healthy
 .venv/bin/dirigentenstab backup        # one archive, including the master key: keep it protected
+.venv/bin/dirigentenstab schedule 01:00 --to /mnt/backup/dirigentenstab   # the same every night, with CloudStack's databases
 .venv/bin/dirigentenstab restore FILE
 ```
 
-See [recovery](docs/RECOVERY.md) for what each command does and how to continue after an interruption.
+See [recovery](docs/RECOVERY.md) for what each command does and how to continue after an interruption, and [backups](docs/BACKUP.md) for regular backups of the app and the VMs, a complete upload example, and restoring to an empty server.
 
 ## Health and metrics
 
