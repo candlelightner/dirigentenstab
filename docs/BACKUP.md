@@ -115,14 +115,17 @@ Limits:
   /mnt/backup/vm <host address>(rw,sync,no_subtree_check,no_root_squash,mp=/mnt/backup)
   ```
 
-What was tested, on 2026-12-22 with CloudStack 4.23.0.0 on one KVM host with local qcow2 storage, and an NFS share on a separate drive that the host exports to its own address with the options above:
+What was tested, on 2026-12-22 and 2026-12-23 with CloudStack 4.23.0.0 on one KVM host with local qcow2 storage, and an NFS share on a separate drive that the host exports to its own address with the options above:
 
 | Step | Tested |
 | --- | --- |
 | Steps 1 to 6 through the API, with one VM and a daily schedule | yes; the API was back about 70 seconds after the restart, and running VMs were not affected |
 | A first full backup of a running VM with a vGPU and two disks | yes: 107 GB in 19 minutes, the VM kept running, status `BackedUp`, and `qemu-img check` found no errors in either file |
-| An incremental backup | **no**, only that the setting can be turned on for the zone |
-| Restoring a VM from a backup | **no** |
+| Incremental backups of a running Ubuntu 24.04 VM with one 30 GB disk, about 14 GB of it used | yes: the first, full backup had 14.7 GB and took 86 seconds; the next one, after a change of 50 MB, was incremental, with 58 MB in 11 seconds |
+| An incremental backup by the daily schedule, of the VM with a vGPU and two disks | yes: 647 MB in the night after the full backup; this VM was not restored |
+| Restoring the Ubuntu VM from its incremental backup: stop it, `restoreBackup`, start it | yes, in 86 seconds: the VM booted and had exactly the files of that moment, with equal checksums and nothing written later |
+| Restoring the same VM afterwards from the older, full backup | yes, in 232 seconds, with the same result for the state of that backup |
+| Restoring to a new VM, restoring a single volume, restoring a VM with a GPU | **no** |
 | CIFS and CephFS | **no** |
 
 **By chat.** The Global Admin agent has its own CloudStack root administrator account, so it can do the CloudStack part for you: settings, repository, offering, assigning VMs and schedules. For example:
@@ -200,8 +203,31 @@ Two pitfalls:
 1. Download one archive with the upload tool into an empty folder, using the passphrase from your password manager rather than the one stored on the server. With Duplicati: *Restore*, one file, *Pick location*.
 2. Compare it with the original, if that still exists: `sudo sha256sum FILE`.
 3. List it: `sudo tar -tvf FILE` must show `dirigentenstab.db`, `env`, `master_key` and, with a local CloudStack, `cloudstack/databases.sql`.
-4. For the app, run `restore` on a test machine, not on the server in use: it replaces the current state.
-5. For a VM, create a new VM from its backup in CloudStack (*Backups → Create Instance from Backup*), look into it and delete it.
+4. For the app, run `restore` on a test machine **without any network**, as described below, not on the server in use: it replaces the current state.
+5. For a VM, create a new VM from its backup in CloudStack (*Backups → Create Instance from Backup*), look into it and delete it. This way was **not tested**; restoring a stopped VM in place was ([section 2](#2-the-disks-of-the-vms)), but that replaces its current disks.
+
+> **A restored copy of the app is a second, working hub.** It has the real keys and starts at once: it would act on the real CloudStack, continue unfinished conversations, open SSH connections to the VMs and send push messages. The test machine must have no way to reach the real CloudStack, the VMs or the internet.
+
+One way is a new virtual machine whose network you disconnect before `restore`:
+
+1. While it is still online, install Docker, git and `python3-cryptography`, clone the repository, and get the release that you use and its image. Copy the archive into the machine.
+
+   ```sh
+   git reset --keep v<release>
+   sudo docker pull ghcr.io/candlelightner/dirigentenstab:<release>
+   ```
+2. Disconnect all its network adapters in the hypervisor and go on in its console. `ip -brief address` must show an address only for `lo` and for Docker's own interfaces.
+3. In the checkout, restore the archive and ask the app itself:
+
+   ```sh
+   python3 -m dirigentenstab.maintenance restore FILE
+   curl -k https://127.0.0.1:3000/healthz     # with your BIND_PORT; {"status":"ok"}
+   ```
+
+   `restore` checks the app through `PUBLIC_ORIGIN`. If that address does not lead to this machine, it ends with "not healthy" although the app works; then only the second command counts. If the `.env` in the backup turns on GPU control, the app does not start on a machine without the GPU helper.
+4. Signing in is not possible, because it needs CloudStack. Afterwards delete the machine with its disk and never connect it again: the app also starts after a reboot, and the disk has the master key.
+
+These steps have **not** been run exactly like this. The table in [section 5](#5-restoring-to-an-empty-server) says what was tested.
 
 ## 5. Restoring to an empty server
 
@@ -215,10 +241,16 @@ What was tested, with release 0.1.45:
 | Decrypting the database password and setting it in MySQL | yes, with test values |
 | `restore` of the app from an archive with a CloudStack part | yes |
 | `restore` of the app from an archive that the timer had written, without a CloudStack part, on the same host | yes, in a virtual machine: a conversation written after the backup was gone, the older one was there, and the app was healthy after 12 seconds |
+| `restore` of the app in a separate, clean virtual machine, with the documented steps | yes |
+| Unpacking a production archive of 4.8 GB on 2026-12-23, with the release's own restore code but not with the `restore` command | yes: all 4683 encrypted values opened with the key from the archive, and all conversations loaded |
+| Starting the app from that production archive, in a container without a network (`--network none`) | yes: `/healthz` and `/login` answered after about 35 seconds in total |
+| The CloudStack dump in that production archive | only that it is complete and has the same tables as the live databases; it was **not** loaded |
+| Uploading that production archive with Duplicati to Google Drive | yes, without errors |
+| The `restore` command with a production archive on a machine without a network | **no** |
 | Starting CloudStack with the imported databases and settings on a new server | **no** |
 | Restoring VM disks on a new server | **no** |
 
-Practise the untested steps on spare hardware before you rely on them.
+Practise the untested steps on spare hardware before you rely on them, cut off from the real systems as in [section 4](#4-checking-that-it-works).
 
 **a) Get the archive.** Install Docker and the upload tool on the new server, or use another computer, and download the newest archive and the folder with the VM backups.
 

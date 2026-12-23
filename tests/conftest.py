@@ -15,6 +15,45 @@ from urllib.parse import parse_qsl
 import pytest
 
 
+@pytest.fixture
+def owners(monkeypatch):
+    """Changing owners needs root: {(device, inode): user ID} of files that seem to belong to somebody else."""
+    seen, real = {}, os.stat
+
+    def stat(path, **options):
+        status = real(path, **options)
+        return os.stat_result([*status[:4], seen.get((status.st_dev, status.st_ino), status.st_uid), *status[5:10]])
+
+    def chown(path, uid, gid, **options):
+        status = real(path, **options)
+        seen[status.st_dev, status.st_ino] = uid
+
+    def give(*paths, uid=0):
+        for path in paths:
+            chown(path, uid, uid, follow_symlinks=False)
+    monkeypatch.setattr(os, 'stat', stat)
+    monkeypatch.setattr(os, 'chown', chown)
+    return SimpleNamespace(give=give, seen=seen)
+
+
+@pytest.fixture
+def root_environment(owners):
+    """Makes the .venv that setup up to 0.1.44 left, with links to files of root outside it."""
+    def make(checkout):
+        environment, outside = checkout / '.venv', checkout.parent / 'outside'
+        (environment / 'bin').mkdir(parents=True)
+        (outside / 'folder').mkdir(parents=True)
+        for path in (environment / 'bin/pip', environment / 'bin/python', outside / 'file', outside / 'folder/file'):
+            path.touch()
+        (environment / 'link').symlink_to(outside / 'file')
+        (environment / 'folder').symlink_to(outside / 'folder')
+        inside, others = [environment, *environment.rglob('*')], [outside, *outside.rglob('*')]
+        assert len(inside) == 6 and len(others) == 4
+        owners.give(*inside, *others)
+        return inside, others
+    return make
+
+
 def java_encode(value):
     """java.net.URLEncoder.encode(value, UTF-8).replaceAll("\\+", "%20"), written independently of the signing code."""
     keep = b'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-*_'

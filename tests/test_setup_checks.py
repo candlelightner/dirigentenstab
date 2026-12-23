@@ -340,6 +340,38 @@ def test_virtual_environment_belongs_to_the_owner_of_the_checkout(tmp_path, monk
     assert 'configure_app.py' in calls[-1][0] and 'user' not in calls[-1][1]  # needs root for secrets and the volume
 
 
+@pytest.mark.parametrize('owner', ['user', 'root'])
+def test_setup_gives_an_environment_made_by_root_to_the_owner_of_the_checkout(tmp_path, monkeypatch, owners,
+                                                                              root_environment, owner):
+    checkout, users = tmp_path / 'checkout', []
+    inside, outside = root_environment(checkout)
+    if owner == 'root':  # on purpose: nothing to change
+        owners.give(checkout)
+        monkeypatch.setattr(os, 'chown', lambda *args, **options: pytest.fail('nothing to change'))
+
+    def process(command, **options):
+        if 'bin/pip' in command[0]:
+            users.append(options['user'])
+        return subprocess.CompletedProcess(command, 0, stdout='')
+    monkeypatch.setattr(native, 'ROOT', checkout)
+    monkeypatch.setattr(native, 'STATE', tmp_path / 'state')
+    monkeypatch.setattr(native.shutil, 'which', lambda name: f'/usr/bin/{name}')
+    monkeypatch.setattr(native.subprocess, 'run', process)
+    native.prepare_application()
+    expected = os.getuid() if owner == 'user' else 0
+    assert users == [expected] * 2
+    assert {path.lstat().st_uid for path in inside} == {expected}
+    assert {path.lstat().st_uid for path in outside} == {0}
+
+
+def test_a_linked_environment_keeps_its_owner(tmp_path, owners, root_environment):
+    inside, _ = root_environment(tmp_path / 'elsewhere')
+    (tmp_path / 'checkout').mkdir()
+    (tmp_path / 'checkout/.venv').symlink_to(tmp_path / 'elsewhere/.venv')
+    native.maintenance.own_environment(tmp_path / 'checkout')
+    assert {path.lstat().st_uid for path in inside} == {0}
+
+
 def test_a_checkout_ahead_of_its_release_needs_an_own_image(machine):
     """Between two releases, main can have migrations that the published image refuses."""
     (machine.root / 'dirigentenstab/migrations/002.sql').touch()

@@ -7,7 +7,7 @@ There are two ways. **If you already run CloudStack**, connect the app to it: on
 You need:
 
 - CloudStack 4.23 or later, and the API key pair of a root administrator. Setup uses it to create the agents' domain and accounts with their own keys; the running app never gets it.
-- A Linux host on x86-64 that reaches the CloudStack API, with Docker Engine and its Compose plugin, Python 3.12 or later with `venv` (`sudo apt install python3-venv` on Debian and Ubuntu), 1 GiB of available memory and 3 GiB of free disk space. A small VM is enough; it need not be the KVM host.
+- A Linux host on x86-64 that reaches the CloudStack API, with git, [Docker Engine with the Compose plugin](https://docs.docker.com/engine/install/), Python 3.12 or later with `venv` (`sudo apt install git python3-venv` on Debian and Ubuntu), 1 GiB of available memory and 3 GiB of free disk space. A small VM is enough; it need not be the KVM host.
 
 ```sh
 git clone https://github.com/candlelightner/dirigentenstab.git
@@ -39,7 +39,7 @@ sudo docker compose up -d
 
 Open `PUBLIC_ORIGIN` and sign in as a CloudStack administrator. A short guide on the first page leads from connecting a model to the first message.
 
-The app listens on `127.0.0.1:3000`. To reach it from other devices, see [HTTPS](#https-cloudflare-tunnel-tailscale-and-consoles). For another port, set `BIND_PORT` and use the same port in `PUBLIC_ORIGIN`.
+The app listens on `127.0.0.1:3000`. If it runs on a remote server, run `ssh -L 3000:127.0.0.1:3000 <server>` on your computer, leave it open, and open `https://localhost:3000` there. To reach it from other devices without SSH, see [HTTPS](#https-cloudflare-tunnel-tailscale-and-consoles). For another port, set `BIND_PORT` and use the same port in `PUBLIC_ORIGIN`.
 
 Setup creates a TLS certificate, the encryption key, the data volume, the Python environment `.venv` in the checkout for the [maintenance commands](RECOVERY.md), and the first agents in CloudStack. It installs no packages or services and does not change CloudStack's zones, storage, networks or hosts. It is safe to run again, and later runs do not need the key file: you can delete it once setup has succeeded. `sudo ./setup.sh --verify --existing` tests the API with that key, so it works only while the file is there; `.venv/bin/dirigentenstab doctor` checks the installation without it.
 
@@ -83,7 +83,7 @@ sudo docker compose up -d
 sudo ./setup.sh --verify
 ```
 
-The application defaults to `127.0.0.1:3000`. If another application owns that port, change both `BIND_PORT` and `PUBLIC_ORIGIN`. Set a single HTTPS `PUBLIC_ORIGIN` that matches the browser URL exactly. The installer sets `IMAGE` in `.env` to the release matching the version in `pyproject.toml` (run `setup.sh` before the first `docker compose` command; for an image of your own, run `sudo docker build -t dirigentenstab:dev .` and set `IMAGE=dirigentenstab:dev` before setup). It creates a local certificate, separate encryption key and persistent application volume, installs the pinned Python environment, and bootstraps the first agent. No source-code edits are required.
+The application defaults to `127.0.0.1:3000`; on a remote server, reach it through `ssh -L 3000:127.0.0.1:3000 <server>`. If another application owns that port, change both `BIND_PORT` and `PUBLIC_ORIGIN`. Set a single HTTPS `PUBLIC_ORIGIN` that matches the browser URL exactly. The installer sets `IMAGE` in `.env` to the release matching the version in `pyproject.toml` (run `setup.sh` before the first `docker compose` command; for an image of your own, run `sudo docker build -t dirigentenstab:dev .` and set `IMAGE=dirigentenstab:dev` before setup). It creates a local certificate, separate encryption key and persistent application volume, installs the pinned Python environment, and bootstraps the first agent. No source-code edits are required.
 
 This way also installs the [platform watchdog](RECOVERY.md#platform-watchdog), which reports host health, memory and disk space; the hub refuses new VMs when this host's memory would run low.
 
@@ -167,7 +167,7 @@ From the checkout, as its owner:
 
 Without the virtual environment, use `python3 -m dirigentenstab.maintenance uninstall`. The command lists exactly what it will remove and starts only when you type `uninstall`:
 
-- **Removed:** the app's container and Docker network, the platform watchdog, the GPU controller and the backup schedule, each with its systemd units, its program in `/usr/local/libexec` and its settings.
+- **Removed:** the app's container and Docker network, the platform watchdog, the GPU controller and the backup schedule, each with its systemd units, its program in `/usr/local/libexec` and its settings, and the schedule's marker file `.dirigentenstab-backup-folder` in the folder with the archives.
 - **Kept:** the data volume, `secrets/`, `.env` and the backups. `uninstall --data` deletes these too, after a second question for which you type `delete data`. It can also be run later. The archives of a scheduled backup and secrets stored outside `secrets/` always stay.
 - **Kept, because VMs can depend on them:** `dirigentenstab-guest-ssh` (the way of the VMs to the Internet after a full installation) and `dirigentenstab-console` (access to the VMs through Tailscale). `uninstall --vm-network` removes them and their firewall rules.
 - **Never touched:** CloudStack with its VMs, networks and the accounts made for the agents, `/var/lib/dirigentenstab/setup` with CloudStack's credentials, Docker, downloaded images, vGPU definitions, and the checkout.

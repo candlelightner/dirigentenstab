@@ -432,6 +432,21 @@ def test_failed_helper_keeps_the_healthy_release_and_can_be_retried(host, call):
     assert not any('compose' in line for line in host.commands)
 
 
+def test_update_gives_an_environment_made_by_root_to_the_owner(host, root_environment, monkeypatch):
+    inside, outside = root_environment(host.root)
+    installs = []
+
+    def run(*args, sudo=False, **options):
+        if host.root / '.venv/bin/pip' not in args:
+            return host.run(*args, sudo=sudo, **options)
+        installs.append(sudo)
+    monkeypatch.setattr(maintenance, 'run', run)
+    maintenance.refresh_host_tools({'action': 'update'})
+    assert installs == [False, False]  # the requirements and the checkout itself, both as the owner
+    assert {path.lstat().st_uid for path in inside} == {os.getuid()}
+    assert {path.lstat().st_uid for path in outside} == {0}
+
+
 def test_helper_goes_back_with_the_app(host, call):
     """The app fails only once the new helper runs: both return, the old helper after the old app is healthy."""
     install_helpers(host)
@@ -734,6 +749,16 @@ def test_health_needs_the_apps_own_answer(monkeypatch):
         assert REAL_HEALTHY('https://hub.example') is good
 
 
+def test_output_into_a_closed_pipe_is_no_error():
+    """As in `dirigentenstab schedule | head -3`."""
+    reader, writer = os.pipe()
+    os.close(reader)
+    done = subprocess.run([sys.executable, '-c', 'from dirigentenstab.maintenance import say; say("one"); say("two")'],
+                          stdout=writer, stderr=subprocess.PIPE, text=True, cwd=Path(maintenance.__file__).parents[1])
+    os.close(writer)
+    assert (done.returncode, done.stderr) == (0, '')
+
+
 def test_env_values_resolve_references_and_quotes():
     assert maintenance.env_values('# A=1\nA=x # note\nexport B="${A} y"\nC=it\'s\nD=\n') == {
         'A': 'x', 'B': 'x y', 'C': "it's", 'D': ''}
@@ -772,7 +797,9 @@ def state(host):
 
 
 def test_schedule_is_installed_changed_shown_and_removed(host, call, folder, due):
-    assert 'There is no schedule' in call('schedule')[1]
+    output = call('schedule')[1]
+    assert 'There is no schedule' in output
+    assert '.venv/bin/dirigentenstab schedule 01:00 --to /mnt/backup/dirigentenstab ' in output  # as in docs/BACKUP.md
     assert 'Name the folder' in call('schedule', '01:00')[1]
     code, output = call('schedule', '01:00', '--to', folder)
     assert code == 0, output
