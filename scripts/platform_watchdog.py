@@ -60,6 +60,9 @@ STALE_JVM_UNITS = ('cloudstack-agent', 'cloudstack-management')
 JVM_DIRECTORY = '/usr/lib/jvm/'
 RECENT_JOB_MINUTES = 30
 SYSTEM_VM_TYPES = ('SecondaryStorageVm', 'ConsoleProxy', 'DomainRouter')
+# The system VMs with an agent of their own, and what stops working without it. The router has none.
+SYSTEM_VM_AGENTS = {'SecondaryStorageVm': ('Secondary storage VM', 'Snapshots, templates and backups cannot be managed'),
+                    'ConsoleProxy': ('Console proxy VM', 'Consoles do not open')}
 
 
 def mysql(sql):
@@ -258,8 +261,12 @@ def collect(query=mysql, reachable=http_ok, jvm_stale=stale_jvm):
     hosts = [{'name': n, 'status': s, 'resource_state': r, 'address': a, 'id': i} for n, s, r, a, i in query(
         "SELECT name, status, resource_state, private_ip_address, uuid FROM host "
         "WHERE type='Routing' AND removed IS NULL")]
-    vms = [{'name': n, 'type': t, 'state': s} for n, t, s in query(
-        "SELECT name, type, state FROM vm_instance WHERE removed IS NULL AND type IN ("
+    # agent_state is what listSystemVms calls `agentstate`: the status of the host row named like the VM.
+    vms = [{'name': n, 'type': t, 'state': s, **({} if a in (None, 'NULL') else {'agent_state': a})}
+           for n, t, s, a in query(
+        "SELECT v.name, v.type, v.state, h.status FROM vm_instance v LEFT JOIN host h ON h.name=v.name "
+        "AND h.data_center_id=v.data_center_id AND h.type IN ('SecondaryStorageVM','ConsoleProxy') "
+        "AND h.removed IS NULL WHERE v.removed IS NULL AND v.type IN ("
         + ','.join(f"'{t}'" for t in SYSTEM_VM_TYPES) + ')')]
     # Per cluster: allocated (used + reserved) over total; the worst cluster is reported.
     ratios = {}
@@ -320,9 +327,19 @@ def evaluate(data, state, now):
         issues.append('No Routing hosts registered')
     if not data['api']:
         issues.append(f'Management API at {ADDRESS}:8080 unreachable')
+    known_vms = state.get('system_vms', {})
+    agents, agents_lost = {}, False
     for vm in data['system_vms']:
         if vm['state'] != 'Running':
             issues.append(f"System VM {vm['name']} ({vm['type']}) is {vm['state']}")
+        elif vm['type'] in SYSTEM_VM_AGENTS and vm.get('agent_state', 'Up') != 'Up':
+            # Not Up for a moment is normal after a restart, so the same grace time as for hosts.
+            since = agents[vm['name']] = known_vms.get(vm['name'], now)
+            if now - since >= NOT_UP_SECONDS:
+                agents_lost = True
+                label, effect = SYSTEM_VM_AGENTS[vm['type']]
+                issues.append(f"{label} {vm['name']}: agent {vm['agent_state']} since {clock(since)}. {effect}. "
+                              'Restart the VM in CloudStack or its `cloud` service (docs/RECOVERY.md).')
     capacity = data['capacity']
     for label, key in (('CPU', 'cpu'), ('Memory', 'memory')):
         if capacity[f'{key}_allocated_pct'] >= capacity[f'{key}_threshold_pct']:
@@ -342,14 +359,14 @@ def evaluate(data, state, now):
     for unit in stale:
         issues.append(f'{unit} runs replaced Java files (JDK upgraded under it); process spawning fails until restart'
                       + (f"; restart deferred: {data['running_jobs']} CloudStack jobs running" if data['running_jobs'] else ''))
-    healthy = (bool(hosts) and not stuck and not stale and all(h['status'] == 'Up' and h['resource_state'] == 'Enabled' for h in hosts)
+    healthy = (bool(hosts) and not stuck and not stale and not agents_lost and all(h['status'] == 'Up' and h['resource_state'] == 'Enabled' for h in hosts)
                and data['api'] and all(v['state'] == 'Running' for v in data['system_vms']))
     status = {'version': 1, 'updated': now, 'healthy': healthy, 'hosts': hosts,
               'management_api': {'reachable': data['api']}, 'system_vms': data['system_vms'],
               'capacity': capacity,
               'secondary_nfs': {'nfsd_threads': nfsd['threads'], 'blocked': nfsd['blocked'], 'stuck': stuck},
               'issues': issues, 'actions': list(state.get('actions', []))[-MAX_ACTIONS:]}
-    return status, {**state, 'hosts': tracked, 'nfsd_blocked_runs': runs}
+    return status, {**state, 'hosts': tracked, 'system_vms': agents, 'nfsd_blocked_runs': runs}
 
 
 def local_host(host):
