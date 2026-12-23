@@ -475,12 +475,13 @@ def test_setup_stops_when_the_watchdog_cannot_be_installed(monkeypatch):
 def test_watchdog_installer_writes_unit_and_timer_once(tmp_path, monkeypatch):
     import install_platform_watchdog as installer
     import native_setup
-    real_save, commands = native_setup.save, []
+    real_save, commands, modes = native_setup.save, [], {}
     monkeypatch.setattr(native_setup, 'STATE', tmp_path)
+    monkeypatch.setattr(installer, 'AGENT', tmp_path)
     monkeypatch.setattr(installer, 'STATE', tmp_path)
     # Only the installer's own view of the system: it must not create anything under /var/lib.
     monkeypatch.setattr(installer, 'os', SimpleNamespace(geteuid=lambda: 0, umask=lambda mask: 0,
-                                                         makedirs=lambda *a, **k: None, chmod=lambda *a: None))
+                                                         makedirs=lambda *a, **k: None, chmod=modes.__setitem__))
 
     def redirect(path, text, mode=None):
         real_save(tmp_path / str(path).lstrip('/'), text, mode)
@@ -496,3 +497,14 @@ def test_watchdog_installer_writes_unit_and_timer_once(tmp_path, monkeypatch):
     installer.install()
     assert (tmp_path / 'changed-files').read_text() == written
     assert ('systemctl', 'enable', '--now', 'dirigentenstab-platform-watchdog.timer') in commands
+    # `doctor` reads the status as the operator, through a folder that setup made with umask 077.
+    assert modes[installer.maintenance.PLATFORM] == 0o755 and modes[installer.maintenance.PLATFORM.parent] == 0o711
+
+
+def test_watchdog_is_refused_without_a_cloudstack_agent(tmp_path, monkeypatch):
+    """Its service cannot start there, and systemd would report a failure every minute."""
+    import install_platform_watchdog as installer
+    monkeypatch.setattr(installer, 'os', SimpleNamespace(geteuid=lambda: 0))  # anything more would be a change
+    monkeypatch.setattr(installer, 'AGENT', tmp_path / 'agent')
+    with pytest.raises(SystemExit, match='on the KVM host.* Nothing was changed'):
+        installer.install()

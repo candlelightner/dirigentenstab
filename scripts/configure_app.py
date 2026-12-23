@@ -140,10 +140,17 @@ def configure():
     for path in [data, *data.iterdir()]:
         os.chown(path, 10001, 10001)
     print(f'Application configured. Keep {master} backed up separately from the database.')
-    print(f'Start the app with `docker compose up -d`, then open {origin} and sign in as a CloudStack administrator.')
+    print(f'Start the app with `sudo docker compose up -d`, then open {origin} and sign in as a CloudStack administrator.')
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit('Run application setup as root to prepare private Docker secrets and volume ownership.')
+    try:
+        configure()
+    except (RuntimeError, PermissionError) as exc:  # meant for the operator, such as the hint to set INSTANCE_NAME
+        sys.exit(f'ERROR: {exc}')
 
 
 if __name__ == '__main__':
-    if os.geteuid() != 0:
-        sys.exit('Run application setup as root to prepare private Docker secrets and volume ownership.')
-    configure()
+    main()

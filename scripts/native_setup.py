@@ -29,6 +29,7 @@ if sys.version_info < (3, 12):
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.dont_write_bytecode = True  # root must not leave files in the checkout
+os.environ['PYTHONDONTWRITEBYTECODE'] = '1'  # nor must the Python programs that setup starts
 # Standard library only, like everything used before the virtual environment exists.
 from dirigentenstab import maintenance  # noqa: E402
 from dirigentenstab.settings import Settings, dashboard_endpoint, endpoint  # noqa: E402
@@ -232,6 +233,20 @@ def data_problems(env, existing):
         yield f'Only {present[0]} exists of the TLS certificate and its key. Restore the other file, or move this one away.'
 
 
+def release_problems(env, existing):
+    """Setup makes the database with this checkout's migrations; an older published image refuses to open it."""
+    if (image := env.get('IMAGE')) and not maintenance.released(image):
+        return
+    release = f'v{maintenance.checkout_version()}'
+    # Reads Git's objects only. None in a copy without them, or while this release has no tag yet.
+    known = look('git', 'ls-tree', '--name-only', release, 'dirigentenstab/migrations/')
+    here = {path.name for path in (ROOT / 'dirigentenstab/migrations').glob('*.sql')}
+    if known and here - {Path(line).name for line in known.splitlines()}:
+        yield (f'This checkout is newer than release {release}, whose image could not open the database that setup would '
+               f'make. Go to the release: git reset --keep {release}. Or build the image from this checkout and name it in '
+               'IMAGE: sudo docker build -t dirigentenstab:dev .')
+
+
 def needs_credentials():
     """Whether the agents' accounts in CloudStack are still to be made; later runs do without the administrator's key."""
     if not (path := app_database()):
@@ -376,7 +391,8 @@ def problems(existing):
     checks = {'This host': host_problems, 'Docker': docker_problems}
     if env:
         checks |= {'.env': setting_problems, 'The port': port_problems, 'The network': network_problems,
-                   'Existing data': data_problems, 'CloudStack': cloudstack_problems, 'GPU control': gpu_problems}
+                   'Existing data': data_problems, 'The release': release_problems,
+                   'CloudStack': cloudstack_problems, 'GPU control': gpu_problems}
     else:
         found.append('There is no .env, or it is empty. docs/INSTALLATION.md shows what belongs in it.')
     for subject, probe in checks.items():
@@ -621,8 +637,11 @@ c=Cloud(Settings(v['CLOUDSTACK_URL'],v['PUBLIC_ORIGIN']),{n:k[n] for n in ('apik
 asyncio.run(c.raw('listCapabilities'))
 print('Existing CloudStack API verified; native services were not changed.')
 '''
-    env = maintenance.env_values((ROOT / '.env').read_text())
-    if subprocess.run([str(python), '-c', code, str(credentials_path(env))], cwd=ROOT, check=False).returncode:
+    path = credentials_path(maintenance.env_values((ROOT / '.env').read_text()))
+    if not path.exists():
+        raise RuntimeError(f'This check needs the API key of a root administrator, and {path} does not exist. The app itself '
+                           'does not need it; `.venv/bin/dirigentenstab doctor` checks the installation without it.')
+    if subprocess.run([str(python), '-c', code, str(path)], cwd=ROOT, check=False).returncode:
         raise RuntimeError('Existing CloudStack API verification failed; check the private endpoint and bootstrap credential validity.')
 
 
@@ -638,6 +657,7 @@ def main():
     if os.geteuid() != 0:
         parser.error('Run with sudo. Preflight reads protected virtualization and network state.')
     os.umask(0o077)
+    sys.stdout.reconfigure(line_buffering=True)  # keeps the order with the output of other programs in a log
     if not args.verify and not args.guest_ssh:
         preflight(existing=args.existing)
         if args.preflight:

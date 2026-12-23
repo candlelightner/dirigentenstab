@@ -61,6 +61,7 @@ LIBEXEC = Path('/usr/local/libexec')
 GPU_UNIT = 'dirigentenstab-gpu'
 WATCHDOG_UNIT = 'dirigentenstab-platform-watchdog'
 BACKUP_UNIT = 'dirigentenstab-backup'
+TRIGGERED = Path(f'/var/lib/systemd/timers/stamp-{BACKUP_UNIT}.timer')  # systemd's own: when the timer last fired
 GUEST_SSH_UNIT = 'dirigentenstab-guest-ssh'
 CONSOLE_UNIT = 'dirigentenstab-console'
 # Every host helper with its kinds of unit files. The installers write to the paths that helper_files() gives, and
@@ -532,7 +533,7 @@ def program(unit):
 
 def helper_files(unit):
     """Everything one helper has on the host. The program is last: by it, `doctor` and `update` see it as installed."""
-    settings = {GPU_UNIT: [GPU_CONFIG], WATCHDOG_UNIT: [PLATFORM], BACKUP_UNIT: [SCHEDULE]}.get(unit, [])
+    settings = {GPU_UNIT: [GPU_CONFIG], WATCHDOG_UNIT: [PLATFORM], BACKUP_UNIT: [SCHEDULE, TRIGGERED]}.get(unit, [])
     return [*unit_files(unit), *settings, program(unit)]
 
 
@@ -600,6 +601,8 @@ def remove_helpers(units):
     for path in shared:
         delete(path)
     run('systemctl', 'daemon-reload', sudo=True)
+    for unit in units:  # or systemd goes on listing one whose last run failed
+        run('systemctl', 'reset-failed', *(path.name for path in unit_files(unit)), sudo=True, check=False)
     if GPU_UNIT in units and gpu_group():
         run('groupdel', GPU_GROUP, sudo=True)
 
@@ -752,9 +755,13 @@ def scheduled():
             say('The schedule was removed.')
             return 0
         # After a run longer than the interval, systemd at once makes up for the one that was due meanwhile.
-        if 'TRIGGER_UNIT' in os.environ and state.get('ended'):
-            due = next_runs(state['calendar'], state['ended'], 1)
+        # $TRIGGER_UNIT does not tell: systemd also keeps it for later starts by hand, which must always make a backup.
+        ended = state.get('ended')
+        if ended and TRIGGERED.exists() and TRIGGERED.stat().st_mtime > ended:
+            due = next_runs(state['calendar'], ended, 1)
             if due and time.time() < due[0]:
+                state['ended'] = time.time()  # a start by hand from now on comes after this trigger
+                save_schedule(state)
                 say('Skipped: this run was due while the previous one was still working.')
                 return 0
     except (Problem, OSError, ValueError) as exc:
@@ -1442,7 +1449,10 @@ def uninstall(options):
 
 def days_left(pem):
     from cryptography import x509
-    return (x509.load_pem_x509_certificate(pem.encode()).not_valid_after_utc - datetime.now(UTC)).days
+    certificate = x509.load_pem_x509_certificate(pem.encode())
+    # Ubuntu 24.04's own python3-cryptography (41) has only the older name, for the same time without a zone.
+    end = getattr(certificate, 'not_valid_after_utc', None) or certificate.not_valid_after.replace(tzinfo=UTC)
+    return (end - datetime.now(UTC)).days
 
 
 def cloudstack_api(url):
