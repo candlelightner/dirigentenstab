@@ -1,4 +1,7 @@
-# Per-agent shell container for Dirigentenstab "Agent shells". Build on the shell host:
+# Per-agent shell container for Dirigentenstab "Agent shells". On the shell host, either pull the published image
+#   docker pull ghcr.io/candlelightner/dirigentenstab-shell:latest
+#   docker tag ghcr.io/candlelightner/dirigentenstab-shell:latest dirigentenstab-shell:latest
+# or build your own:
 #   docker build -t dirigentenstab-shell:latest docker/agent-shell
 FROM ubuntu:24.04
 # A UTF-8 locale: without one readline and curses programs mangle typed and pasted non-ASCII text.

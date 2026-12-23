@@ -15,10 +15,9 @@ The model is Apache-2.0 licensed and is small enough for a connectivity PoC.
 It is not a recommendation for unattended infrastructure administration: choose
 and evaluate a model suitable for your workloads before relying on its decisions.
 
-## Reproduce the acceptance provider
+## Example provider
 
-These pins were tested on an x86-64 Ubuntu host using three CPU threads, without
-access to its NVIDIA GPU or existing VM storage:
+These pins were tested on x86-64 Ubuntu using three CPU threads and no GPU:
 
 - llama.cpp `b11854`, source revision `8e5a58df87ab59dfceb5b961ae26691e39f30c24`.
 - Image digest `sha256:20c4196fc08b459a34ef78aaa05b101333b2fac687e30ec99f37b3c9dc071b44`.
@@ -85,23 +84,10 @@ calling. Stop the optional server with `docker stop dirigentenstab-inference`;
 remove it with `docker rm dirigentenstab-inference`. Its model and key files remain
 available for an explicit restart or upgrade.
 
-## Recorded acceptance result
+## Checking the provider
 
-The pinned server and model above passed the application's real `test_provider`
-test with generated local credentials:
-
-```json
-{
-  "reachable": true,
-  "authenticated": true,
-  "model_available": true,
-  "tool_calling": true,
-  "error": null
-}
-```
-
-The model called a Pydantic AI `probe` function with the server-generated nonce,
-received its result, and completed the response. This tests actual model tool
-calling; it does not by itself certify infrastructure changes or delegation
-quality. On the acceptance host, generation ran at approximately 26 tokens per
-second. No commercial provider credentials or existing conversations were used.
+**Test provider** should report `reachable`, `authenticated`, `model_available`
+and `tool_calling` as true. The model then called a Pydantic AI `probe` function
+with a server-generated nonce, received its result, and completed the response.
+This tests actual model tool calling; it does not by itself certify
+infrastructure changes or delegation quality.

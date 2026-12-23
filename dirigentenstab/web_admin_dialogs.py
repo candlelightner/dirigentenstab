@@ -103,6 +103,9 @@ def setup_admin_dialogs(ctx):
 
     with ui.dialog() as escalation_dialog, ui.card().classes('w-full max-w-xl min-w-0 gap-4'):
         ui.label('Escalation requests').classes('text-xl font-semibold')
+        # The dialog says what the header icon stands for: a touch screen shows no tooltip.
+        ui.label('Approvals: requests from your agents that wait for your decision.').classes(
+            'text-sm text-stone-600').mark('approvals_help')
         with ui.row().classes('w-full flex-wrap items-center gap-2'):
             agent_filter = ui.select({'__all__': 'All'}, value='__all__', label='Agent').props(
                 'dense outlined').classes('flex-1 min-w-[100px]').mark('escalation_agent_filter')

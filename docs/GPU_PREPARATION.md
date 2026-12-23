@@ -1,30 +1,19 @@
-# P40 guest build preparation
+# GPU preparation
 
-The final GPU image build and workload acceptance must be started by the human through **Main Agent in the web UI**. Preparation includes disposable native GPU allocation/lifecycle tests, but does not build a GPU-worker image, install guest NVIDIA software, or run a GPU workload.
+Preparing GPU support does not build a GPU-worker image, install guest NVIDIA software, or run a GPU workload. Start such a build as a human through **Main Agent in the web UI**.
 
-## Verified host and CloudStack prerequisites
+## Host and CloudStack prerequisites
 
-On the reference host (2026-10-25), NVIDIA vGPU Manager **535.309.01 / vGPU 16.14** remains installed on Tesla P40 `0000:07:00.0`. The GPU uses the NVIDIA driver, IOMMU group 12, a 32 GiB BAR1 aperture, and 24 GiB framebuffer. No driver, PCI, BAR, kernel or storage configuration was changed. The manager is active.
-
-The host exposes these real mediated profiles: Q-series 1/2/3/4/6/8/12/24 GiB, A-series 1/2/3/4/6/8/12/24 GiB, B-series 1/2 GiB, P40-1B4 and P40-2B4. Profile capacities are alternatives on one physical GPU, not additive independent pools.
+The host needs a GPU that supports mediated devices and a working, licensed NVIDIA vGPU Manager with IOMMU enabled. The examples below are for a Tesla P40. Profile capacities are alternatives on one physical GPU, not additive independent pools; a P40 exposes Q-series and A-series profiles of 1 to 24 GiB and B-series profiles of 1 and 2 GiB.
 
 CloudStack 4.23's installed `gpudiscovery.sh` enumerates **instantiated** mdevs. Initially none existed; rediscovery therefore exposed only passthrough. Its `createGpuDevice` API registers inventory records; it does not instantiate a Linux mdev ([implementation](https://github.com/apache/cloudstack/blob/4.23.0.0/server/src/main/java/org/apache/cloudstack/gpu/GpuServiceImpl.java#L460)). The optional controller uses standard `mdevctl` persistent automatic definitions, then native rediscovery. The installer also supplies `xmlstarlet`: without it, native discovery incorrectly reported an attached mdev as Free. The controller independently checks actual libvirt attachments and fails closed on disagreement. No inventory entry is fabricated.
 
-| Prerequisite | Reference deployment |
-| --- | --- |
-| Real profiles | `nvidia-47` / P40-2Q (up to 12), `nvidia-51` / P40-8Q (up to 3), `nvidia-53` / P40-24Q (1) |
-| Original 2Q offering | `dc76eb30-18e9-4046-a14f-ddc8c3fc3058`, 2 CPUs / 4 GiB RAM |
-| Small 8Q offering | `fa8a6b79-ac61-4a99-9fdf-db8a3f7114b2`, 1 CPU / 1 GiB RAM |
-| Small 24Q offering | `bfb6f638-5d75-4a17-bff8-fc6b634a2bc4`, 1 CPU / 1 GiB RAM |
-| Offering settings | `gpucount=1`, actual native mdev profile, 20 GiB local root disk; platform administrator creates offerings in the agent's Configure dialog (GPU section) |
-| Scope | Main Agent domain `44752458-45ae-4821-a6a2-bb112ab31754` (and authorized descendants); verified visible with Main Agent's native account key |
-| GPU quotas | Main domain explicitly capped at 3 through native resource type 16; account limit remains 20. Native CloudStack quota applies to agent API calls; separate operator policies constrain host pool preparation |
-| Approved Ubuntu build base | `c2d0a60b-460d-46d5-bf75-85cce3a8b4c0`, private Ubuntu 22.04, immutable Canonical release 20261020 |
-| Base SHA-256 | `2099e63da0b822ef8e05e3d596c1b402eaaae658fc08ab919cb8495bfcdc488b` |
+What a later GPU build needs:
 
-The pristine base contains no NVIDIA components. Registration used Canonical's immutable image URL and CloudStack's `{SHA-256}` checksum syntax. An administrator recorded a guest sudo approval for this build template, and private templates derived through the controlled creation path inherit the recorded value. The value is stored but not enforced today: every VM deployed with `managed=true` gets passwordless guest sudo, whatever its template. SSH still uses a non-root identity and a unique per-VM key and host-key pin.
-
-Primary/secondary storage on the host's root filesystem has approximately 58 GiB available at preparation time; the existing archive primary pool has approximately 1.5 TiB available. Check actual free space and CloudStack placement before the later build and clone, allowing room for image copies and package installation. No disk, pool or existing volume was reformatted or moved.
+- **Offerings** with `gpucount=1`, the native mdev profile (for example P40-8Q) and a local root disk large enough for the driver and your software. The platform administrator creates them in the agent's Configure dialog (GPU section), in a domain visible to the agent's native account key.
+- **GPU quotas** through native resource type 16. Native CloudStack quotas apply to agent API calls; separate operator policies constrain host pool preparation.
+- **A build base**: a private, pristine Ubuntu cloud image without NVIDIA components, registered from an immutable image URL with CloudStack's `{SHA-256}` checksum syntax.
+- **Free storage** for the image, its copies and package installation. Check actual free space and CloudStack placement before the build and clone.
 
 ## Pin the kernel and the driver
 
@@ -42,13 +31,13 @@ The price is that the host no longer receives kernel security updates on its own
 
 ## Private driver delivery
 
-The matching **535.309.01** guest `.run` installer is staged by an operator in the existing application's private volume. Neither the archive nor any binary payload is committed, included in the container image, sent to a provider, or served over HTTP. No extra host mount or public endpoint is introduced.
+An operator stages the guest `.run` installer that matches the host's vGPU Manager in the application's private volume. Neither the archive nor any binary payload is committed, included in the container image, sent to a provider, or served over HTTP. No extra host mount or public endpoint is introduced.
 
-Main Agent's approved asset ID is `nvidia-grid-535-309-01`, size **347,794,609 bytes**, SHA-256 `a5fa966d2de4953b4e7cb8016064bc23a8f9a0cd23f56e10cd122a785426d5ff`. The backend streams it only to an authorized managed guest through pinned-key SFTP:
+The backend streams an approved asset only to an authorized managed guest through pinned-key SFTP:
 
 ```text
 transfer_vm_file(vm_id=AUTHORIZED_VM_ID,
-                 source="asset:nvidia-grid-535-309-01",
+                 source="asset:ASSET_ID",
                  destination="/tmp/nvidia-guest.run", direction="upload")
 ```
 
@@ -75,7 +64,7 @@ Before creating a reusable image, the agent must remove temporary installers and
 
 On a compatible host with its licensed NVIDIA vGPU Manager already installed, set `ENABLE_GPU_CONTROL=true` in `.env` **before the standard installer**. `setup.sh --install` (or `--existing`) installs `mdevctl`/`xmlstarlet`, detects the single local mdev-capable GPU and verified native KVM host, installs the socket-activated root controller, and adds the private Compose socket mount. With multiple candidate GPUs, specify `GPU_PARENT`. Existing Compose override files are preserved. No Agentor import or manual package installation is needed. The licensed NVIDIA manager and private guest bundle are supplied by the operator, not redistributed by this repository.
 
-The helper has no public listener or generic host-command API. The socket accepts only root/the backend UID, and the backend verifies the root peer. Root-owned `/var/lib/dirigentenstab/gpu-control.db` stores policies, explicit pool owners and operation receipts. CloudStack remains authoritative for hierarchy, accounts, authorization, GPU quotas and reservations. Persistent mdev definitions live in `/etc/mdevctl.d`; systemd and mdevctl restore service/device state after boot. An actual host reboot is not part of this update's validation. The helper runs as root from its own copy in `/usr/local/libexec/dirigentenstab-gpu/` (application code plus a private virtual environment built from `requirements.lock`, root-owned and writable by nobody else), never from the checkout; only `.env`, the master key and the database are still read from their usual places. Pulling a release therefore changes nothing until the installer runs again. `dirigentenstab update` runs it for each release once the new app is healthy. By hand, never run it earlier (it would migrate the database under the old app) or while a GPU operation is in progress, and run it from the checkout: `sudo .venv/bin/python scripts/install_gpu_helper.py --auto` (or with the same `--parent` and `--host-id` as at installation). It refreshes the copy, needs access to the Python package index when dependencies changed, and restarts `dirigentenstab-gpu.service` if it is running.
+The helper has no public listener or generic host-command API. The socket accepts only root/the backend UID, and the backend verifies the root peer. Root-owned `/var/lib/dirigentenstab/gpu-control.db` stores policies, explicit pool owners and operation receipts. CloudStack remains authoritative for hierarchy, accounts, authorization, GPU quotas and reservations. Persistent mdev definitions live in `/etc/mdevctl.d`; systemd and mdevctl restore service/device state after boot. The helper runs as root from its own copy in `/usr/local/libexec/dirigentenstab-gpu/` (application code plus a private virtual environment built from `requirements.lock`, root-owned and writable by nobody else), never from the checkout; only `.env`, the master key and the database are still read from their usual places. Pulling a release therefore changes nothing until the installer runs again. `dirigentenstab update` runs it for each release once the new app is healthy. By hand, never run it earlier (it would migrate the database under the old app) or while a GPU operation is in progress, and run it from the checkout: `sudo .venv/bin/python scripts/install_gpu_helper.py --auto` (or with the same `--parent` and `--host-id` as at installation). It refreshes the copy, needs access to the Python package index when dependencies changed, and restarts `dirigentenstab-gpu.service` if it is running.
 
 Use the **GPU** section of an agent's Configure dialog as a human platform administrator to set profiles, native maximum allocations, release on stop, unused-pool reconfiguration and subgroup capacity permissions. Every ancestor must grant permission; a child only narrows it, so saving a wider policy first shows exactly which ancestors would widen and saves them top-down after confirmation. Agents can ask for missing profiles with `request_gpu_profiles`; the owner approves it in the escalation queue, where the same widening plan is shown. Existing free devices require an explicit administrator ownership claim. Agents cannot invoke local host-policy, device-claim or host-credential operations. They can create or update native CloudStack offerings whenever their own role permits it. A requesting group may change only devices owned by itself or descendants, with the device owner's policy also enforced. Unknown owners, foreign devices, allocated/reserved devices and actual libvirt attachments prevent reconfiguration. Because native allocation offers no domain-specific device selector, ambiguous same-profile capacity in other pools/hosts is rejected rather than risking a foreign assignment.
 
@@ -89,8 +78,8 @@ For repeatable hardware acceptance, `scripts/gpu_lifecycle_acceptance.py --run -
 
 ## Licensing is separate from assignment
 
-The operator will handle licensing inside the future guests. This update does not deploy a license service, transfer tokens, bypass enforcement or validate entitlement. A P40 Q-series profile requires the appropriate NVIDIA vWS entitlement and authorized NVIDIA License System configuration; successful mdev assignment alone does not prove licensing or usable CUDA. See [NVIDIA's licensing requirements](https://docs.nvidia.com/vgpu/sizing/virtual-workstation/latest/overview.html) and [release matrix](https://docs.nvidia.com/vgpu/index.html). The 16.x branch's listed vendor support period ended July 2026; the working host installation was intentionally preserved. Any future upgrade is a separate platform-administrator decision.
+The operator handles licensing inside the guests. Dirigentenstab does not deploy a license service, transfer tokens, bypass enforcement or validate entitlement. A P40 Q-series profile requires the appropriate NVIDIA vWS entitlement and authorized NVIDIA License System configuration; successful mdev assignment alone does not prove licensing or usable CUDA. See [NVIDIA's licensing requirements](https://docs.nvidia.com/vgpu/sizing/virtual-workstation/latest/overview.html) and [release matrix](https://docs.nvidia.com/vgpu/index.html). Any vGPU branch upgrade is a separate platform-administrator decision.
 
-## Remaining acceptance gate
+## Acceptance of a GPU build
 
-The final GPU-worker image and GPU workload have **not** been built or tested. Start the later task in the normal web UI. Require the selected real 2Q offering, approved Ubuntu build base, private bundle delivery, authorized guest licensing, driver/device verification, creation of a private reusable template, a second deployment and actual GPU workload evidence. Select a guest CUDA/application stack compatible with Pascal and the installed 535 driver. Preserve all pre-existing VMs and stop on ambiguous outcomes rather than replaying creation.
+Preparation does not prove that a GPU workload runs. Start the build in the normal web UI and require the selected offering, the approved build base, private bundle delivery, authorized guest licensing, driver/device verification, creation of a private reusable template, a second deployment and actual GPU workload evidence. Select a guest CUDA/application stack compatible with the GPU generation and the installed driver. Preserve all pre-existing VMs and stop on ambiguous outcomes rather than replaying creation.

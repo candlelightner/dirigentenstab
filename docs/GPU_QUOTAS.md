@@ -61,9 +61,3 @@ offerings, API calls and rejection messages. Repeated runs reuse those resources
 The deliberately denied GPU quotas remain on the owned test domains; other
 domains' limits remain unchanged. These tests establish quota and authorization
 behavior, not successful CUDA/vGPU workloads or licensing compatibility.
-
-The historical CloudStack 4.23.0.0 acceptance run passed with a discovered Tesla P40
-passthrough profile and local-storage GPU offerings. Native CloudMonkey calls
-returned HTTP 535 for the ancestor GPU quota of zero and HTTP 531 for the
-sibling-only offering. That release also had a backend preflight, since removed so native permissions
-remain the sole authority. No VM was created by these denied requests and no GPU assignment was attempted.

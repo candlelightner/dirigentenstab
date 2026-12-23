@@ -11,7 +11,7 @@ from .diagnostics import diagnose
 from .runtime import MAX_MESSAGE, clip_middle, deletion_block, export_conversation, iter_history_items
 from .web_resources import ago
 from .web_agent_dialogs import settings_tab
-from .web_sidebar import agent_label
+from .web_sidebar import MARKERS, agent_label
 
 
 def tool_label(event):
@@ -133,6 +133,84 @@ def with_escalation_notices(parts, requests):
     return parts
 
 
+PAGE = 60  # transcript blocks a conversation opens with, and that each request for earlier messages adds
+CONTEXT = 5  # blocks kept above a search hit
+
+
+def one_card_per_call(parts):
+    """Put each tool result into its call's block, so one card is one block and a page never splits the pair.
+
+    `parts` are tuples starting with (kind, content); whatever follows them stays with the call's block."""
+    merged, at = [], {}
+    for kind, content, *rest in parts:
+        if kind == 'activity':
+            key = content.get('operation_id'), content.get('call_id', content.get('name'))
+            if key in at:
+                previous = merged[at[key]][1]
+                if previous['type'] == 'tool_call' and previous.get('content') and content['type'] == 'tool_result':
+                    content = content | {'content': {'request': previous['content'], 'result': content.get('content')}}
+                merged[at[key]] = (kind, content, *merged[at[key]][2:])
+                continue
+            at[key] = len(merged)
+        merged.append((kind, content, *rest))
+    return merged
+
+
+def page_start(keys, shown_keys, target=None):
+    """Index of the first block to show: what is loaded stays loaded, and a search hit before it is included."""
+    if shown_keys and shown_keys[0] in keys:
+        start = keys.index(shown_keys[0])
+    else:
+        start = max(0, len(keys) - max(PAGE, len(shown_keys)))
+    return start if target is None else min(start, max(0, target - CONTEXT))
+
+
+def search_hit(parts, query):
+    """Index of the oldest message holding the query: the one the search result's snippet quotes."""
+    needle = query.strip().casefold()
+    return next((index for index, (kind, content) in enumerate(parts)
+                 if kind in ('human', 'agent') and needle in content.casefold()), None)
+
+
+# Browser side of earlier messages. dsKeepPlace runs before the server is asked: when the button is replaced, the
+# blocks added above are scrolled past, so what was on screen stays put. Scrolling near the top presses the button.
+# dsHold keeps the place a conversation opened at while its content still grows (styles that load with the first
+# message), until the reader touches it.
+EARLIER_JS = """<script>(() => {
+  window.dsHold = (box, go) => {
+    box.dsStop?.();  // one hold at a time: an older one would move the view a second time
+    const content = box.querySelector('.q-scrollarea__content'), observer = new ResizeObserver(go);
+    const stop = box.dsStop = () => observer.disconnect();
+    for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown']) box.addEventListener(name, stop, {once: true, passive: true});
+    go();
+    observer.observe(content);
+    setTimeout(stop, 1000);
+  };
+  window.dsKeepPlace = button => {
+    const box = button.closest('.q-scrollarea__container'), anchor = button.nextElementSibling;
+    if (!box || !anchor || button.dsKept) return;
+    button.dsKept = true;
+    clearTimeout(box.dsAnchoring);  // the page before must not turn anchoring back on while this one is on its way
+    let seen = anchor.offsetTop;
+    box.style.overflowAnchor = 'none';  // the browser's own anchoring would move it a second time
+    new MutationObserver((_, observer) => {
+      if (button.isConnected) return;
+      observer.disconnect();
+      dsHold(box, () => {  // by what was added above, also what only takes its height a moment later
+        if (anchor.isConnected) { box.scrollTop += anchor.offsetTop - seen; seen = anchor.offsetTop; } });
+      box.dsAnchoring = setTimeout(() => box.style.overflowAnchor = '', 1000);
+    }).observe(button.parentElement, {childList: true});
+  };
+  document.addEventListener('scroll', e => {
+    const box = e.target;
+    if (!box.matches?.('.messages .q-scrollarea__container') || box.scrollTop > 200 || box.dsAsking) return;
+    box.dsAsking = setTimeout(() => {  // not at once: opening a conversation passes the top before it goes to the end
+      box.dsAsking = 0;
+      if (box.scrollTop <= 200) box.querySelector('.earlier-messages')?.click();
+    }, 250);
+  }, true); })();</script>"""
+
+
 # Browser side: window.dsDraft keeps the composer text in localStorage per conversation (text only, 64 KiB cap, 30 days).
 DRAFT_JS = """<script>(() => { const P = 'dirigentenstab.draft.', MAX = 65536, TTL = 30 * 864e5;
   let key = null, timer = null;
@@ -166,10 +244,6 @@ def conversation_activity(store, human_id, agent_ids):
         'LEFT JOIN conversation_seen s ON s.conversation_id=c.id AND s.human_id=c.human_id '
         f'WHERE c.human_id=? AND c.agent_id IN ({placeholders}) ORDER BY r.updated DESC',
         (human_id, *agent_ids))
-
-
-MARKERS = {'queued': ('◷', 'Queued'), 'running': ('▶', 'Running'),
-           'blocked': ('‖', 'Blocked or paused'), 'unread': ('●', 'Unread output')}
 
 
 def relative_date(timestamp):
@@ -220,9 +294,9 @@ def build_chat_view(ctx):
         # A marked title starts with its glyph and a space; the option slot renders the glyph as a labelled marker.
         glyphs = repr(dict(MARKERS.values()))  # a JS object literal in single quotes, safe inside attributes
         ctx.history_select.add_slot('option', '''<q-item v-bind="props.itemProps"><q-item-section side v-if="%s[props.opt.label[0]]">
-            <span role="img" class="text-primary" :aria-label="%s[props.opt.label[0]]">{{ props.opt.label[0] }}</span></q-item-section>
+            <span role="img" class="text-primary" :title="%s[props.opt.label[0]]" :aria-label="%s[props.opt.label[0]]">{{ props.opt.label[0] }}</span></q-item-section>
             <q-item-section><q-item-label class="ellipsis">{{ %s[props.opt.label[0]] ? props.opt.label.slice(2) : props.opt.label }}
-            </q-item-label></q-item-section></q-item>''' % (glyphs, glyphs, glyphs))
+            </q-item-label></q-item-section></q-item>''' % (glyphs, glyphs, glyphs, glyphs))
         ctx.view_toggle = ui.toggle({'chat': 'Chat', 'terminal': 'Terminal'}, value='chat').props(
             'dense no-caps aria-label="Agent view"').mark('agent_view')
         ctx.view_toggle.set_visibility(False)
@@ -404,33 +478,88 @@ def setup_chat(ctx):
     ctx.prompt.on_value_change(lambda _: sync_composer())
     sync_composer()
     ctx.sync_run_details()
-    tool_cards = {}
     rendered_parts = []
     rendered_conversation = None
     render_generation = 0
     history_generation = 0
     ctx.selection_lock = asyncio.Lock()
+    # The whole history of the shown conversation; rendered_parts holds the blocks from window_start to its end.
+    history_blocks = []  # (kind, content), their keys, their message times
+    window_start = 0
+    settled_generation = 0  # the last render that ran to its end: earlier messages wait while one is running
+    earlier_button = None
+    ui.add_body_html(EARLIER_JS)
 
-    def activity(event):
-        key = (event.get('operation_id'), event.get('call_id', event.get('name')))
-        card = tool_cards.get(key)
+    def card_content(card):
+        # Only an open card has content: closed ones would send up to 16 KB each that nobody reads.
+        card.clear()
+        if card.value:
+            with card:
+                ui.label(clip_middle(json.dumps(card.tool_event.get('content'), ensure_ascii=False, default=str))).classes(
+                    'whitespace-pre-wrap font-mono text-xs break-all')
+
+    def activity(event, card=None):
         if card is None:
             with ctx.transcript:
                 card = ui.expansion(tool_label(event), icon=tool_icon(event)).classes(
                     'w-full min-w-0 bg-stone-50 rounded')
-            tool_cards[key] = card
+            card.on_value_change(lambda e: e.value and card_content(e.sender))
         else:
-            previous = card._props.get('call_content')
-            if previous and event['type'] == 'tool_result':
-                event = event | {'content': {'request': previous, 'result': event.get('content')}}
             card.set_text(tool_label(event))
             card.props(f'icon={tool_icon(event)}')
-            card.clear()
-        if event['type'] == 'tool_call':
-            card._props['call_content'] = event.get('content')
-        with card:
-            ui.label(clip_middle(json.dumps(event.get('content'), ensure_ascii=False, default=str))).classes(
-                'whitespace-pre-wrap font-mono text-xs break-all')
+        card.tool_event = event
+        card_content(card)
+        return card
+
+    def build_block(index):
+        (kind, content), stamp = history_blocks[0][index], history_blocks[2][index]
+        return activity(content) if kind == 'activity' else message(kind, content, stamp)
+
+    def message_actions():
+        # Edit only on the last human message, Retry only on the last message when it is an agent reply.
+        readonly = bool(state.get('readonly'))
+        parts = history_blocks[0]
+        spoken = [index for index, (kind, _) in enumerate(parts) if kind in ('human', 'agent')]
+        last_human = next((index for index in reversed(spoken) if parts[index][0] == 'human'), None)
+        for index, (_, _, element) in enumerate(rendered_parts, window_start):
+            if parts[index][0] not in ('human', 'agent'):
+                continue
+            if parts[index][0] == 'human':
+                element.edit.set_visibility(not readonly and index == last_human)
+            else:
+                element.retry_text = parts[last_human][1] if last_human is not None and last_human < index else next(
+                    (parts[i][1] for i in reversed(spoken) if i < index and parts[i][0] == 'human'), '')
+                element.retry.set_visibility(not readonly and index == spoken[-1] and bool(element.retry_text))
+
+    def show_earlier_button(replace=False):
+        nonlocal earlier_button
+        if earlier_button and not earlier_button.is_deleted and (replace or not window_start):
+            earlier_button.delete()
+        if window_start and (not earlier_button or earlier_button.is_deleted):
+            with ctx.transcript:
+                earlier_button = ui.button('Show earlier messages', icon='expand_less').props('flat no-caps').classes(
+                    'earlier-messages w-full').mark('earlier_messages')
+            earlier_button.move(target_index=0)
+            earlier_button.on('click', lambda: protect(load_earlier),
+                              js_handler='(e) => { dsKeepPlace(e.currentTarget); emit(); }')
+
+    async def load_earlier():
+        nonlocal window_start
+        await actor()
+        if not window_start or settled_generation != render_generation or state['conversation'] != rendered_conversation:
+            return
+        start = max(0, window_start - PAGE)
+        children = ctx.transcript.default_slot.children
+        count = len(children)
+        older = [(history_blocks[1][index], history_blocks[0][index][1], build_block(index))
+                 for index in range(start, window_start)]
+        for position, element in enumerate(children[count:]):  # built at the end, shown above the loaded ones
+            element.move(target_index=position)
+        rendered_parts[:0] = older
+        window_start = start
+        show_earlier_button(replace=True)
+        message_actions()
+        ui.run_javascript('setTimeout(() => window.dsSweep?.(), 50)')
 
     def show_image(url):
         with client:
@@ -636,7 +765,6 @@ def setup_chat(ctx):
         reset_run_details()
         ctx.sync_run_details()
         ctx.transcript.clear()
-        tool_cards.clear()
         await histories()
         remembered = service.store.one('SELECT value FROM platform_settings WHERE name=?',
                                        (f'last_conversation:{identity["userid"]}:{row["id"]}',))
@@ -673,7 +801,6 @@ def setup_chat(ctx):
         reset_run_details()
         ctx.sync_run_details()
         ctx.transcript.clear()
-        tool_cards.clear()
         ctx.agent_heading.set_text(agent_label(agents.get(agent_id, agent)))
         ctx.tree.props['selected'] = 'agent:' + agent_id
         ctx.tree.update()
@@ -781,7 +908,7 @@ def setup_chat(ctx):
         await restore_draft()
 
     async def render_history(restored):
-        nonlocal rendered_conversation, render_generation
+        nonlocal rendered_conversation, render_generation, window_start, settled_generation
         render_generation += 1
         generation = render_generation
         if state['conversation'] != restored['id']:
@@ -834,11 +961,14 @@ def setup_chat(ctx):
             (restored['id'],))
         parts, keys, count, times, stamps = [], [], 0, [], []
         stamped = iter(stamps)
-        for kind, content, key in with_escalation_notices(history_parts(restored, stamps), requests):
+        blocks = one_card_per_call(
+            (kind, content, key, next(stamped) if kind in ('human', 'agent') else None)
+            for kind, content, key in with_escalation_notices(history_parts(restored, stamps), requests))
+        for kind, content, key, stamp in blocks:
             parts.append((kind, content))
-            times.append(next(stamped) if kind in ('human', 'agent') else None)
+            times.append(stamp)
             if kind == 'activity':
-                key = (kind, content.get('type'), content.get('operation_id'), content.get('call_id'))
+                key = (kind, content.get('operation_id'), content.get('call_id', content.get('name')))
             elif not key:
                 key, count = (kind, count), count + 1
             keys.append(key)
@@ -847,11 +977,18 @@ def setup_chat(ctx):
             parts.append(('failure', error | {'id': run['id']}))
             times.append(None)
             keys.append(('failure', run['id'], error['message']))
+        same = rendered_conversation == restored['id'] and bool(ctx.transcript.default_slot.children)
+        needle = target = None
+        if (jump := state.get('jump')) and jump[0] == restored['id']:
+            needle = jump[1]
+            if needle.strip().casefold() not in restored['title'].casefold():  # a title hit opens at the end
+                target = search_hit(parts, needle)
+        history_blocks[:] = parts, keys, times
+        first = page_start(keys, [part[0] for part in rendered_parts] if same else [], target)
         rendered_keys = [part[0] for part in rendered_parts]
-        common = next((i for i, pair in enumerate(zip(rendered_keys, keys, strict=False)) if pair[0] != pair[1]),
-                      min(len(keys), len(rendered_keys)))
-        rebuild = (rendered_conversation != restored['id'] or not ctx.transcript.default_slot.children
-                   or common < len(rendered_parts))
+        common = next((i for i, pair in enumerate(zip(rendered_keys, keys[first:], strict=False)) if pair[0] != pair[1]),
+                      min(len(keys) - first, len(rendered_keys)))
+        rebuild = not same or common < len(rendered_parts)
         offset = None
         if rebuild:
             if rendered_conversation == restored['id'] and not ctx.autoscroll.value:
@@ -863,16 +1000,18 @@ def setup_chat(ctx):
                 if client.is_deleted or generation != render_generation or state['conversation'] != restored['id']:
                     return
             ctx.transcript.clear()
-            tool_cards.clear()
             rendered_parts.clear()
+        window_start = first
         rendered_conversation = restored['id']
-        for index, ((kind, content), key, stamp) in enumerate(zip(parts, keys, times, strict=True)):
+        show_earlier_button()
+        changed = rebuild
+        for index, ((kind, content), key) in enumerate(zip(parts[first:], keys[first:], strict=True)):
             if index < len(rendered_parts):
                 _, previous, element = rendered_parts[index]
                 if previous == content:
                     continue
                 if kind == 'activity':
-                    activity(content)
+                    activity(content, element)
                 elif kind == 'agent':
                     element.set_content(content)
                 else:
@@ -882,32 +1021,33 @@ def setup_chat(ctx):
                     element.copy.update()
                 rendered_parts[index] = (key, content, element)
             else:
-                element = activity(content) if kind == 'activity' else message(kind, content, stamp)
-                rendered_parts.append((key, content, element))
+                rendered_parts.append((key, content, build_block(first + index)))
+            changed = True
             if index % 20 == 0:
                 await asyncio.sleep(0)
                 if client.is_deleted or generation != render_generation or state['conversation'] != restored['id']:
                     return
-        # Edit only on the last human message, Retry only on the last message when it is an agent reply.
-        readonly = bool(state.get('readonly'))
-        spoken = [(part[0], part[2]) for part in rendered_parts if part[0][0] in ('human', 'agent')]
-        for position, (key, element) in enumerate(spoken):
-            if key[0] == 'human':
-                element.edit.set_visibility(not readonly and all(k[0] != 'human' for k, _ in spoken[position + 1:]))
-            else:
-                last = position == len(spoken) - 1
-                element.retry_text = next((e.copy._props['data-raw'] for k, e in reversed(spoken[:position]) if k[0] == 'human'), '')
-                element.retry.set_visibility(not readonly and last and bool(element.retry_text))
-        if ctx.autoscroll.value:
+        message_actions()
+        settled_generation = generation
+        box = f'getHtmlElement({ctx.transcript_scroll.id})?.querySelector(".q-scrollarea__container")'
+        if needle is not None:
+            state.pop('jump', None)
+        if target is not None:
+            hit = rendered_parts[target - first][2]
             ui.run_javascript(
-                f'requestAnimationFrame(() => {{ const c = getHtmlElement({ctx.transcript_scroll.id})'
-                '?.querySelector(".q-scrollarea__container"); if (c) c.scrollTop = c.scrollHeight; })'
+                f'requestAnimationFrame(() => {{ const c = {box}, e = getHtmlElement({hit.id}); if (c && e) dsHold(c, () =>'
+                ' c.scrollTop += (e.closest(".q-message") || e).getBoundingClientRect().top - c.getBoundingClientRect().top); })'
             )
+        elif not same:  # an opened conversation shows its newest messages
+            ui.run_javascript(
+                f'requestAnimationFrame(() => {{ const c = {box}; if (c) dsHold(c, () => c.scrollTop = c.scrollHeight); }})')
+        elif ctx.autoscroll.value:
+            # A redraw that changed nothing only follows someone who is still at the end: not someone reading a
+            # search hit or earlier messages.
+            stay = '' if changed else ' && c.scrollHeight - c.clientHeight - c.scrollTop < 200'
+            ui.run_javascript(f'requestAnimationFrame(() => {{ const c = {box}; if (c{stay}) c.scrollTop = c.scrollHeight; }})')
         elif offset:
-            ui.run_javascript(
-                f'requestAnimationFrame(() => {{ const c = getHtmlElement({ctx.transcript_scroll.id})'
-                f'?.querySelector(".q-scrollarea__container"); if (c) c.scrollTop = {offset}; }})'
-            )
+            ui.run_javascript(f'requestAnimationFrame(() => {{ const c = {box}; if (c) c.scrollTop = {offset}; }})')
         ui.run_javascript('setTimeout(() => window.dsSweep?.(), 50)')  # fill new times and code-copy buttons now
         state['activity_token'] = None
     ctx.render_history = render_history
@@ -1154,9 +1294,13 @@ def setup_chat(ctx):
             dialog.delete()
         if picked:
             target_agent, conv_id = picked
+            state['jump'] = (conv_id, field.value or '')  # render_history loads and shows the matching message
             if (target_agent == state['agent'] and not state.get('current_vm')
                     and not state.get('terminal_agent') and conv_id in ctx.history_select.options):
-                ctx.history_select.set_value(conv_id)
+                if conv_id == state['conversation']:  # already selected: no change event would redraw it
+                    await ctx.render_history(await runtime.restore(await actor(), conv_id, **reading()))
+                else:
+                    ctx.history_select.set_value(conv_id)
             else:
                 await ctx.open_conversation(target_agent, conv_id)
     ctx.search_messages = search_messages
@@ -1200,7 +1344,6 @@ def setup_chat(ctx):
         ctx.sync_run_details()
         ctx.history_select.set_value(None)
         ctx.transcript.clear()
-        tool_cards.clear()
         await restore_draft()
         if generation == history_generation and agent_id == state['agent'] and not state['conversation'] and not state['submitting']:
             await show_recent(renew)

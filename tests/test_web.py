@@ -1049,11 +1049,15 @@ async def test_polling_updates_text_and_tool_status_without_replacing_history(mo
         await user.should_see('Partial')
         text = next(iter(user.find(kind=ui.markdown, content='Partial').elements))
         card = next(iter(user.find(kind=ui.expansion, content='execute_api').elements))
+        assert not card.default_slot.children  # a closed card sends no content
+        card.set_value(True)
+        assert 'listVirtualMachines' in card.default_slot.children[0].text
         runtime.version = 1
         await poll.callback()
         assert not text.is_deleted and text.content == 'Partial complete'
         assert not card.is_deleted and 'Completed' in card.text
-        assert 'listVirtualMachines' in str(card._props['call_content'])
+        shown = card.default_slot.children[0].text  # the open card follows the run, request and result together
+        assert '"request"' in shown and '"result"' in shown and 'listVirtualMachines' in shown
         await poll.callback()
         assert not text.is_deleted and not card.is_deleted
 
