@@ -92,6 +92,7 @@ def build_resources(ctx):
     cache = Ttl()
     gpu_loading = asyncio.Lock()
     gpu_control = bool(getattr(getattr(ctx.service, 'settings', None), 'gpu_helper_socket', ''))
+    gpu_shown = gpu_control or platform  # without the helper, CloudStack shows a platform administrator the whole cards
 
     def render(force=False):
         status = ctx.service.platform_status() if platform else None
@@ -155,6 +156,8 @@ def build_resources(ctx):
             return
         shown['gpus'] = signature
         gpu_box.clear()
+        if not gpu_control and not result.get('gpus'):
+            return  # Most hosts without the GPU helper have no GPU to show.
         with gpu_box:
             ui.label('GPUs').classes('text-xs font-semibold mt-1').props('role=heading aria-level=3')
             if result.get('error'):
@@ -178,7 +181,7 @@ def build_resources(ctx):
             if gpu['memory']:
                 bar('Memory', 100 * gpu['used'] / gpu['memory'], None,
                     f"{size(gpu['used'], 'MB')} of {size(gpu['memory'], 'MB')} in use")
-            else:
+            elif not gpu['whole']:  # CloudStack does not say how much memory a whole card has.
                 ui.label(f"Memory {size(gpu['used'], 'MB')} in use").classes('text-xs')
             if not gpu['managed']:
                 ui.label('Not managed by the GPU helper').classes('text-xs text-stone-600')
@@ -237,7 +240,7 @@ def build_resources(ctx):
             await load_gpus()
 
     async def load_gpus():
-        if not gpu_control or not panel.value or gpu_loading.locked() or await hidden():
+        if not gpu_shown or not panel.value or gpu_loading.locked() or await hidden():
             return
 
         async def fetch():
@@ -292,6 +295,6 @@ def build_resources(ctx):
     ctx.refresh_resources = lambda: render(True)
     ui.timer(0.01, restore, once=True)
     ui.timer(5.0, tick)
-    if gpu_control:
+    if gpu_shown:
         ui.timer(5.0, load_gpus)  # its own timer: a slow helper must not hold up the lines above
     render()

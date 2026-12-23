@@ -34,6 +34,64 @@ creation and safe pool transitions are separate human-operated host preparation,
 subject to real profile capacity, explicit device ownership and libvirt attachment
 checks. Those host controls do not grant or remove the agent's CloudStack APIs.
 
+## Whole GPUs (passthrough)
+
+CloudStack assigns whole cards by itself; the GPU controller is only for vGPU slices and need
+not be installed. Use `managed=true` as for every SSH-managed VM: deploy, start, stop and
+offering changes then take CloudStack's normal path.
+
+CloudStack 4.21 and later describes a whole card as one more vGPU profile of that card. The hub
+treats a compute offering as a whole GPU only if `listServiceOfferings` returns all of these:
+
+| Field | Value |
+| --- | --- |
+| `gpucount` | 1 or more |
+| `gpucardid`, `vgpuprofileid` | present |
+| `vgpuprofilename` | exactly `passthrough` |
+
+There is no better marker: CloudStack [creates a profile of this name for every card](https://github.com/apache/cloudstack/blob/4.23.0.0/server/src/main/java/org/apache/cloudstack/gpu/GpuServiceImpl.java),
+refuses a second one per card, and its [KVM agent](https://github.com/apache/cloudstack/blob/4.23.0.0/plugins/hypervisors/kvm/src/main/java/com/cloud/hypervisor/kvm/resource/LibvirtComputingResource.java)
+reports whole cards under it. Do not rename the profile. Any other GPU offering goes to the
+controller, which refuses what it cannot match to a profile of the host.
+
+- **Permissions.** Offering visibility and the GPU quota of every ancestor domain apply always;
+  a whole card counts as one GPU. With the controller installed, an agent also needs *Whole GPU
+  (passthrough)* among its allowed profiles, and so does every ancestor. It is off until you
+  grant it. Agents can ask with `request_gpu_profiles` (profile `passthrough`).
+- **Cards that carry slices.** Discovery marks such a card `VGPUOnly`, and CloudStack does not
+  assign it as a whole. With the controller installed, the hub also refuses while CloudStack has
+  not yet discovered slices that exist on the host. In the other direction, the controller does not
+  slice a card that a VM holds as a whole, even while that VM is stopped. An unsliced card of the
+  controller can go to a whole-GPU VM, if the agent may use whole GPUs.
+- **Stopped VMs** keep their card unless CloudStack's `gpu.detach.on.stop` is set for the domain.
+  Unlike a vGPU stop, stopping a whole-GPU VM does not change that setting.
+- **Host.** IOMMU must be on. The 4.23 discovery finds the PCI classes *3D controller*,
+  *Processing accelerators* and *Display controller*, not *VGA compatible controller*, which many
+  desktop cards report.
+- **After a rollback** to 0.1.44 or older, remove `passthrough` from the GPU policies before
+  changing them: the older controller refuses to save a profile it does not know. Until then the
+  permission has no effect there.
+
+### Test with a real card
+
+Whole cards are covered by tests with synthetic data only. To check one, use a card whose loss
+from the host you can afford, and no display attached to it:
+
+1. As platform administrator run `discoverGpuDevices id=<host>`, then `listGpuDevices hostid=<host>`.
+   The card must be `gpudevicetype=PCI`, `state=Free`, `managedstate=Managed`,
+   `vgpuprofilename=passthrough`.
+2. Create a small compute offering with that `vgpuprofileid` and `gpucount=1`, visible to one
+   agent's domain. Set the domain's GPU quota to 1 and, with the controller installed, allow
+   *Whole GPU (passthrough)* for the agent.
+3. Ask the agent to deploy a managed VM with it. In the guest, `lspci -nn` must list the card;
+   Resources shows it as *Whole GPU* with the VM's name.
+4. Ask for a second such VM. It must be refused for the quota (or for lack of a free card).
+5. Stop the VM: the card still belongs to it. Start it again and repeat `lspci -nn`.
+6. Destroy and expunge the VM. The card must be `Free` again and back with its host driver
+   (`lspci -k`).
+7. Only on a card that can also be sliced: with one slice in use, try step 3 again. CloudStack must
+   refuse, and the VM with the slice must keep running.
+
 ## Real acceptance test
 
 After host/application setup, run explicitly on the platform host:

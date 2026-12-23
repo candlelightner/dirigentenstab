@@ -36,8 +36,8 @@ def install_code():
 def install(parent, host_id):
     if os.geteuid() != 0:
         raise PermissionError('Run as platform administrator/root')
-    from dirigentenstab.gpu_control import NativeHost
-    NativeHost(parent).profiles()
+    from dirigentenstab.gpu_control import native_host
+    native_host(parent).profiles()
     missing = [name for name in ('mdevctl', 'xmlstarlet') if not shutil.which(name)]
     if missing:
         run('apt-get', 'install', '-y', '--no-install-recommends', *missing)
@@ -106,10 +106,15 @@ def enabled(values):
 
 
 def gpu_parent(values):
-    parents = [p.parent.name for p in Path('/sys/bus/pci/devices').glob('*/mdev_supported_types') if any(p.iterdir())]
-    parent = values.get('GPU_PARENT') or (parents[0] if len(parents) == 1 else None)
-    if not parent or parent not in parents:
-        raise RuntimeError('GPU control needs an installed licensed vGPU Manager and one explicit local GPU_PARENT when ambiguous')
+    """The managed GPUs as PCI addresses separated by commas: GPU_PARENT, or the only GPU that can be sliced."""
+    devices = Path('/sys/bus/pci/devices')
+    parents = [p.parent.name for p in devices.glob('*/mdev_supported_types') if any(p.iterdir())]
+    parent = ','.join((values.get('GPU_PARENT') or '').replace(',', ' ').split()) or (parents[0] if len(parents) == 1 else '')
+    wanted = parent.split(',')
+    # One of several cards may be with a VM as a whole at this moment and then offers no profiles.
+    if (not set(wanted) & set(parents) or len(set(wanted)) != len(wanted)
+            or not all((devices / name).is_dir() for name in wanted)):
+        raise RuntimeError('GPU control needs an installed licensed vGPU Manager and explicit local GPU_PARENT addresses when ambiguous')
     return parent
 
 
@@ -136,7 +141,7 @@ def automatic():
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--auto', action='store_true')
-    parser.add_argument('--parent')
+    parser.add_argument('--parent', help='PCI address of the managed GPU; several are separated by commas')
     parser.add_argument('--host-id')
     options = parser.parse_args()
     if options.auto:
