@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 
+import anyio
 import httpx
 import openai
 from pydantic_ai import Agent, RunContext, capture_run_messages
@@ -161,6 +162,19 @@ class ConfigurationChanged(Exception):
 
 class AgentPaused(Exception):
     pass
+
+
+def cancelling():
+    """Whether Stop, Send now, a configuration change or the shutdown asked the current task to end."""
+    return asyncio.current_task().cancelling() > 0
+
+
+def closed_stream(exc):
+    """Whether the agent library's closed internal stream caused `exc`. A run cancelled while one of its steps is
+    just finishing ends with this error in place of the cancellation."""
+    while exc is not None and not isinstance(exc, anyio.ClosedResourceError):
+        exc = exc.__cause__ or exc.__context__
+    return exc is not None
 
 
 def repeat_notice(tool, args):
@@ -2187,10 +2201,15 @@ class Runtime:
                         messages, captured = history, []
                         partial_text, partial_message_index = '', None
                     except Exception as exc:
+                        if cancelling() and closed_stream(exc):
+                            raise asyncio.CancelledError from None
                         delay = self._retry_pause(budget, exc)
                         if delay is None:
                             raise
                         failure = diagnose(exc, operation_id=operation_id, agent_id=agent_id, tool=active_tool)
+                if result is None and cancelling():
+                    # The error took the place of the cancellation: another attempt would ignore Stop and Send now.
+                    raise asyncio.CancelledError
                 if delay is not None:
                     slot.release()  # a run waiting for a failing provider does not hold up other runs
                     # Finished tool calls stay in the history, so only the model call is repeated.
