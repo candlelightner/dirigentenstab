@@ -304,7 +304,7 @@ async def test_internal_addresses_are_refused_when_subscribing_and_when_sending(
 
 @pytest.mark.parametrize('url', [
     'http://push.example.net/x', 'https://push.example.net:8443/x', 'https://user@push.example.net/x', 'https:///x',
-    'https://push.example.net/x#y', 'https://push.example.net/' + 'x' * 2048, 'file:///etc/passwd', '', None, 5, ['x']])
+    'https://push.example.net/x#y', pytest.param('https://push.example.net/' + 'x' * 2048, id='too-long'), 'file:///etc/passwd', '', None, 5, ['x']])
 async def test_other_endpoint_forms_are_refused(hub, url):
     with pytest.raises(ValueError, match='invalid push subscription'):
         await push.subscribe(hub.service, OWNER, {**Browser('phone').subscription, 'endpoint': url})

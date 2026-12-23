@@ -146,7 +146,8 @@ async def test_revoked_agent_conversations_are_readable_by_their_owner_only(serv
 
 @pytest.mark.parametrize('message,tab', [
     ('CloudStack rejected this agent’s API credentials.', 'Access'),
-    ('The conversation is too long for this model: enable automatic compaction or start a new conversation.', 'Advanced'),
+    pytest.param('The conversation is too long for this model: enable automatic compaction or start a new conversation.', 'Advanced',
+                 id='too-long-Advanced'),
     ('Select a model provider in this agent’s settings first', 'Model')])
 def test_open_settings_lands_on_the_tab_that_fixes_the_failure(message, tab):
     assert settings_tab(message) == tab

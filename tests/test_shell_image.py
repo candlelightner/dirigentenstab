@@ -29,7 +29,8 @@ def test_bad_names_are_rejected(field, bad):
 
 
 @pytest.mark.parametrize('url', ['http://x.example/a', 'ftp://x/a', 'https://x/a b', "https://x/a'b", 'https://x/$(id)', 'https://x/a;id',
-                                 'https://x/a\nRUN id', 'https://x/a#frag', 'https://', 'https://user:pw@x/a', 'https://x/' + 'a' * 600])
+                                 'https://x/a\nRUN id', 'https://x/a#frag', 'https://', 'https://user:pw@x/a',
+                                 pytest.param('https://x/' + 'a' * 600, id='too-long')])
 def test_urls_must_be_plain_https(url):
     with pytest.raises(ValueError):
         shell_image.normalize({'urls': [{'name': 'tool', 'url': url, 'sha256': SHA}]})
