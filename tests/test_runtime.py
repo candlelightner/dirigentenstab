@@ -82,6 +82,14 @@ def no_provider_retries(monkeypatch):
 
 
 @pytest.fixture
+def no_model_list(monkeypatch):
+    """The provider's host does not exist: do not wait for a real name lookup, which can take seconds."""
+    async def catalogue(*args, **kwargs):
+        raise httpx.ConnectError('no such host')
+    monkeypatch.setattr(runtime, 'provider_catalogue', catalogue)
+
+
+@pytest.fixture
 def service(tmp_path):
     key = tmp_path / 'master'
     key.write_bytes(Fernet.generate_key())
@@ -1887,7 +1895,7 @@ async def test_queued_messages_inject_at_tool_boundary_and_persist(service, monk
     assert [text for kind, text in shown if kind == 'human'] == ['Check A', 'Also check B', 'And C']
 
 
-async def test_queue_is_sent_after_completion_kept_on_stop_and_send_now_interrupts(service, monkeypatch):
+async def test_queue_is_sent_after_completion_kept_on_stop_and_send_now_interrupts(service, no_model_list, monkeypatch):
     import asyncio
 
     manager = runtime.Runtime(service)
@@ -1943,7 +1951,7 @@ async def test_queue_is_sent_after_completion_kept_on_stop_and_send_now_interrup
 
 @pytest.mark.parametrize('how,reason', [('stop', 'stopped'), ('send_now', 'new_message'),
                                         ('configuration', 'configuration'), ('shutdown', 'restart')])
-async def test_interruption_while_a_step_finishes_is_not_a_failure(service, monkeypatch, how, reason):
+async def test_interruption_while_a_step_finishes_is_not_a_failure(service, no_model_list, monkeypatch, how, reason):
     """A step that ends in the moment of the cancellation meets a closed stream inside the agent library."""
     from pydantic_graph.graph_builder import _GraphIterator
 
@@ -1962,11 +1970,7 @@ async def test_interruption_while_a_step_finishes_is_not_a_failure(service, monk
         prompts.append([p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart)])
         yield 'ok'
 
-    async def catalogue(*args):
-        return []
-
     monkeypatch.setattr(_GraphIterator, '_run_task', run_step)
-    monkeypatch.setattr(runtime, 'provider_catalogue', catalogue)
     monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
     service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
                           ('c', 'parent', 'human', 'T', 1, service.store.seal([])))
@@ -2002,7 +2006,7 @@ async def test_interruption_while_a_step_finishes_is_not_a_failure(service, monk
 
 
 @pytest.mark.parametrize('code', [503, 400])
-async def test_cancellation_while_a_model_error_surfaces_starts_no_retry(service, monkeypatch, code):
+async def test_cancellation_while_a_model_error_surfaces_starts_no_retry(service, no_model_list, monkeypatch, code):
     """The library may report the error in place of the cancellation. A repeatable error must not start another
     attempt then, and a final one still counts as a failure."""
     manager, calls, failed_late = runtime.Runtime(service), [], 0
@@ -2017,12 +2021,8 @@ async def test_cancellation_while_a_model_error_surfaces_starts_no_retry(service
         raise ModelHTTPError(code, 'm', 'no')
         yield
 
-    async def catalogue(*args):
-        return []
-
     monkeypatch.setattr(runtime, 'RETRY_BASE', 60)
     monkeypatch.setattr(runtime, 'RETRY_WINDOW', 600)
-    monkeypatch.setattr(runtime, 'provider_catalogue', catalogue)
     monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
     for turns in range(20):  # every moment between the error and the end of the library's cleanup
         cid = f'c{turns}'
