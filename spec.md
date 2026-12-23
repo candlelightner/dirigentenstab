@@ -381,7 +381,8 @@ domain/account/`zones`/`quotas` limits, `available_api_count`, dynamic
 count, pending/uncertain `Saved execution state`, and `Execution recovery`). The last three
 change often, so they follow the history as a runtime note on the latest request (only when other
 conversations are active or something is open; never saved in the history) to keep the provider's
-prompt cache valid.
+prompt cache valid. With the Anthropic protocol the note stays at the request it was first sent with
+for the rest of the run, because Claude's cache and thinking need everything already sent unchanged.
 A migration upgrades untouched shipped defaults and leaves customized prompts untouched.
 
 Throughout, "owner" means a human root administrator. Domain administrators sign
@@ -404,6 +405,28 @@ Each of those is refused for a domain administrator and for every agent identity
   Each provider has an optional **Request timeout (seconds)** (10–1800 s,
   default 60 s) applied across chat inference, compaction, title summary,
   peer-chat context summary, model discovery, and provider testing.
+- A provider uses one of three protocols: OpenAI-compatible Chat Completions, OpenAI
+  Responses, or Anthropic Messages (Claude's own API). For a new provider, a preset
+  (OpenAI, Claude, OpenRouter, Ollama, llama.cpp, Other) fills in protocol and address
+  only; both stay editable and saved providers are never changed. No model list is
+  built in: models, context window, output limit and thinking levels come from the
+  provider's model list. An existing provider that reaches Claude through the
+  OpenAI-compatible address keeps working; switching its protocol is the owner's choice.
+- With the Anthropic protocol, requests of agent runs mark the tools, the system prompt
+  and the end of the history for Anthropic's prompt cache (5 minutes), so each step reads
+  what the step before sent. Earlier thinking is sent back while it is valid. When the
+  API refuses it because the conversation before it changed (compaction, changed prompt
+  or tools), the request is repeated once without it; the archive keeps it. Thinking
+  counts as output, so summary and title requests get 4,096 tokens more. Cache reads and
+  writes are recorded per model request; the input count includes them.
+- **Test tool calling** and **Discover models** name the cause of a failure in plain words
+  (address, name, certificate, timeout, key, access, model, path or protocol, rate limit,
+  credit) and quote the provider's own short message. The key and header values never appear.
+- While no agent has a provider, a root administrator sees a short guide above the
+  conversation: connect and test a model, give it to an agent, send the first message,
+  optionally ask the agent for a first VM (the request is only written into the message
+  field). It uses the existing dialogs, can be closed, and is gone once an agent has a provider
+  and the page is reloaded.
 - A provider may carry optional extra HTTP headers (root-admin only, under the
   provider dialog's Advanced settings), stored encrypted and sent on inference
   and model-catalogue requests to that provider only; redirects are never
@@ -416,7 +439,8 @@ Each of those is refused for a domain administrator and for every agent identity
 - Selecting a saved provider in the dialog shows small text rows for the last
   24 h and 7 d, computed when the dialog opens (in a thread, from runs updated
   within 7 d): model requests, errors and rate, failed-run diagnostics
-  categories, median/p95 model latency and input/output tokens, taken from the
+  categories, median/p95 model latency and input/output tokens (and input read from
+  the prompt cache, if any), taken from the
   `model_request` events of runs attributed to the provider recorded on each
   event (older events without one count for the agent's current provider). No budget or spend is shown: providers carry no
   configured budget.
@@ -504,7 +528,8 @@ Each of those is refused for a domain administrator and for every agent identity
   owner or parent agent, inherited by new subgroups). Empty means the model's own limit from the
   model list; if it reports none, the parameter is left out. When the context window is known,
   the request carries the response reserve instead: the limit capped at half the window for a
-  chosen value and a quarter otherwise (8,192 when nothing is known).
+  chosen value and a quarter otherwise (8,192 when nothing is known). The Anthropic protocol
+  requires the parameter, so 8,192 is sent there too when the model list reports no limit.
 - Retain existing model-capability discovery and thinking-level configuration;
   no new model-management platform is required.
 

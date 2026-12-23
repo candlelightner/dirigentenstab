@@ -49,7 +49,8 @@ from .gpu import GPU_COMMANDS, GPU_CONTEXT, helper_call, operation_id as gpu_ope
 from .limits import GUEST_COMMANDS_PER_SLOT, RunSlot, Slots, run_slots
 from .mcp import MCP
 from .mcp_tools import RemoteTools
-from . import thinking
+from . import claude, thinking
+from .provider_check import explain
 from .cloud import redact
 from .images import validate_images
 from .compaction import (
@@ -130,12 +131,19 @@ class HubStateModel(WrapperModel):
     """Send changing hub state after the history, so it neither spoils the prompt cache nor gets saved."""
 
     note = None
+    position = None
 
     def _noted(self, messages):
         if not self.note:
             return messages
-        last = messages[-1]
-        return [*messages[:-1], replace(last, parts=[*last.parts, UserPromptPart(self.note)])]
+        index = len(messages) - 1
+        if self.system == 'anthropic':
+            # Claude's cache and its thinking need everything already sent to stay as it was: keep the first place.
+            if self.position is not None and self.position < index and isinstance(messages[self.position], ModelRequest):
+                index = self.position
+            self.position = index
+        noted = messages[index]
+        return [*messages[:index], replace(noted, parts=[*noted.parts, UserPromptPart(self.note)]), *messages[index + 1:]]
 
     async def request(self, messages, model_settings, model_request_parameters):
         return await self.wrapped.request(self._noted(messages), model_settings, model_request_parameters)
@@ -288,26 +296,34 @@ def build_model(provider, model_id, store, conversation_id=None):
     # Never follow redirects: custom headers must not reach another origin.
     headers = provider_headers(provider, store, conversation_id)
     timeout = provider_timeout(provider)
-    sdk = openai.AsyncOpenAI(base_url=provider['base_url'], api_key=store.open(provider['api_key']) or 'unused',
-                             default_headers=headers,
-                             http_client=openai.DefaultAsyncHttpxClient(follow_redirects=False, timeout=timeout))
-    client = OpenAIProvider(openai_client=sdk)
-    model_class = OpenAIResponsesModel if provider['protocol'] == 'responses' else OpenAIChatModel
     # Pydantic AI sets its own per-request User-Agent, which would beat a default header.
     ua = next((value for name, value in headers.items() if name.lower() == 'user-agent'), None)
     settings = {'timeout': timeout}
     if ua:
         settings['extra_headers'] = {'User-Agent': ua}
+    if provider['protocol'] == 'anthropic':
+        return claude.build_claude(provider, model_id, store.open(provider['api_key']), headers, settings)
+    sdk = openai.AsyncOpenAI(base_url=provider['base_url'], api_key=store.open(provider['api_key']) or 'unused',
+                             default_headers=headers,
+                             http_client=openai.DefaultAsyncHttpxClient(follow_redirects=False, timeout=timeout))
+    client = OpenAIProvider(openai_client=sdk)
+    model_class = OpenAIResponsesModel if provider['protocol'] == 'responses' else OpenAIChatModel
     return model_class(model_id, provider=client, profile=thinking.model_profile(provider, model_id),
                        settings=settings)
 
 
 async def provider_catalogue(provider, store, conversation_id=None):
     headers = provider_headers(provider, store, conversation_id)
-    if key := store.open(provider['api_key']):
-        headers['Authorization'] = 'Bearer ' + key
+    key = store.open(provider['api_key'])
+    native = provider['protocol'] == 'anthropic'
+    if native:
+        url = claude.base_url(provider) + '/v1/models?limit=1000'
+        headers |= {'anthropic-version': claude.VERSION} | ({'x-api-key': key} if key else {})
+    else:
+        url = provider['base_url'].rstrip('/') + '/models'
+        headers |= {'Authorization': 'Bearer ' + key} if key else {}
     async with httpx.AsyncClient(timeout=provider_timeout(provider), follow_redirects=False, trust_env=False) as client:
-        async with client.stream('GET', provider['base_url'].rstrip('/') + '/models', headers=headers) as response:
+        async with client.stream('GET', url, headers=headers) as response:
             response.raise_for_status()
             body = bytearray()
             async for chunk in response.aiter_bytes():
@@ -317,7 +333,7 @@ async def provider_catalogue(provider, store, conversation_id=None):
     catalogue = json.loads(body)
     if not isinstance(catalogue, dict) or not isinstance(catalogue.get('data'), list):
         raise ValueError('Provider returned an invalid model catalogue; enter a model ID manually')
-    return [item for item in catalogue['data'][:1000]
+    return [claude.catalogue_entry(item) if native else item for item in catalogue['data'][:1000]
             if isinstance(item, dict) and isinstance(item.get('id'), str) and len(item['id']) <= 256]
 
 
@@ -332,12 +348,12 @@ async def test_provider(provider, model_id, store):
     try:
         models = await provider_models(provider, store, scope)
         result.update(reachable=True, authenticated=True, model_available=model_id in models)
-    except httpx.HTTPStatusError as exc:
-        result['reachable'] = True
-        if exc.response.status_code in {401, 403}:
-            result['error'] = 'Provider rejected authentication'
-    except (httpx.HTTPError, ValueError, KeyError):
-        pass
+    except (httpx.HTTPError, ValueError, KeyError) as exc:  # no model list is fine; the request below decides
+        result['reachable'] = isinstance(exc, httpx.HTTPStatusError)
+        result['error'] = explain(exc, provider, store)
+    if not model_id:
+        result['error'] = result['error'] or 'Enter a model ID or pick a discovered model, then test again.'
+        return result
     nonce = secrets.token_hex(16)
     called = False
     timeout = provider_timeout(provider)
@@ -355,9 +371,9 @@ async def test_provider(provider, model_id, store):
             await agent.run(f'Call probe with value {nonce}, then report its result.',
                             usage_limits=UsageLimits(request_limit=3, tool_calls_limit=2))
         result.update(reachable=True, authenticated=True, model_available=True, tool_calling=called)
-        result['error'] = None if called else 'The model did not successfully call the probe tool'
-    except Exception:
-        result['error'] = 'Agent-runtime test failed; check protocol, credentials, model and tool support'
+        result['error'] = None if called else 'The model answered but did not call the test tool. Choose a model with tool calling.'
+    except Exception as exc:
+        result['error'] = explain(exc, provider, store, model_id)
     return result
 
 
@@ -1169,6 +1185,8 @@ class Runtime:
                 raise ValueError('Selected thinking level is unavailable for this model; refresh its thinking settings')
         timeout = provider_timeout(provider)
         model_settings = {'timeout': timeout, **thinking.model_settings(provider, model_id, level)}
+        if provider['protocol'] == 'anthropic':
+            model_settings.update(claude.CACHE_SETTINGS)
         configured = record.get('max_output_tokens')
         raw_model = build_model(provider, model_id, self.service.store, conversation_id)
         model = budget['hub_state'] = HubStateModel(raw_model)
@@ -1242,7 +1260,9 @@ class Runtime:
                 event['error'] = type(exc).__name__
                 raise
             else:
-                event |= {'input_tokens': response.usage.input_tokens, 'output_tokens': response.usage.output_tokens}
+                event |= {'input_tokens': response.usage.input_tokens, 'output_tokens': response.usage.output_tokens,
+                          'cache_read_tokens': response.usage.cache_read_tokens,
+                          'cache_write_tokens': response.usage.cache_write_tokens}
                 budget.pop('outage', None)  # the provider answered: a later failure gets its own retry window
                 return response
             finally:
@@ -1960,7 +1980,7 @@ class Runtime:
             timeout = provider_timeout(provider)
             model = build_model(provider, model_id, self.service.store, conversation_id)
             agent = Agent(model, retries=0,
-                          model_settings={'max_tokens': 120, 'timeout': timeout},
+                          model_settings={'max_tokens': claude.answer_tokens(model, 120), 'timeout': timeout},
                           instructions=instructions)
             async with asyncio.timeout(timeout):
                 try:

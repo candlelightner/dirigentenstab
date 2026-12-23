@@ -8,9 +8,10 @@ import traceback
 import uuid
 from email.utils import parsedate_to_datetime
 
+import anthropic
 import httpx
 import openai
-from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior, UsageLimitExceeded
+from pydantic_ai.exceptions import ContentFilterError, ModelAPIError, ModelHTTPError, UnexpectedModelBehavior, UsageLimitExceeded
 
 from .cloud import CloudError, redact
 
@@ -96,9 +97,9 @@ def transient_model_failure(exc):
                     or CONTEXT_OVERFLOW.search(text) or 'insufficient_quota' in text):
                 return None
             return max(_retry_after(getattr(e, 'response', None)) for e in chain)
-        if isinstance(error, (openai.APIConnectionError, httpx.TransportError, TimeoutError)):
+        if isinstance(error, (openai.APIConnectionError, anthropic.APIConnectionError, httpx.TransportError, TimeoutError)):
             return 0.0
-        if isinstance(error, openai.APIError):  # an error event inside an already open stream
+        if isinstance(error, (openai.APIError, anthropic.APIError)):  # an error event inside an already open stream
             return 0.0 if TRANSIENT_STREAM_ERROR.search(f'{error} {error.body}') else None
     return 0.0 if any(isinstance(e, ModelAPIError) for e in chain) else None
 
@@ -174,6 +175,8 @@ def diagnose(exc, *, operation_id=None, agent_id=None, tool=None, reconciliation
                 advice = ' The conversation is too long for this model: enable automatic compaction or start a new conversation.'
     elif isinstance(exc, UsageLimitExceeded):
         category, description = 'budget', 'The bounded execution window is exhausted. Progress has been saved for continuation.'
+    elif isinstance(exc, ContentFilterError):
+        category, description = 'model-provider', 'The model provider’s safety filter declined this request. Rephrase it or choose another model.'
     elif isinstance(exc, UnexpectedModelBehavior):
         category, description = 'model-provider', 'The model returned an invalid or incomplete response. Check model tool-calling support.'
     elif isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {401, 403}:

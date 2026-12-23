@@ -3828,6 +3828,8 @@ async def test_browser_export_global_search_compact_inbox_and_skill_usage(browse
         md_text = (state / 'export.md').read_text()
         assert 'First research message' in md_text and 'Second research message' in md_text
 
+        # The export closes the menu: a click that lands in the closing menu does nothing.
+        await playwright.expect(page.locator('.run-details-menu')).to_be_hidden()
         await menu_button.click()
         async with page.expect_download() as json_dl:
             await page.get_by_role('button', name='Export JSON', exact=True).click()
@@ -3838,6 +3840,7 @@ async def test_browser_export_global_search_compact_inbox_and_skill_usage(browse
         assert exported['agent_id'] == 'research' and len(exported['messages']) >= 4 and len(exported['runs']) == 2
 
         # 2. Manual Compact now + Compaction summary inspection.
+        await playwright.expect(page.locator('.run-details-menu')).to_be_hidden()
         await menu_button.click()
         await page.get_by_role('button', name='Compact now', exact=True).click()
         await page.get_by_text('Compacted 5 of 8 messages.', exact=True).wait_for()
@@ -4051,6 +4054,94 @@ async def test_browser_deletes_provider_and_reads_revoked_conversations(browser_
         await page.get_by_text('Model provider deleted.', exact=True).wait_for()
         assert not store.one("SELECT 1 FROM providers WHERE id='empty'")
         await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_first_run_leads_from_the_first_provider_to_the_first_vm(browser_app, width, height):
+    from dirigentenstab.store import Store
+    from fake_anthropic import serve
+
+    def reply(body):
+        last = body['messages'][-1]['content'][0]
+        if 'probe' not in str(body.get('tools')):
+            return [{'type': 'text', 'text': 'Hello from Claude.'}]
+        if last['type'] == 'tool_result':
+            return [{'type': 'text', 'text': 'pong'}]
+        return [{'type': 'tool_use', 'id': 'toolu_1', 'name': 'probe',
+                 'input': {'value': last['text'].split('value ')[1].split(',')[0]}}]
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    store.execute('UPDATE agents SET provider_id=NULL,model=\'\'')
+    store.execute('DELETE FROM providers')
+
+    async def fits(name):
+        assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
+        for box in await page.locator('[data-marker~="first_run"], .q-dialog .q-card').all():
+            assert await box.evaluate('el => el.scrollWidth <= el.clientWidth')
+        await page.screenshot(path=str(state / f'{name}-{width}.png'), animations='disabled')
+
+    with serve(reply) as claude:
+        async with playwright.async_playwright() as p:
+            browser = await p.chromium.launch()
+            context = await browser.new_context(ignore_https_errors=True, viewport={'width': width, 'height': height})
+            page = await context.new_page()
+            await login(page, url)
+            await page.get_by_text('Get started', exact=True).wait_for()
+            await fits('first-run-start')
+            await page.get_by_role('button', name='Open model providers', exact=True).click()
+            dialog = page.get_by_role('dialog').first
+            for preset, protocol, address in (
+                    ('Ollama', 'OpenAI-compatible Chat Completions', 'http://ollama:11434/v1'),
+                    ('OpenAI', 'OpenAI Responses', 'https://api.openai.com/v1'),
+                    ('Claude', 'Anthropic Messages (Claude)', 'https://api.anthropic.com/v1')):
+                await dialog.get_by_label('Preset (fills in protocol and address)', exact=True).click()
+                await page.get_by_role('option', name=preset, exact=True).click()
+                await playwright.expect(dialog.get_by_label('Base URL (including /v1)', exact=True)).to_have_value(address)
+                await playwright.expect(dialog.get_by_label('Protocol', exact=True)).to_have_value(protocol)
+            await playwright.expect(dialog.get_by_label('Name', exact=True)).to_have_value('')
+            await dialog.get_by_label('Name', exact=True).fill('Claude')
+            await fits('first-run-preset')
+            await dialog.get_by_label('Base URL (including /v1)', exact=True).fill(claude.url + '/v1')
+            await dialog.get_by_label('API key (blank keeps existing)', exact=True).fill('wrong-key-value')
+            await dialog.get_by_label('Default model / test model', exact=True).fill('claude-new')
+            await dialog.get_by_role('button', name='Test tool calling', exact=True).click()
+            refused = dialog.get_by_text(re.compile('The provider rejected the API key'))
+            await refused.scroll_into_view_if_needed()
+            assert 'wrong-key-value' not in await refused.inner_text()
+            await fits('first-run-wrong-key')
+            await playwright.expect(dialog.get_by_label('Preset (fills in protocol and address)', exact=True)).to_be_hidden()
+            await dialog.get_by_label('API key (blank keeps existing)', exact=True).fill('test-key')
+            await dialog.get_by_role('button', name='Discover models', exact=True).click()
+            await dialog.get_by_text(re.compile(r'^3 model\(s\) discovered')).wait_for()
+            await dialog.get_by_role('button', name='Test tool calling', exact=True).click()
+            await dialog.get_by_text(re.compile('Tool calling: True')).wait_for()
+            await dialog.get_by_role('button', name='Close', exact=True).click()
+            await dialog.wait_for(state='hidden')
+
+            await page.get_by_role('button', name='Open agent settings', exact=True).click()
+            dialog = page.get_by_role('dialog').first
+            await dialog.get_by_label('Model provider', exact=True).click()
+            await page.get_by_role('option', name='Claude', exact=True).click()
+            await playwright.expect(dialog.get_by_label('Model ID', exact=True)).to_have_value('claude-new')
+            await dialog.get_by_role('button', name='Save', exact=True).click()
+            await dialog.wait_for(state='hidden')
+            await page.get_by_text('Write to the agent in the message field below.', exact=True).wait_for()
+            await fits('first-run-message')
+            await page.get_by_label('Message', exact=True).fill('Hello')
+            await page.get_by_role('button', name='Send', exact=True).click()
+            await page.get_by_text('Hello from Claude.', exact=True).wait_for()
+            await page.get_by_role('button', name='Write the request', exact=True).wait_for()
+            await fits('first-run-vm')
+            await page.get_by_role('button', name='Write the request', exact=True).click()
+            await playwright.expect(page.get_by_label('Message', exact=True)).to_have_value(re.compile('^Please create a small first VM'))
+            await page.get_by_text('Get started', exact=True).wait_for(state='detached')
+            await page.reload()  # an installation with a working provider sees no guide
+            await wait_ready(page)
+            await page.get_by_label('Message', exact=True).wait_for()
+            assert not await page.get_by_text('Get started', exact=True).count()
+            await browser.close()
+    assert all(body['tools'][-1].get('cache_control') for body in claude.requests if 'probe' not in str(body['tools']))
 
 
 SIDEBAR_KEY = 'dirigentenstab.sidebar.00000000-0000-0000-0000-000000000003'

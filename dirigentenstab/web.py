@@ -24,6 +24,7 @@ from .store import Store
 from .web_admin_dialogs import setup_admin_dialogs
 from .web_agent_dialogs import setup_agent_dialogs
 from .web_chat import DRAFT_JS, build_chat_view, conversation_activity, history_parts, save_setting, setup_chat
+from .web_first_run import first_run
 from .web_sidebar import build_sidebar, hierarchy_nodes, setup_sidebar
 from .web_switcher import setup_switcher
 from .web_vm import TerminalSession, XtermSSHSession, build_vm_view, setup_vm
@@ -361,6 +362,7 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
                             'bg-orange-100 text-orange-900' if shown[1] else 'bg-stone-100 text-stone-600'))
                 refresh_platform_banner()
                 ui.timer(5.0, refresh_platform_banner)
+            first_run(ctx)
         setup_admin_dialogs(ctx)
         setup_agent_dialogs(ctx)
         setup_vm(ctx)
@@ -403,7 +405,7 @@ body.body--dark{background:#1c1d19;color:#e7e5e4}.body--dark main{background:#25
 def configure_logging():
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
     # These log full request URLs at INFO, which carry CloudStack apiKey/signature and provider keys.
-    for name in ('httpx', 'httpcore', 'openai', 'asyncssh', 'mcp', 'pydantic_ai'):
+    for name in ('httpx', 'httpcore', 'openai', 'anthropic', 'asyncssh', 'mcp', 'pydantic_ai'):
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
