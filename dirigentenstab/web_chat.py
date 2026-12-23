@@ -190,6 +190,7 @@ EARLIER_JS = """<script>(() => {
     const box = button.closest('.q-scrollarea__container'), anchor = button.nextElementSibling;
     if (!box || !anchor || button.dsKept) return;
     button.dsKept = true;
+    clearTimeout(box.dsAnchoring);  // the page before must not turn anchoring back on while this one is on its way
     let seen = anchor.offsetTop;
     box.style.overflowAnchor = 'none';  // the browser's own anchoring would move it a second time
     new MutationObserver((_, observer) => {
@@ -197,7 +198,7 @@ EARLIER_JS = """<script>(() => {
       observer.disconnect();
       dsHold(box, () => {  // by what was added above, also what only takes its height a moment later
         if (anchor.isConnected) { box.scrollTop += anchor.offsetTop - seen; seen = anchor.offsetTop; } });
-      setTimeout(() => box.style.overflowAnchor = '', 1000);
+      box.dsAnchoring = setTimeout(() => box.style.overflowAnchor = '', 1000);
     }).observe(button.parentElement, {childList: true});
   };
   document.addEventListener('scroll', e => {

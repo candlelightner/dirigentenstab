@@ -4219,19 +4219,23 @@ async def test_browser_long_conversation_loads_in_pages_without_jumping(browser_
         await scroll.evaluate('el => el.scrollTop = 260')
         before = await place(page, 'Question 80')
         await earlier.evaluate('el => el.click()')  # without scrolling to it
-        await playwright.expect(cards).to_have_count(40)
         await page.wait_for_function('document.querySelector(".messages .q-scrollarea__container").scrollTop > 260')
         assert abs(await place(page, 'Question 80') - before) <= 2
-        await playwright.expect(cards.nth(39)).to_contain_text('load of node 99')  # opened cards stay open
 
-        # Scrolling up to the top does the same.
+        # Scrolling up to the top does the same. Here at once, with a request that is slow to reach the server: the page
+        # arrives after everything that the page before it had set to happen a second later.
+        await page.evaluate('''() => { const emit = window.socket.emit;
+            window.socket.emit = function (...args) { setTimeout(() => emit.apply(this, args), 1200); return this; }; }''')
         await scroll.evaluate('el => el.scrollTop = 0')
         first = await place(page, 'Question 60')
         await playwright.expect(cards).to_have_count(60)
         await page.wait_for_function('document.querySelector(".messages .q-scrollarea__container").scrollTop > 200')
         assert abs(await place(page, 'Question 60') - first) <= 2
         await page.wait_for_timeout(600)
+        assert abs(await place(page, 'Question 60') - first) <= 2  # also what grew a moment later
         await playwright.expect(cards).to_have_count(60)  # one page per trip to the top
+        await playwright.expect(cards.nth(59)).to_contain_text('load of node 99')  # opened cards stay open
+        await page.evaluate('() => delete window.socket.emit')
 
         # Quick switching ends on the chosen conversation, with its own page only.
         await open_saved(page, 'Short talk')
@@ -4264,6 +4268,8 @@ async def test_browser_long_conversation_loads_in_pages_without_jumping(browser_
             await page.locator('.run-details-menu').get_by_role('button', name='Export Markdown').click()
         await (await download.value).save_as(state / 'long.md')
         assert 'Question 0\n' in (state / 'long.md').read_text()  # export holds what is not loaded, too
+        # The export closes the menu: a click that lands in the closing menu does nothing.
+        await playwright.expect(page.locator('.run-details-menu')).to_be_hidden()
         await page.get_by_role('button', name='Run details', exact=True).click()
         await page.locator('.run-details-menu').get_by_role('button', name='Search messages').click()
         await page.get_by_label('Search messages', exact=True).fill('AARDVARK')
