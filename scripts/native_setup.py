@@ -609,6 +609,8 @@ def prepare_application():
     run('docker', 'compose', 'version')
     environment = ROOT / '.venv'
     # The checkout's owner uses it for `dirigentenstab update` and the like; made by root, it would be closed to them.
+    if environment.exists():
+        maintenance.own_environment(ROOT)
     owner = (environment if environment.exists() else ROOT).stat()
     if not (environment / 'bin/python').exists():
         run(sys.executable, '-m', 'venv', str(environment), owner=owner)

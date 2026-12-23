@@ -36,6 +36,15 @@ It checks first and changes nothing if a check fails: a clean checkout on `main`
 
 If the new release is not healthy, `update` returns to the previous image and checkout, and restores the database only if the new release had migrated it. The replaced database is kept as described above. The command then checks the previous release and exits with code 1.
 
+**`Permission denied`?** The setup of releases up to 0.1.44 made `.venv` as root and closed it to everyone else, so its owner cannot run any `.venv/bin/dirigentenstab` command, and updating to 0.1.45 does not repair that. Do it once by hand, in the checkout, as its owner:
+
+```sh
+sudo chown -R "$USER" .venv
+.venv/bin/dirigentenstab update
+```
+
+Later releases give `.venv` to the owner of the checkout themselves, when you run setup again and at each update that is started from them.
+
 **Interrupted?** After Ctrl+C, a lost connection or a power cut, run the same command again (`update`, or `restore` with the same archive). `update` remembers in `.work/maintenance.json` how far it was and finishes, or returns to the previous release. `doctor` shows an unfinished run. To give up a restore that had not replaced anything, delete that file and run `docker compose up -d app`.
 
 If only the host tools fail, the new release keeps running; fix the cause and run `update` again.

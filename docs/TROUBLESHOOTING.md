@@ -55,3 +55,7 @@ Every hub agent run receives three ordered layers:
 - **A running session disappeared:** it ends when the shell exits, when the container is recreated (new image, changed grants, login sharing, home size, shell key or tunnel URL), at once when a secret or shared login is withdrawn or the agent holding one is revoked (audit `retire-agent-shell`), and when the container, Docker or the shell host restarts. Closing tabs and restarting the hub do not end it.
 - **The session hangs or looks broken:** typing `exit` in the shell ends it. Otherwise, on the shell host, `sudo docker exec -u dev ws-<agent id> pkill zellij` ends the session; the next open starts a new one.
 - **Keys and copying:** zellij takes no key bindings. A lone `Alt+P`, `Alt+_` or `Alt+Esc` arrives after about a second. A lone `Ctrl+\` arrives with the next key (it starts Docker's detach sequence): press it twice to send `SIGQUIT`. Drag copies to the clipboard (needs HTTPS); Shift+drag selects with the browser terminal.
+
+## 8. `Permission denied` from `.venv/bin/dirigentenstab`
+
+The setup of releases up to 0.1.44 left `.venv` to root alone. Repair it once, in the checkout, as its owner: `sudo chown -R "$USER" .venv`, then `.venv/bin/dirigentenstab update`. See [Updating](RECOVERY.md#updating).

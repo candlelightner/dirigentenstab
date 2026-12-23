@@ -132,7 +132,8 @@ def say(text):
     try:
         print(text, flush=True)
     except OSError:  # The terminal is gone (lost SSH); SIGHUP ends the run at the next step.
-        pass
+        # Or the reader is (`| head`): without another place for the rest, Python fails again on it when it exits.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
 def stamp():
@@ -545,6 +546,14 @@ def shared_files(units):
     return [LIBEXEC / 'network_config.py', NETWORK_CONFIG]
 
 
+def backup_marker():
+    """The schedule's marker in the folder with the archives, which may not be mounted."""
+    try:
+        return Path(json.loads(SCHEDULE.read_text())['target'], MARKER)
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 def gpu_group():
     try:
         return grp.getgrnam(GPU_GROUP).gr_name
@@ -566,13 +575,11 @@ def remains(root, data, units):
 
     root = Path(root)
     env = (root / '.env').read_text() if (root / '.env').exists() else ''
-    try:
-        target = json.loads(SCHEDULE.read_text())['target']
-    except (OSError, ValueError, KeyError):
-        target = None
-    return {'helpers': present([path for unit in units for path in helper_files(unit)] + shared_files(units)),
+    marker = backup_marker()
+    return {'helpers': present([path for unit in units for path in helper_files(unit)] + shared_files(units)
+                               + ([marker] if marker else [])),
             'group': gpu_group(), 'vm_network': present(program(unit) for unit in VM_NETWORK if unit not in units),
-            'data': present(stored_data(root, data)), 'archives': target,
+            'data': present(stored_data(root, data)), 'archives': marker and str(marker.parent),
             'elsewhere': present(path for path in secret_paths(root, env).values()
                                  if root / 'secrets' not in Path(os.path.normpath(path)).parents)}
 
@@ -593,9 +600,9 @@ def remove_helpers(units):
             run('systemctl', 'disable', '--quiet', '--now', *installed, sudo=True)
         if unit in VM_NETWORK and program(unit).exists():
             run('/usr/bin/python3', '-B', program(unit), '--remove', sudo=True)  # its firewall rules
-        if unit == BACKUP_UNIT and SCHEDULE.exists():
-            with suppress(OSError, ValueError, KeyError):  # the folder with the archives may not be mounted
-                Path(json.loads(SCHEDULE.read_text())['target'], MARKER).unlink()
+        if unit == BACKUP_UNIT and (marker := backup_marker()):
+            with suppress(OSError):  # the folder with the archives may not be mounted
+                marker.unlink()
         for path in helper_files(unit):
             delete(path)
     for path in shared:
@@ -610,6 +617,18 @@ def remove_helpers(units):
 def remove_data(root, data):
     for path in stored_data(root, data):
         delete(path)
+
+
+def own_environment(root):
+    """Give the checkout's .venv to the checkout's owner: setup up to 0.1.44 made it as root, closed to everyone else.
+
+    Never through a link: nothing if .venv is one, and of a link in it only the link itself.
+    """
+    owner = os.stat(root)
+    for _, folders, files, fd in os.fwalk(Path(root, '.venv')):
+        for name in ('.', *folders, *files):
+            if os.stat(name, dir_fd=fd, follow_symlinks=False).st_uid != owner.st_uid:
+                os.chown(name, owner.st_uid, owner.st_gid, dir_fd=fd, follow_symlinks=False)
 
 
 def read_schedule():
@@ -803,7 +822,7 @@ def scheduled():
 
 ROOT_STEPS = {step.__name__: step for step in (inspect, archive, stage, discard, swap, install_schedule,
                                                remove_schedule, schedule_facts, remains, remove_helpers,
-                                               remove_data)}
+                                               remove_data, own_environment)}
 
 
 def root_step(action, arguments):
@@ -1046,6 +1065,7 @@ def refresh_host_tools(journal):
     save_journal(journal, tools=True)
     environment = ROOT / '.venv'
     if environment.exists():
+        as_root(own_environment, root=str(ROOT))
         own = environment.stat().st_uid == os.geteuid()
         pip = environment / 'bin/pip'
         say('Updating the virtual environment ...')
@@ -1273,10 +1293,11 @@ def schedule(options):
             changes['keep'] = options.keep
         as_root(install_schedule, root=str(ROOT), **changes)
     elif options.to or options.keep is not None:
-        raise Problem('Give the time as well, for example `dirigentenstab schedule 01:00 --keep 7`.')
+        raise Problem('Give the time as well, for example `.venv/bin/dirigentenstab schedule 01:00 --keep 7`.')
     facts = as_root(schedule_facts, root=str(ROOT), data=volume())
     if not facts:
-        say('There is no schedule. Example: dirigentenstab schedule 01:00 --to /mnt/backup --keep 7')
+        say('There is no schedule. Example: .venv/bin/dirigentenstab schedule 01:00 --to /mnt/backup/dirigentenstab '
+            '--keep 7')
         return
     show_schedule(facts)
     if options.time:
@@ -1415,7 +1436,8 @@ def uninstall(options):
         say("These helpers stay, because the VMs' way to the Internet or your access to them can depend on them "
             '(`uninstall --vm-network` removes them too):\n' + '\n'.join(f'  {path}' for path in found['vm_network']))
     say('CloudStack with its VMs, networks and the accounts made for the agents, Docker with the downloaded images, '
-        f'and the checkout {ROOT} are not touched.')
+        f"what else setup keeps in {GPU_CONFIG.parent}, such as CloudStack's credentials, and the checkout {ROOT} are "
+        'not touched.')
     if not app and not (options.data and stored):
         return
     if app and not confirm('Type "uninstall" to remove the app:', 'uninstall'):
@@ -1444,6 +1466,11 @@ def uninstall(options):
             run('docker', 'volume', 'rm', VOLUME, sudo=True)
         as_root(remove_data, root=str(ROOT), data=data)
         clear_journal()
+        say('The app is uninstalled and its data is deleted. A new installation starts from the beginning, with a new '
+            ".env: see docs/INSTALLATION.md. The old agents' accounts are still in CloudStack, and setup stops when it "
+            'finds them: delete them there if you no longer need them (without an INSTANCE_NAME, the domain Agents and '
+            'the account ds-global-admin), or set a new INSTANCE_NAME in .env.')
+        return
     say('The app is uninstalled. To install it again: sudo ./setup.sh --install --existing')
 
 

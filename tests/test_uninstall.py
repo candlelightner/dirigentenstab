@@ -100,6 +100,8 @@ def test_removes_the_app_and_keeps_data_and_the_vms_network(installed, call):  #
     for unit in COMMON:
         for path in maintenance.helper_files(unit):
             assert not path.exists() and str(path) in output
+    assert str(maintenance.GPU_CONFIG.parent) in output.split('are not touched')[0].splitlines()[-1]
+    assert 'sudo ./setup.sh --install --existing' in output
     # Announced before the question, and still there: what VMs depend on, with the settings it reads.
     for unit in maintenance.VM_NETWORK:
         assert all(path.exists() for path in maintenance.helper_files(unit))
@@ -119,6 +121,17 @@ def test_removes_the_app_and_keeps_data_and_the_vms_network(installed, call):  #
     assert code == 0 and 'Nothing of the app is installed' in output
     assert files(installed) == before
     assert not any('disable' in line or ' rm ' in line for line in installed.commands[commands:])
+
+
+@pytest.mark.parametrize('arguments, answers', [([], ['uninstall']),
+                                                (['--vm-network', '--data'], ['uninstall', 'delete data'])])
+def test_everything_deleted_was_listed(installed, call, arguments, answers):  # noqa: F811
+    before, installed.answers = set(files(installed)), answers
+    code, output = call('uninstall', *arguments)
+    assert code == 0, output
+    listed = {line.strip() for line in output.splitlines() if line.startswith('  ')} | {str(installed.data.parent)}
+    for path in map(Path, before - set(files(installed))):
+        assert listed & {str(path), *map(str, path.parents)}, path
 
 
 def test_vm_network_helpers_go_only_on_request(installed, call):  # noqa: F811
@@ -149,6 +162,8 @@ def test_data_goes_only_after_the_second_question(installed, call):  # noqa: F81
     for path in (installed.data, maintenance.BACKUPS, installed.root / 'secrets', installed.root / '.env'):
         assert not path.exists()
     assert str(maintenance.BACKUPS) in output and str(installed.root / 'secrets') in output
+    assert '--existing' not in output  # cannot work without .env and the keys
+    assert 'docs/INSTALLATION.md' in output and 'ds-global-admin' in output and 'INSTANCE_NAME' in output
     assert (installed.root / 'compose.yaml').exists() and all(path.exists() for path in installed.kept)
     assert call('uninstall', '--data')[0] == 0  # nothing left to ask about
 
