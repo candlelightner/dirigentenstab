@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import os
+import sys
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -491,6 +492,17 @@ def main():
         return [tool for tool in tools if allowed is None or tool['name'] in allowed]
 
     MCP.discover = discover_mcp
+    restore = runtime_module.Runtime.restore
+
+    async def held_restore(self, identity, conversation_id, **options):
+        # A slow server: while the file hold-<conversation> exists, the page's own reads of that history wait.
+        gate = args.state_dir / f'hold-{conversation_id}'
+        if gate.exists() and sys._getframe(1).f_code.co_filename.endswith('web_chat.py'):
+            (args.state_dir / f'held-{conversation_id}').touch()
+            while gate.exists():  # noqa: ASYNC110 - the test is another process: only the file tells
+                await asyncio.sleep(0.05)
+        return await restore(self, identity, conversation_id, **options)
+    runtime_module.Runtime.restore = held_restore
     auth = Auth(service)
     real_model = runtime_module.build_model  # used for Claude: a test points it at scripts/fake_anthropic.py
     runtime_module.build_model = lambda provider, *args: (

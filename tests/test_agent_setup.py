@@ -120,7 +120,9 @@ async def test_export_never_contains_secrets_or_identities_of_this_installation(
         assert value not in text
     assert set(setup) == {'format', 'version', 'name', 'prompt', 'skills', 'builtin_skills', 'tools', 'model', 'vm_size'}
     assert setup['prompt'].startswith('Kept prompt. ') and setup['skills'][0]['text'].startswith('Kept skill. ')
+    # Skills of one name keep the order of their creation, so two exports name them alike.
     assert [skill['name'] for skill in setup['skills']] == ['Deploy', 'Deploy (2)']
+    assert setup['skills'][1]['text'] == 'Second'
     assert setup['tools'] == {'request_escalation': True, 'owner_ssh_public_key': True,
                               'mcp_servers': [{'name': 'Search', 'tools': ['search']}]}
     assert setup['model'] == {'name': 'default-model', 'thinking': 'default'}
