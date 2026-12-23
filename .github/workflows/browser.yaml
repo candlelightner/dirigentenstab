@@ -14,8 +14,13 @@ permissions:
   contents: read
 
 jobs:
-  chromium:
-    name: chromium
+  # Two halves of the browser tests run at the same time; tests/conftest.py assigns them by BROWSER_SHARD.
+  browser:
+    name: chromium shard ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     runs-on: ubuntu-24.04
     timeout-minutes: 11
     container:
@@ -23,6 +28,7 @@ jobs:
       options: --shm-size=1g
     env:
       HOME: /root
+      BROWSER_SHARD: ${{ matrix.shard }}/2
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -58,9 +64,23 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && steps.changes.outputs.code == 'true'
         with:
-          name: playwright-browser-results
+          name: playwright-browser-results-${{ matrix.shard }}
           path: |
             browser-results/**/browser-server.log
             browser-results/**/*.png
             browser-results/**/failure*
           retention-days: 7
+
+  # The one check to require: it passes only if every half passed. On a docs-only change the halves skip their
+  # tests and succeed.
+  chromium:
+    name: chromium
+    needs: browser
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Both browser shards succeeded
+        env:
+          RESULT: ${{ needs.browser.result }}
+        run: test "$RESULT" = success

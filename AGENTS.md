@@ -14,7 +14,7 @@ Guidelines and conventions for AI assistants working in this repository.
   1. Branch off `main` (`implementation/<topic>` or `fix/<topic>`) in a dedicated git worktree. The main checkout `/home/emil/dirigentenstab` is deploy-only: never edit, commit, or leave uncommitted changes there; only pull `origin/main` and deploy from it.
   2. Verify locally: `.venv/bin/ruff check .`, `.venv/bin/pytest -q -m "not browser and not live"`, and `.venv/bin/pytest -q -m browser tests/test_browser.py -n 2 --timeout=120` for UI changes (never more than 2 workers locally; `BROWSER_SHARD=1/2` splits the suite on constrained machines).
   3. Commit locally and push branch changes via GitHub MCP (`create_branch` + `push_files`) when shell git credentials are absent.
-  4. Open PR against `main` via GitHub MCP. A subagent watches CI (`ci.yaml` and `browser.yaml`, one job with 4 xdist workers) until green, restarting hung jobs itself; the parent steps in only when the subagent escalates a genuine failure or blocker.
+  4. Open PR against `main` via GitHub MCP. A subagent watches CI (`ci.yaml` and `browser.yaml`, two shard jobs with 4 xdist workers each, summed up in the `chromium` check) until green, restarting hung jobs itself; the parent steps in only when the subagent escalates a genuine failure or blocker.
   5. Merge PR into `main` via GitHub MCP. Merging does not deploy.
   6. Deploy only a published release, never a bare merge:
      a. Merge a version-bump PR. `release.yaml` then publishes `ghcr.io/candlelightner/dirigentenstab:<version>` and the tag `v<version>`; wait for that workflow to succeed.
