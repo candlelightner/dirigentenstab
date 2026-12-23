@@ -3828,6 +3828,8 @@ async def test_browser_export_global_search_compact_inbox_and_skill_usage(browse
         md_text = (state / 'export.md').read_text()
         assert 'First research message' in md_text and 'Second research message' in md_text
 
+        # The export closes the menu: a click that lands in the closing menu does nothing.
+        await playwright.expect(page.locator('.run-details-menu')).to_be_hidden()
         await menu_button.click()
         async with page.expect_download() as json_dl:
             await page.get_by_role('button', name='Export JSON', exact=True).click()
@@ -3838,6 +3840,7 @@ async def test_browser_export_global_search_compact_inbox_and_skill_usage(browse
         assert exported['agent_id'] == 'research' and len(exported['messages']) >= 4 and len(exported['runs']) == 2
 
         # 2. Manual Compact now + Compaction summary inspection.
+        await playwright.expect(page.locator('.run-details-menu')).to_be_hidden()
         await menu_button.click()
         await page.get_by_role('button', name='Compact now', exact=True).click()
         await page.get_by_text('Compacted 5 of 8 messages.', exact=True).wait_for()
