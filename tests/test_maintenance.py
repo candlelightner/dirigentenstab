@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import time
+from types import SimpleNamespace
 
 from cryptography import x509
 from cryptography.fernet import Fernet
@@ -209,6 +210,7 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setattr(maintenance, 'GPU_JOURNAL', tmp_path / 'gpu-control.db')
     monkeypatch.setattr(maintenance, 'PLATFORM_STATUS', tmp_path / 'status.json')
     monkeypatch.setattr(maintenance, 'SCHEDULE', tmp_path / 'state/backup-schedule.json')
+    monkeypatch.setattr(maintenance, 'TRIGGERED', tmp_path / 'stamp')
     monkeypatch.setattr(maintenance, 'CLOUDSTACK', tmp_path / 'etc-cloudstack')
     monkeypatch.setattr(maintenance, 'UNITS', tmp_path / 'units')
     monkeypatch.setattr(maintenance, 'LIBEXEC', tmp_path / 'libexec')
@@ -681,6 +683,13 @@ def test_doctor_reports_failures_and_goes_on(host, call, network, monkeypatch):
         assert line in output, output
 
 
+def test_certificate_dates_are_read_with_ubuntus_older_cryptography(monkeypatch):
+    """`python3 -m dirigentenstab.maintenance` runs without the virtual environment, with version 41."""
+    end = datetime.datetime.now(datetime.UTC).replace(tzinfo=None) + datetime.timedelta(days=9, hours=1)
+    monkeypatch.setattr(x509, 'load_pem_x509_certificate', lambda pem: SimpleNamespace(not_valid_after=end))
+    assert maintenance.days_left('') == 9
+
+
 def test_doctor_reports_low_resources(host, call, network, monkeypatch):
     install_helpers(host)
     monkeypatch.setattr(maintenance, 'latest_release', lambda: '0.1.1')
@@ -740,12 +749,14 @@ def folder(host):
 
 @pytest.fixture
 def due(host, monkeypatch, capsys):
-    """What systemd starts: the installed copy's `scheduled`, as root."""
-    def due(**environment):
+    """What systemd starts: the installed copy's `scheduled`, as root. The variable stays set for later starts by hand."""
+    def due(timer=False):
+        if timer:
+            maintenance.TRIGGERED.touch()
+            os.utime(maintenance.TRIGGERED, (maintenance.time.time(),) * 2)
         with monkeypatch.context() as patch:
             patch.setattr(sys, 'argv', ['-', 'scheduled', '{}'])
-            for name, value in environment.items():
-                patch.setenv(name, value)
+            patch.setenv('TRIGGER_UNIT', 'dirigentenstab-backup.timer')
             code = maintenance.root_main()
         release_lock()
         return code, capsys.readouterr().out
@@ -968,11 +979,15 @@ def test_a_run_never_starts_beside_another_or_makes_up_for_one_due_meanwhile(hos
     # systemd (before 257) starts the unit again as soon as a run that took longer than the interval has ended.
     now = 1_800_000_000 // 3600 * 3600 + 600
     monkeypatch.setattr(maintenance.time, 'time', lambda: now)
-    assert due(TRIGGER_UNIT='dirigentenstab-backup.timer')[0] == 0
-    assert 'Skipped' in due(TRIGGER_UNIT='dirigentenstab-backup.timer')[1] and len(made(folder)) == 1
+    assert due(timer=True)[0] == 0
+    now += 1
     assert due()[0] == 0 and len(made(folder)) == 2  # started by hand
+    now += 1
+    assert 'Skipped' in due(timer=True)[1] and len(made(folder)) == 2
+    now += 1
+    assert due()[0] == 0 and len(made(folder)) == 3  # by hand after a skipped one
     now += 3600
-    assert due(TRIGGER_UNIT='dirigentenstab-backup.timer')[0] == 0 and len(made(folder)) == 3
+    assert due(timer=True)[0] == 0 and len(made(folder)) == 4
 
 
 @pytest.mark.parametrize('calendar, hours', [('hourly', 6), ('*-*-* 00/6:00:00', 13), ('01:00', 49),

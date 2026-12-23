@@ -5,13 +5,20 @@ import os
 
 from native_setup import ROOT, STATE, install_network_config, maintenance, run, save
 
+AGENT = maintenance.CLOUDSTACK / 'agent'
+
 
 def install():
     if os.geteuid() != 0:
         raise PermissionError('Run as platform administrator/root')
+    if not AGENT.is_dir():  # its service cannot even start then
+        raise SystemExit(f'The watchdog belongs on the KVM host with the CloudStack agent, and there is no {AGENT} here. '
+                         'Nothing was changed.')
     os.umask(0o077)
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.makedirs(maintenance.PLATFORM, mode=0o755, exist_ok=True)
+    # `doctor` reads the status without sudo; setup's umask had closed the folder above to everyone but root.
+    os.chmod(maintenance.PLATFORM.parent, 0o711)
     os.chmod(maintenance.PLATFORM, 0o755)
     install_network_config()
     unit, files = maintenance.WATCHDOG_UNIT, maintenance.unit_files(maintenance.WATCHDOG_UNIT)

@@ -28,7 +28,7 @@ def installed(host, tmp_path, monkeypatch):  # noqa: F811
             tmp_path / 'units/dirigentenstab-network.service', tmp_path / 'units/cloudstack-agent.service',
             tmp_path / 'libexec/other-program']
     ours = [path for unit in maintenance.HELPERS for path in (*maintenance.unit_files(unit), maintenance.program(unit))]
-    for path in (*kept, *ours, maintenance.GPU_CONFIG, maintenance.PLATFORM / 'status.json',
+    for path in (*kept, *ours, maintenance.GPU_CONFIG, maintenance.TRIGGERED, maintenance.PLATFORM / 'status.json',
                  maintenance.BACKUPS / 'one.tar', maintenance.NETWORK_CONFIG, tmp_path / 'libexec/network_config.py',
                  archives / maintenance.MARKER):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -48,7 +48,8 @@ def installed(host, tmp_path, monkeypatch):  # noqa: F811
     def run(*args, **options):
         line = ' '.join(map(str, args))
         if line.startswith(('docker ps', 'docker network', 'docker stop', 'docker start', 'docker rm', 'docker volume rm',
-                            'systemctl disable', 'systemctl daemon-reload', 'groupdel', '/usr/bin/python3')):
+                            'systemctl disable', 'systemctl daemon-reload', 'systemctl reset-failed', 'groupdel',
+                            '/usr/bin/python3')):
             assert options['sudo']
             host.commands.append(line)
             if any(part in line for part in host.fail):
@@ -109,6 +110,9 @@ def test_removes_the_app_and_keeps_data_and_the_vms_network(installed, call):  #
     assert installed.database.exists() and (installed.root / '.env').exists()
     assert (installed.root / 'secrets/master_key').exists() and (maintenance.BACKUPS / 'one.tar').exists()
     assert not any('cloudstack' in line or 'volume rm' in line for line in installed.commands)
+    # Otherwise systemd goes on listing a helper whose last run failed.
+    reset = next(line for line in installed.commands if 'reset-failed dirigentenstab-platform-watchdog.' in line)
+    assert installed.commands.index('systemctl daemon-reload') < installed.commands.index(reset)
 
     before, commands = files(installed), len(installed.commands)
     code, output = call('uninstall')  # again: finds nothing and asks nothing
@@ -246,6 +250,7 @@ def test_every_path_the_installers_write_is_known_to_uninstall(tmp_path, monkeyp
     monkeypatch.setattr('dirigentenstab.gpu_control.NativeHost', lambda parent: type('Host', (), {'profiles': lambda self: {}})())
     native_setup.guest_ssh()
     install_console_forwarding.install()
+    monkeypatch.setattr(install_platform_watchdog, 'AGENT', tmp_path)
     install_platform_watchdog.install()
     install_gpu_helper.install('parent', 'host')
     known = {path for unit in maintenance.HELPERS for path in maintenance.helper_files(unit)}

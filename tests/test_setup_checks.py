@@ -23,13 +23,16 @@ REPO = Path(__file__).resolve().parents[1]
 def machine(tmp_path, monkeypatch, cloudstack):
     """An --existing host on which every check passes; the tests break single things."""
     root, state = tmp_path / 'checkout', tmp_path / 'state'
-    root.mkdir()
+    (root / 'dirigentenstab/migrations').mkdir(parents=True)
+    (root / 'dirigentenstab/migrations/001.sql').touch()
+    (root / 'pyproject.toml').write_text('[project]\nversion = "0.1.2"\n')
     with socket.socket() as free:
         free.bind(('127.0.0.1', 0))
         port = free.getsockname()[1]
     # The app must not use a loopback address for CloudStack, so the stand-in gets a name.
     url = cloudstack.settings.cloudstack_url.replace('127.0.0.1', 'cloud.test')
     host = SimpleNamespace(root=root, state=state, port=port, commands=[], missing=set(), ports='', data=None,
+                           tag='dirigentenstab/migrations/001.sql',
                            cloudstack=cloudstack, routes=[{'dst': 'default', 'dev': 'eth0'}],
                            env={'CLOUDSTACK_URL': url, 'PUBLIC_ORIGIN': f'https://localhost:{port}', 'BIND_PORT': str(port),
                                 'CLOUDSTACK_BOOTSTRAP_CREDENTIALS_FILE': 'key.json'})
@@ -45,6 +48,9 @@ def machine(tmp_path, monkeypatch, cloudstack):
             if check:
                 raise native.maintenance.Problem(f'{line} failed')
             return None
+        if line.startswith('git '):
+            assert line == 'git ls-tree --name-only v0.1.2 dirigentenstab/migrations/'
+            return host.tag
         if line == 'ip -json route':
             return json.dumps(host.routes)
         if line.startswith('docker volume inspect'):
@@ -68,6 +74,7 @@ def machine(tmp_path, monkeypatch, cloudstack):
         return resolve('127.0.0.1' if name == 'cloud.test' else name, *args, **options)
     monkeypatch.setattr(socket, 'getaddrinfo', names)
     monkeypatch.setattr(native, 'ROOT', root)
+    monkeypatch.setattr(native.maintenance, 'ROOT', root)
     monkeypatch.setattr(native, 'STATE', state)
     monkeypatch.setattr(native, 'CREDENTIALS', state / 'cloudstack-admin.json')
     monkeypatch.setattr(native.maintenance, 'UNITS', tmp_path / 'units')
@@ -318,6 +325,38 @@ def test_virtual_environment_belongs_to_the_owner_of_the_checkout(tmp_path, monk
     assert len(made) == 3
     assert all(options['user'] == tmp_path.stat().st_uid and options['umask'] == 0o022 for options in made)
     assert 'configure_app.py' in calls[-1][0] and 'user' not in calls[-1][1]  # needs root for secrets and the volume
+
+
+def test_a_checkout_ahead_of_its_release_needs_an_own_image(machine):
+    """Between two releases, main can have migrations that the published image refuses."""
+    (machine.root / 'dirigentenstab/migrations/002.sql').touch()
+    [problem] = machine.problems()
+    assert 'newer than release v0.1.2' in problem and 'git reset --keep v0.1.2' in problem
+    assert len(machine.problems(existing=False)) == 1
+    machine.env['IMAGE'] = native.maintenance.RELEASE_IMAGE + '0.1.2'
+    assert len(machine.problems()) == 1
+    machine.env['IMAGE'] = 'dirigentenstab:dev'
+    assert machine.problems() == []
+    del machine.env['IMAGE']
+    machine.tag = None  # not released yet, or no Git
+    assert machine.problems() == []
+
+
+def test_programs_started_by_setup_leave_no_bytecode_in_the_checkout():
+    """Setup runs them as root with umask 077: the owner could neither read nor delete such folders."""
+    done = subprocess.run([sys.executable, '-c', 'import native_setup, subprocess, sys; subprocess.run([sys.executable, '
+                           '"-c", "import sys; print(sys.dont_write_bytecode)"])'], capture_output=True, text=True,
+                          env={**os.environ, 'PYTHONPATH': f'{REPO}:{REPO / "scripts"}', 'PYTHONDONTWRITEBYTECODE': ''})
+    assert done.stdout == 'True\n', done.stderr
+
+
+def test_verify_without_the_deleted_key_says_what_is_missing(machine):
+    machine.problems()  # writes .env
+    (machine.root / '.venv/bin').mkdir(parents=True)
+    (machine.root / '.venv/bin/python').touch()
+    (machine.root / 'key.json').unlink()
+    with pytest.raises(RuntimeError, match='key.json does not exist.*does not need it'):
+        native.verify_existing()
 
 
 def test_no_test_reaches_the_real_sudo():

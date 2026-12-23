@@ -12,11 +12,14 @@ You need:
 ```sh
 git clone https://github.com/candlelightner/dirigentenstab.git
 cd dirigentenstab
+git reset --keep "$(git describe --tags --abbrev=0)"    # the latest release
 mkdir -m 700 secrets
 nano secrets/cloudstack-key.json     # {"apikey": "...", "secretkey": "..."}
 chmod 600 secrets/cloudstack-key.json
 nano .env
 ```
+
+The development on `main` can be ahead of the latest release, and the published image cannot open a database made by a newer checkout: setup refuses that combination. Stay on the branch `main`, as above, because `dirigentenstab update` needs it.
 
 These lines are enough for `.env`; [.env.example](../.env.example) lists all settings:
 
@@ -38,7 +41,7 @@ Open `PUBLIC_ORIGIN` and sign in as a CloudStack administrator. A short guide on
 
 The app listens on `127.0.0.1:3000`. To reach it from other devices, see [HTTPS](#https-cloudflare-tunnel-tailscale-and-consoles). For another port, set `BIND_PORT` and use the same port in `PUBLIC_ORIGIN`.
 
-Setup creates a TLS certificate, the encryption key, the data volume, the Python environment `.venv` in the checkout for the [maintenance commands](RECOVERY.md), and the first agents in CloudStack. It installs no packages or services and does not change CloudStack's zones, storage, networks or hosts. It is safe to run again, and later runs do not need the key file: you can delete it once setup has succeeded. `sudo ./setup.sh --verify --existing` tests the API with that file.
+Setup creates a TLS certificate, the encryption key, the data volume, the Python environment `.venv` in the checkout for the [maintenance commands](RECOVERY.md), and the first agents in CloudStack. It installs no packages or services and does not change CloudStack's zones, storage, networks or hosts. It is safe to run again, and later runs do not need the key file: you can delete it once setup has succeeded. `sudo ./setup.sh --verify --existing` tests the API with that key, so it works only while the file is there; `.venv/bin/dirigentenstab doctor` checks the installation without it.
 
 Register the Linux cloud-init templates that agents may use for managed VMs in CloudStack, and approve them in the app as a platform administrator.
 
@@ -71,6 +74,7 @@ The native installer targets Ubuntu Server 24.04 LTS on x86-64 with working `/de
 ```sh
 git clone https://github.com/candlelightner/dirigentenstab.git
 cd dirigentenstab
+git reset --keep "$(git describe --tags --abbrev=0)"    # the latest release
 cp .env.example .env
 nano .env
 sudo ./setup.sh --preflight
@@ -79,7 +83,7 @@ sudo docker compose up -d
 sudo ./setup.sh --verify
 ```
 
-The application defaults to `127.0.0.1:3000`. If another application owns that port, change both `BIND_PORT` and `PUBLIC_ORIGIN`. Set a single HTTPS `PUBLIC_ORIGIN` that matches the browser URL exactly. The installer sets `IMAGE` in `.env` to the release matching the version in `pyproject.toml` (run `setup.sh` before the first `docker compose` command; a local build needs e.g. `IMAGE=dirigentenstab:dev`). It creates a local certificate, separate encryption key and persistent application volume, installs the pinned Python environment, and bootstraps the first agent. No source-code edits are required.
+The application defaults to `127.0.0.1:3000`. If another application owns that port, change both `BIND_PORT` and `PUBLIC_ORIGIN`. Set a single HTTPS `PUBLIC_ORIGIN` that matches the browser URL exactly. The installer sets `IMAGE` in `.env` to the release matching the version in `pyproject.toml` (run `setup.sh` before the first `docker compose` command; for an image of your own, run `sudo docker build -t dirigentenstab:dev .` and set `IMAGE=dirigentenstab:dev` before setup). It creates a local certificate, separate encryption key and persistent application volume, installs the pinned Python environment, and bootstraps the first agent. No source-code edits are required.
 
 This way also installs the [platform watchdog](RECOVERY.md#platform-watchdog), which reports host health, memory and disk space; the hub refuses new VMs when this host's memory would run low.
 

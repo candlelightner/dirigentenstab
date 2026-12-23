@@ -204,3 +204,12 @@ def test_agent_certificate_is_issued_for_the_configured_host_name(monkeypatch):
     with pytest.raises(RuntimeError):
         zone_setup.agent_certificate(cloud)
     assert cloud.job.call_args.kwargs['domain'] == 'kvm-7,dirigentenstab.internal'
+
+
+def test_a_second_hub_is_told_what_to_do_without_a_traceback(monkeypatch):
+    def configure():
+        raise RuntimeError('set INSTANCE_NAME to a unique value and retry')
+    monkeypatch.setattr(configure_app, 'configure', configure)
+    monkeypatch.setattr(configure_app.os, 'geteuid', lambda: 0)
+    with pytest.raises(SystemExit, match='^ERROR: set INSTANCE_NAME'):
+        configure_app.main()
