@@ -1,9 +1,12 @@
+import atexit
 import base64
 import faulthandler
 import hashlib
 import hmac
 import json
 import os
+import shutil
+import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from types import SimpleNamespace
@@ -35,6 +38,11 @@ def cloudstack():
 
         def log_message(self, *args):
             pass
+
+        def do_GET(self):  # an unsigned probe, as doctor and setup send it
+            self.send_response(401)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get('Content-Length', 0))).decode()
@@ -72,6 +80,13 @@ stderr = None
 def pytest_configure():
     global stderr
     stderr = os.dup(2)  # tests run with their output captured
+    # The maintenance commands ask for root themselves. No test may get it, also where sudo needs no password.
+    blocked = tempfile.mkdtemp(prefix='no-sudo-')
+    atexit.register(shutil.rmtree, blocked, ignore_errors=True)
+    with open(os.path.join(blocked, 'sudo'), 'w') as stub:
+        stub.write('#!/bin/sh\necho "A test called sudo: $*" >&2\nexit 97\n')
+    os.chmod(stub.name, 0o755)
+    os.environ['PATH'] = blocked + os.pathsep + os.environ['PATH']
 
 
 def pytest_runtest_logstart():

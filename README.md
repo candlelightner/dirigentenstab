@@ -18,22 +18,19 @@ CloudStack owns domains, permissions, quotas, KVM, storage, templates, consoles,
 
 ## Install
 
-Ubuntu Server 24.04 LTS with hardware KVM, at least 8 GiB available memory and 50 GiB free disk is required for native installation. Review the preflight output before installation on an existing server.
+With an existing CloudStack 4.23 or later you need a Linux host with Docker, a CloudStack API key and four lines in `.env`:
 
 ```sh
 git clone https://github.com/candlelightner/dirigentenstab.git
 cd dirigentenstab
-cp .env.example .env
-nano .env
-sudo ./setup.sh --preflight
-sudo ./setup.sh --install
+# create .env and the key file as shown in docs/INSTALLATION.md
+sudo ./setup.sh --install --existing
 sudo docker compose up -d
-sudo ./setup.sh --verify
 ```
 
-The default application address is **https://localhost:3000**, bound to **127.0.0.1:3000**. Choose a free port in `.env` when another service uses 3000. Setup creates a local TLS certificate, a separate encryption master key, a persistent Docker volume, a dedicated CloudStack domain administrator Main Agent, and a separate Global Admin with its own native root administrator account. Use the CloudStack human administrator identity to sign in. There is no public registration.
+[Installation](docs/INSTALLATION.md) describes this step by step, and the full installation of CloudStack and the app on an empty Ubuntu 24.04 server. Setup first checks everything, names all problems at once and changes nothing until they are solved.
 
-For an existing CloudStack installation, use `sudo ./setup.sh --install --existing`; provide the private endpoint and a root-private administrator API credential file as described in [installation](docs/INSTALLATION.md). This path does not install or reconfigure the hypervisor.
+The default application address is **https://localhost:3000**, bound to **127.0.0.1:3000**. Choose a free port in `.env` when another service uses 3000. Setup creates a local TLS certificate, a separate encryption master key, a persistent Docker volume, a dedicated CloudStack domain administrator Main Agent, and a separate Global Admin with its own native root administrator account. Use the CloudStack human administrator identity to sign in. There is no public registration.
 
 Existing installations can add Global Admin without rotating Main Agent keys or changing its history:
 `sudo .venv/bin/python scripts/admin.py provision-global-admin` (authenticate as the human CloudStack root administrator).

@@ -89,7 +89,7 @@ def test_console_installer_orders_and_enables_only_its_units(tmp_path, monkeypat
     monkeypatch.setattr(installer, 'install_network_config', lambda: None)
     monkeypatch.setattr(installer.os, 'geteuid', lambda: 0)
     monkeypatch.setattr(installer.os, 'umask', lambda value: None)
-    monkeypatch.setattr(installer, 'save', lambda path, data, mode: writes.update({path: (data, mode)}))
+    monkeypatch.setattr(installer, 'save', lambda path, data, mode: writes.update({str(path): (data, mode)}))
     monkeypatch.setattr(installer, 'run', lambda *args: calls.append(args))
     installer.install()
     service = writes['/etc/systemd/system/dirigentenstab-console.service'][0]

@@ -17,8 +17,8 @@ spec.loader.exec_module(native)
 
 
 def test_native_network_rejects_overlapping_existing_route():
-    with pytest.raises(RuntimeError, match='conflicts'):
-        native.check_routes([{'dst': '10.253.0.0/16', 'dev': 'existing-bridge'}])
+    [problem] = native.route_problems([{'dst': '10.253.0.0/16', 'dev': 'existing-bridge'}])
+    assert 'conflicts' in problem
 
 
 def test_default_route_and_owned_bridge_are_accepted_without_mutation():
@@ -26,13 +26,13 @@ def test_default_route_and_owned_bridge_are_accepted_without_mutation():
               {'dst': '10.253.80.0/24', 'dev': native.BRIDGE},
               {'dst': '172.18.0.0/16', 'dev': 'docker0'}]
     previous = [dict(route) for route in routes]
-    native.check_routes(routes)
+    assert not list(native.route_problems(routes))
     assert routes == previous
 
 
 def test_existing_link_local_route_is_not_replaced():
-    with pytest.raises(RuntimeError, match='link-local'):
-        native.check_routes([{'dst': '169.254.169.254/32', 'dev': 'existing-metadata'}])
+    [problem] = native.route_problems([{'dst': '169.254.169.254/32', 'dev': 'existing-metadata'}])
+    assert 'link-local' in problem
 
 
 def test_properties_preserve_permissions_and_back_up_original_once(tmp_path, monkeypatch):
@@ -83,7 +83,7 @@ def test_guest_ssh_rules_are_scoped_and_removal_preserves_other_rules():
 
 def test_guest_ssh_installer_does_not_restart_native_services(monkeypatch):
     writes, commands = {}, []
-    monkeypatch.setattr(native, 'save', lambda path, text, *args: writes.update({path: text}))
+    monkeypatch.setattr(native, 'save', lambda path, text, *args: writes.update({str(path): text}))
     monkeypatch.setattr(native, 'run', lambda *args: commands.append(args))
     native.guest_ssh()
     assert '/usr/local/libexec/dirigentenstab-guest-ssh.py' in writes
@@ -101,7 +101,7 @@ def test_fresh_native_install_includes_guest_ssh_without_imports(tmp_path, monke
     monkeypatch.setattr(native.sys, 'argv', ['setup.sh', '--install'])
     for name in ('preflight', 'repositories', 'packages', 'network', 'database', 'services',
                  'verify', 'prepare_application', 'guest_ssh', 'gpu_control'):
-        monkeypatch.setattr(native, name, lambda name=name: calls.append(name))
+        monkeypatch.setattr(native, name, lambda name=name, **options: calls.append(name))
     monkeypatch.setattr(native, 'step', lambda name, action: action())
     monkeypatch.setattr(native.subprocess, 'run', lambda *args, **kwargs: SimpleNamespace(returncode=0))
     native.main()
@@ -437,7 +437,7 @@ def test_setup_installs_the_watchdog_before_the_app_starts(tmp_path, monkeypatch
     # Only the script's own view of the system: the real umask stays.
     monkeypatch.setattr(native, 'os', SimpleNamespace(geteuid=lambda: 0, umask=lambda mask: 0))
     for name in ('preflight', 'verify', 'prepare_application', 'guest_ssh', 'gpu_control'):
-        monkeypatch.setattr(native, name, lambda name=name: calls.append(name))
+        monkeypatch.setattr(native, name, lambda name=name, **options: calls.append(name))
     monkeypatch.setattr(native, 'step', lambda name, action: None)
 
     def process(command, **options):
