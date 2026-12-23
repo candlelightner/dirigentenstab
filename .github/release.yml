@@ -1,0 +1,15 @@
+# Groups the notes that `gh release create --generate-notes` writes, by the labels of the merged pull requests.
+changelog:
+  categories:
+    - title: Features and improvements
+      labels: [enhancement]
+    - title: Fixes
+      labels: [bug]
+    - title: Documentation
+      labels: [documentation]
+    - title: Other changes
+      labels: ['*']
+      exclude:
+        labels: [dependencies]
+    - title: Dependencies  # Dependabot labels its pull requests with this
+      labels: [dependencies]

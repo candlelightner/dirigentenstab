@@ -1,0 +1,79 @@
+# The ready-made agent shell image, ghcr.io/candlelightner/dirigentenstab-shell. Pull requests only build and test it.
+# Tags: <date>-<run id>-<attempt> is written once per build, <version> once per release, latest moves with every build.
+name: Publish agent shell image
+
+on:
+  pull_request:
+    paths: ['docker/agent-shell/**', '.github/agent-shell-smoke.sh', '.github/workflows/agent-shell.yaml']
+  schedule:
+    - cron: '17 4 * * 1'  # weekly, so that the coding tools in the image stay current
+  workflow_dispatch:  # by hand, and started by release.yaml on the tag of each new release
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+
+jobs:
+  build-test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: docker build --pull --no-cache -t agent-shell docker/agent-shell
+      - run: docker run --rm -v "$PWD/.github:/smoke:ro" --entrypoint bash agent-shell -l /smoke/agent-shell-smoke.sh
+
+  publish:
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Without the cache: a cached layer would keep last week's tools.
+      - name: Build
+        run: >-
+          docker build --pull --no-cache -t agent-shell
+          --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          --label "org.opencontainers.image.revision=$GITHUB_SHA"
+          docker/agent-shell
+
+      - name: Smoke test
+        run: docker run --rm -v "$PWD/.github:/smoke:ro" --entrypoint bash agent-shell -l /smoke/agent-shell-smoke.sh
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push the tested image
+        env:
+          IMAGE: ghcr.io/candlelightner/dirigentenstab-shell
+        run: |
+          push() {
+            docker tag agent-shell "$IMAGE:$1"
+            docker push "$IMAGE:$1"
+            echo "- \`$IMAGE:$1\`" >> "$GITHUB_STEP_SUMMARY"
+          }
+          # First: it creates the package, without which the lookup below cannot tell that a tag is missing.
+          push "$(date -u +%Y%m%d)-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version=${GITHUB_REF_NAME#v}
+            if docker manifest inspect "$IMAGE:$version" > /dev/null 2> manifest-error; then
+              echo "::notice::$IMAGE:$version exists and is not replaced"
+            elif grep -Eq '^(manifest unknown|no such manifest:)' manifest-error; then
+              push "$version"
+            else
+              cat manifest-error >&2
+              exit 1
+            fi
+          fi
+          push latest

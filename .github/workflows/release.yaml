@@ -34,6 +34,10 @@ jobs:
     needs: check
     if: needs.check.outputs.publish == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      actions: write  # only to start agent-shell.yaml
+      contents: write
+      packages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -88,3 +92,12 @@ jobs:
           if ! gh release view "v$DS_VERSION" >/dev/null 2>&1; then
             gh release create "v$DS_VERSION" --verify-tag --title "Dirigentenstab v$DS_VERSION" --generate-notes
           fi
+      # A release made with GITHUB_TOKEN triggers no other workflow, so start this one. It is a separate run: a failed
+      # agent shell build does not mark this release as failed.
+      - name: Publish the agent shell image for this release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DS_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh workflow run agent-shell.yaml --ref "v$DS_VERSION" ||
+            echo "::warning::Could not start the agent shell image build; start it by hand on tag v$DS_VERSION"
