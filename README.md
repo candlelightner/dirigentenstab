@@ -98,7 +98,7 @@ See [recovery](docs/RECOVERY.md) for what each command does and how to continue 
 - Guest SSH uses a dedicated non-root user, a unique per-VM client key and a verified host-key pin. Transfers are confined to the agent's application workspace. No Docker socket or arbitrary host directories are mounted in the application.
 - Infrastructure operations can change or delete resources within the agent's CloudStack permissions. Only configure agents and providers you intend to authorize.
 
-Read [architecture](docs/ARCHITECTURE.md), [security](docs/SECURITY.md), [skills guide](docs/SKILLS.md), [troubleshooting](docs/TROUBLESHOOTING.md), [recovery](docs/RECOVERY.md), and [testing](docs/TESTING.md) before operating a cloud containing valuable data.
+Read [architecture](docs/ARCHITECTURE.md), [security](docs/SECURITY.md), [skills guide](docs/SKILLS.md), [sharing agent setups](docs/AGENT_SETUPS.md), [troubleshooting](docs/TROUBLESHOOTING.md), [recovery](docs/RECOVERY.md), and [testing](docs/TESTING.md) before operating a cloud containing valuable data.
 
 Moving from Agentor: the operator-only [workspace migration](docs/MIGRATION.md) and [conversation import](docs/HISTORY_MIGRATION.md) retain the original VMs and volumes for rollback. Imported conversations are read-only references; continuing starts a fresh model conversation.
 

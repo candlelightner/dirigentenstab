@@ -367,6 +367,28 @@ inherits its parent's model/provider configuration, system prompt, and enabled
 provider/MCP selections. The parent can narrow the enabled selections during
 creation.
 
+A person can export an agent's setup as one JSON file (share icon in the agent
+menu) and start a new subgroup from such a file (**Import from file** in the
+Create subgroup dialog). There is no agent tool for either.
+- The file has a format name and version and contains only: name, prompt, custom
+  skills in full, names of built-in skills, the two tool switches (escalation
+  requests, owner SSH public key access), MCP servers by name with their tool
+  names, model name and thinking level as hints, and the usual VM size as CPU,
+  memory and disk numbers (the most common size among the VMs in the agent's own
+  domain). It is built from this list of fields, and known keys, private addresses
+  and ids of the installation inside the texts are replaced. The dialog shows
+  the whole content before the download.
+- Import is strict: a newer version, an unknown field, a file over 1 MiB or
+  hidden characters are refused with a reason. It changes nothing by itself: it
+  fills in the creation form, the person edits and confirms, and creation uses
+  the ordinary checks, so ancestor limits hold exactly as when done by hand.
+- A model, thinking level, tool, built-in skill or VM size that is missing here is
+  listed and left at the default for a new subgroup. MCP servers are matched
+  by name and never created. Existing skills and agents are never changed:
+  a skill whose name is taken by other content is offered under a new name.
+- An agent has no VM size setting, so an imported size is information; the
+  person may add it to the new agent's prompt as one sentence.
+
 The Main Agent and Global Admin start with a shipped default system prompt
 (`DEFAULT_INSTRUCTIONS`): short sections on role and method, CloudStack footguns,
 guests/escalations/retries, and safety/verification/reporting. It

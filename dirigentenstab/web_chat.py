@@ -815,6 +815,8 @@ def setup_chat(ctx):
                          else 'Domain administrator', color='primary')
                 ui.space()
                 ui.button(icon='history', on_click=lambda: protect(ctx.activity_dialog)).props('flat round aria-label="Activity"')
+                ui.button(icon='ios_share', on_click=lambda: protect(ctx.export_dialog)).props(
+                    'flat round aria-label="Export agent setup"').tooltip('Export agent setup')
                 ui.button(icon='close', on_click=ctx.details_menu.close).props('flat round aria-label="Close agent details"')
             with ui.row().classes('w-full items-center justify-end gap-2 no-wrap'):
                 ui.button('Configure', icon='tune', on_click=lambda: protect(ctx.configure_agent)).props('flat')
