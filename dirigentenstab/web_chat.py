@@ -212,8 +212,9 @@ EARLIER_JS = """<script>(() => {
 
 
 # Browser side: window.dsDraft keeps the composer text in localStorage per conversation (text only, 64 KiB cap, 30 days).
+# keep() puts back what was typed while the connection was lost, after the page has caught up (see web.resend_missed).
 DRAFT_JS = """<script>(() => { const P = 'dirigentenstab.draft.', MAX = 65536, TTL = 30 * 864e5;
-  let key = null, timer = null;
+  let key = null, timer = null, typed = null;
   const safe = f => { try { return f(); } catch (_) {} };
   const save = (k, text) => safe(() => {
     if (!text) localStorage.removeItem(k);
@@ -225,8 +226,18 @@ DRAFT_JS = """<script>(() => { const P = 'dirigentenstab.draft.', MAX = 65536, T
       if (!d || !(Date.now() - d.ts < TTL)) localStorage.removeItem(n); } });
       return safe(() => JSON.parse(localStorage.getItem(k)).t) || ''; },
     clear(k) { if (timer && key === k) { clearTimeout(timer.id); timer = null; } safe(() => localStorage.removeItem(k)); },
+    keep() { const el = typed !== null && document.querySelector('.composer textarea'), field = el && getElement(el);
+      if (!field) return;
+      field.inputValue = typed; field.$emit('update:value', typed);
+      if (key) save(key, typed); },
   };
-  document.addEventListener('input', e => { if (!key || !e.target.matches('.composer textarea')) return;
+  // typed: the composer text while typing is the last thing its owner did. Any later action, such as sending, may change it.
+  const composer = e => e.target instanceof Element && e.target.matches('.composer textarea');
+  addEventListener('click', e => { if (!composer(e)) typed = null; }, true);
+  addEventListener('keydown', e => { if (!composer(e) || (e.key === 'Enter' && (e.ctrlKey || e.metaKey))) typed = null; }, true);
+  document.addEventListener('input', e => { if (!composer(e)) return;
+    typed = e.target.value;
+    if (!key) return;
     if (timer) { clearTimeout(timer.id); timer = null; }
     const k = key, text = e.target.value;
     const run = () => { timer = null; save(k, text); };
