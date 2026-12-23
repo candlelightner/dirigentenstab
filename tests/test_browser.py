@@ -1,5 +1,6 @@
 """Real Chromium + NiceGUI browser tests; infrastructure/model providers are CI fixtures."""
 
+import asyncio
 import base64
 import json
 import os
@@ -258,6 +259,8 @@ async def open_sidebar(page):
     if not await search.is_visible():
         await click_settled(page.get_by_role('button', name='Open agent hierarchy', exact=True))
     await search.wait_for()
+    # Visible is not yet in place: on a phone the drawer still slides in, and what is measured now is off.
+    await page.wait_for_function('document.querySelector(".q-drawer").getBoundingClientRect().x >= 0')
 
 
 async def tree_settled(page):
@@ -4480,6 +4483,79 @@ async def test_browser_long_conversation_loads_in_pages_without_jumping(browser_
         await playwright.expect(cards).to_have_count(loaded)
         assert await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth')
         assert await scroll.evaluate('el => el.scrollWidth <= el.clientWidth')
+        await browser.close()
+
+
+@pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
+async def test_browser_late_history_never_replaces_the_conversation_picked_last(browser_app, width, height):
+    url, state = browser_app
+    store = seed_conversation(state, 'long', 'Long talk', long_history())
+    seed_conversation(state, 'short', 'Short talk', [
+        {'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'Only question'}]}])
+
+    def hold(conversation):
+        (state / f'held-{conversation}').unlink(missing_ok=True)
+        (state / f'hold-{conversation}').touch()
+
+    async def held(conversation):
+        for _ in range(300):
+            if (state / f'held-{conversation}').exists():
+                return
+            await asyncio.sleep(0.05)
+        raise AssertionError(f'The page did not read the conversation {conversation}')
+
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': width, 'height': height})
+        await login(page, url)
+        await select_agent(page, 'Research Admin')
+        messages = page.locator('.messages .q-message')
+        only = messages.get_by_text('Only question', exact=True)
+        selected = page.get_by_label('Conversation', exact=True)
+        composer = page.get_by_label('Message', exact=True)
+        await on_screen(page, 'Answer 99')  # the agent has finished opening
+
+        async def shows_short():
+            await page.wait_for_timeout(1500)  # time for anything late, and for two activity polls
+            await playwright.expect(messages).to_have_count(1)
+            await playwright.expect(only).to_be_visible()
+            await playwright.expect(selected).to_have_value(re.compile('Short talk'))
+
+        # Back to the conversation still shown, before the other one has arrived.
+        await open_saved(page, 'Short talk')
+        await only.wait_for()
+        hold('long')
+        await open_saved(page, 'Long talk')
+        await held('long')
+        await open_saved(page, 'Short talk')
+        (state / 'hold-long').unlink()
+        await shows_short()
+        await playwright.expect(composer).to_be_enabled()
+
+        # A pick that is still being read stays, also when the list of choices changes meanwhile.
+        hold('long')
+        await open_saved(page, 'Long talk')
+        await held('long')
+        store.execute("UPDATE conversations SET title='Renamed talk' WHERE id='short'")
+        await page.wait_for_timeout(1500)
+        await playwright.expect(selected).to_have_value(re.compile('Long talk'))
+        (state / 'hold-long').unlink()
+        await on_screen(page, 'Answer 99')
+
+        # A sent message whose history is read late is not drawn over the conversation picked meanwhile.
+        await open_saved(page, 'Renamed talk')
+        await only.wait_for()
+        hold('short')
+        await composer.fill('One more thing')
+        await page.get_by_role('button', name='Send', exact=True).click()
+        await held('short')
+        await open_saved(page, 'Long talk')
+        await on_screen(page, 'Answer 99')
+        (state / 'hold-short').unlink()
+        await page.wait_for_timeout(1500)
+        await on_screen(page, 'Answer 99')
+        assert await messages.get_by_text('One more thing', exact=True).count() == 0
+        await playwright.expect(selected).to_have_value(re.compile('Long talk'))
         await browser.close()
 
 
