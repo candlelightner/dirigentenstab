@@ -449,7 +449,7 @@ def setup_chat(ctx):
         current = await actor()
         await runtime.send_now(current, agent_id, conversation_id, item['id'])
         state['activity_token'] = None
-        await ctx.render_history(await runtime.restore(current, conversation_id))
+        await redraw(current, conversation_id)
         await histories()
 
     def remove_image(item):
@@ -482,6 +482,7 @@ def setup_chat(ctx):
     rendered_conversation = None
     render_generation = 0
     history_generation = 0
+    picked = None  # (history_generation, conversation) of the pick being read; outdated once the generation moves on
     ctx.selection_lock = asyncio.Lock()
     # The whole history of the shown conversation; rendered_parts holds the blocks from window_start to its end.
     history_blocks = []  # (kind, content), their keys, their message times
@@ -581,7 +582,7 @@ def setup_chat(ctx):
         await runtime.resume(current, operation_id, wait=False)
         state['activity_token'] = None
         if state['conversation'] == conversation_id:
-            await ctx.render_history(await runtime.restore(current, conversation_id))
+            await redraw(current, conversation_id)
             await histories()
 
     async def open_settings(target, message=''):
@@ -675,6 +676,16 @@ def setup_chat(ctx):
         # Extra read permission only while a revoked agent's conversations are shown.
         return {'revoked': True} if state.get('revoked') else {}
 
+    def chosen():
+        """What the conversation select stands for: the picked one while it is being read, else the shown one."""
+        return picked[1] if picked and picked[0] == history_generation else state['conversation']
+
+    async def redraw(current, conversation_id):
+        """Read the shown conversation again and draw it, unless another one is shown by the time it is read."""
+        restored = await runtime.restore(current, conversation_id, **reading())
+        if not client.is_deleted and state['conversation'] == conversation_id:
+            await ctx.render_history(restored)
+
     async def histories(renew=True):
         current = await actor(renew=renew)
         if state['agent']:
@@ -685,7 +696,7 @@ def setup_chat(ctx):
             ctx.pin_button.set_text('Unpin' if state['conversation'] in state['pinned'] else 'Pin')
             # Keep numeric select values stable when only activity ordering changes.
             if ctx.history_select.options != options:
-                ctx.history_select.set_options(options, value=state['conversation'])
+                ctx.history_select.set_options(options, value=chosen() if chosen() in options else state['conversation'])
 
     async def show_agent(agent_id, *, close_navigation=True):
         state['requested_agent'] = agent_id
@@ -772,10 +783,14 @@ def setup_chat(ctx):
         if conversation_id not in ctx.history_select.options:
             conversation_id = next(iter(ctx.history_select.options), None)
         if conversation_id:
-            await ctx.render_history(await runtime.restore(current, conversation_id, revoked=True))
-        ctx.history_select.set_value(state['conversation'])
+            generation = history_generation
+            restored = await runtime.restore(current, conversation_id, revoked=True)
+            if generation == history_generation:
+                await ctx.render_history(restored)
+        ctx.history_select.set_value(chosen())
 
     async def render_agent(agent_id, *, close_navigation=True):
+        nonlocal history_generation
         ctx.leave_agent_terminal()
         ctx.set_console_src()
         state['revoked'] = False
@@ -792,6 +807,7 @@ def setup_chat(ctx):
         finally:
             sync_composer()
         ctx.prompt.set_value(state['drafts'].get((agent_id, None), ''))
+        history_generation += 1  # what was still being read belongs to the view that is left
         state.update(agent=agent_id, conversation=None, imported=False, readonly=False, active_operation=None, busy=False, indicator='Thinking…', activity_token=None)
         ctx.sync_url()
         ctx.refresh_resources()
@@ -855,7 +871,7 @@ def setup_chat(ctx):
             if generation == history_generation:
                 await ctx.render_history(restored)
                 ctx.prompt.set_value(state['drafts'].get((agent_id, conversation_id), ''))
-        ctx.history_select.set_value(state['conversation'])
+        ctx.history_select.set_value(chosen())
         await restore_draft()
         if not state['conversation']:
             await show_recent()
@@ -890,15 +906,21 @@ def setup_chat(ctx):
         asyncio.create_task(load_vms())
 
     async def choose_history(event):
-        nonlocal history_generation
-        if not event.value or event.value == state['conversation']:
+        nonlocal history_generation, picked
+        if not event.value or event.value == chosen():
             return
-        history_generation += 1
+        history_generation += 1  # a conversation that is still being read is no longer wanted
+        if event.value == state['conversation']:  # back to the one still shown: there is nothing to read
+            sync_composer()
+            return
         generation, agent_id = history_generation, state['agent']
+        picked = (generation, event.value)
         ctx.prompt.disable()
         try:
             restored = await runtime.restore(await actor(), event.value, **reading())
         finally:
+            if picked and picked[0] == generation:
+                picked = None  # read, or it failed: the select stands for what is shown again
             sync_composer()
         if generation != history_generation or agent_id != state['agent'] or client.is_deleted:
             return
@@ -1053,6 +1075,7 @@ def setup_chat(ctx):
         ui.run_javascript('setTimeout(() => window.dsSweep?.(), 50)')  # fill new times and code-copy buttons now
         state['activity_token'] = None
     ctx.render_history = render_history
+    ctx.redraw = redraw
 
     notified = {'runs': None, 'pending': None, 'unread': None}
 
@@ -1077,7 +1100,7 @@ def setup_chat(ctx):
                         await ctx.render_history(restored)
                         state['activity_token'] = activity_token
             elif conversation_id and conversation_id not in {row['id'] for row in await runtime.conversations(
-                    current, agent_id, **reading())}:
+                    current, agent_id, **reading())} and state['conversation'] == conversation_id:
                 await leave_deleted(renew=False)  # deleted from another browser session
                 return
             await histories(renew=False)
@@ -1299,10 +1322,10 @@ def setup_chat(ctx):
             state['jump'] = (conv_id, field.value or '')  # render_history loads and shows the matching message
             if (target_agent == state['agent'] and not state.get('current_vm')
                     and not state.get('terminal_agent') and conv_id in ctx.history_select.options):
-                if conv_id == state['conversation']:  # already selected: no change event would redraw it
-                    await ctx.render_history(await runtime.restore(await actor(), conv_id, **reading()))
-                else:
-                    ctx.history_select.set_value(conv_id)
+                shown = conv_id == state['conversation']
+                ctx.history_select.set_value(conv_id)  # also drops another one that is still being read
+                if shown:  # picking the shown one draws nothing
+                    await redraw(await actor(), conv_id)
             else:
                 await ctx.open_conversation(target_agent, conv_id)
     ctx.search_messages = search_messages
@@ -1422,7 +1445,7 @@ def setup_chat(ctx):
                 remember_conversation(result['conversation_id'])
                 state['conversation'] = result['conversation_id']
                 state['activity_token'] = None
-                await ctx.render_history(await runtime.restore(current, result['conversation_id']))
+                await redraw(current, result['conversation_id'])
                 await restore_draft()
                 await histories()
         finally:
