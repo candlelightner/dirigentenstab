@@ -60,7 +60,7 @@ def test_collect_parses_queries_and_shape(monkeypatch):
         if 'FROM host ' in sql:
             return [['kvm-host', 'Up', 'Enabled', '10.253.80.1', 'host-uuid']]
         if 'vm_instance' in sql:
-            return [['v-2-VM', 'ConsoleProxy', 'Running']]
+            return [['v-2-VM', 'ConsoleProxy', 'Running', 'Alert'], ['r-3-VM', 'DomainRouter', 'Running', 'NULL']]
         if 'async_job' in sql:
             assert 'UTC_TIMESTAMP()' in sql
             return [['2']]
@@ -75,6 +75,8 @@ def test_collect_parses_queries_and_shape(monkeypatch):
     # Raw CPU total 200 x overcommit ratio 2 -> 400 allocatable: (40 + 5) / 400 would be 11.2; ratio is applied to the raw total.
     assert result['stale_jvm'] == {'cloudstack-agent': True, 'cloudstack-management': False}
     assert result['running_jobs'] == 2
+    assert result['system_vms'] == [{'name': 'v-2-VM', 'type': 'ConsoleProxy', 'state': 'Running', 'agent_state': 'Alert'},
+                                    {'name': 'r-3-VM', 'type': 'DomainRouter', 'state': 'Running'}]
     assert result['api'] is True and result['agent_host'] == '10.0.0.203@static'
     assert result['capacity'] == {'cpu_allocated_pct': 11.2, 'memory_allocated_pct': 10.0,
                                   'local_storage_used_pct': 50.0, 'cpu_threshold_pct': 85.0,
@@ -487,3 +489,40 @@ def test_overdue_scheduled_backup_reaches_the_owner_banner(paths):
     (paths / 'backup-schedule.json').write_text('{')
     status, _ = run(data())
     assert not status['healthy'] and status['issues'] == ['Backup schedule unreadable: JSONDecodeError']
+
+
+def system_vm(kind='SecondaryStorageVm', agent='Disconnected', state='Running'):
+    d = data()
+    d['system_vms'] = [{'name': 's-1-VM', 'type': kind, 'state': state,
+                        **({} if agent is None else {'agent_state': agent})}]
+    return d
+
+
+@pytest.mark.parametrize('kind,effect', [('SecondaryStorageVm', 'Snapshots, templates and backups cannot be managed'),
+                                         ('ConsoleProxy', 'Consoles do not open')])
+def test_a_system_vm_agent_not_up_for_three_minutes_is_reported_and_only_reported(paths, kind, effect):
+    for offset in (0, 60, 179):
+        status, _ = run(system_vm(kind), now=NOW + offset)
+        assert status['healthy'] and not status['issues']
+    status, restarts = run(system_vm(kind, 'Alert'), now=NOW + 180)
+    [issue] = status['issues']
+    assert f'agent Alert since {wd.clock(NOW)}' in issue and effect in issue and 'Restart' in issue
+    assert len(issue) <= 200  # the agent-facing summary cuts longer ones
+    assert not status['healthy'] and not restarts and not status['actions']
+
+
+def test_a_recovered_system_vm_agent_clears_the_issue_and_the_grace_time_starts_again():
+    run(system_vm(), now=NOW)
+    assert run(system_vm(), now=NOW + 200)[0]['issues']
+    status, _ = run(system_vm(agent='Up'), now=NOW + 260)
+    assert status['healthy'] and not status['issues']
+    assert run(system_vm(), now=NOW + 320)[0]['issues'] == []
+    run(system_vm(state='Stopped'), now=NOW + 400)  # a restart of the VM is not counted to the agent
+    assert run(system_vm(), now=NOW + 600)[0]['issues'] == []
+
+
+@pytest.mark.parametrize('kwargs', [{'kind': 'DomainRouter'}, {'agent': None}])
+def test_no_agent_issue_for_the_router_or_without_the_field(kwargs):
+    run(system_vm(**kwargs), now=NOW)
+    status, _ = run(system_vm(**kwargs), now=NOW + 3600)
+    assert status['healthy'] and not status['issues']

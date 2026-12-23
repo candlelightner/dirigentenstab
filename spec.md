@@ -943,6 +943,10 @@ guest licensing service, or development-workload orchestration to V1.
   (at least six hours), the watchdog lists it in `issues`, without folder or cause, and
   makes the status unhealthy, so the banner and `doctor` show it. Without a schedule
   there is only a hint in `doctor`.
+- A `Running` secondary storage or console proxy VM whose agent is not `Up` for 3
+  minutes is listed in `issues` (unhealthy) with what does not work and what to do.
+  It is only reported; the virtual router has no such agent, and an unknown agent
+  state raises nothing.
 - The watchdog also flags `cloudstack-agent`/`cloudstack-management` whose JVM runs
   JDK files deleted by an upgrade (unhealthy; they cannot spawn processes, which
   CloudStack reports as insufficient capacity) and restarts them, only while no
