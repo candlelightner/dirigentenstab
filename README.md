@@ -16,7 +16,7 @@ Dirigentenstab is a self-hosted web app. You give AI agents work in plain langua
 - **Work that continues.** Conversations run in the background, also when you close the browser. After a restart of the app, they continue from the saved progress.
 - **Approvals, also on the phone.** An agent that lacks a permission asks for one exact action, for example a CloudStack command. You approve or dismiss it. Push notifications can tell you about it when the app is closed.
 - **Lasting terminals.** Each agent can have its own terminal with Claude Code, Codex or opencode. It keeps running when you close the tab, and you can continue on another device.
-- **Access to the VMs.** Open an SSH terminal, the console or the files of a VM in the browser.
+- **Access to the VMs.** Open the console of a VM in the browser, or a terminal and the files of the VMs that the app set up for your agents.
 - **The model you choose.** Use Claude through its own API with prompt caching, OpenAI, OpenRouter, or a local model with Ollama or llama.cpp.
 - **GPUs.** Give a VM a whole GPU, or a slice of an NVIDIA vGPU card. An overview shows which slices are in use and which are free. Slices need a [small helper on the KVM host](docs/GPU_PREPARATION.md); whole GPUs do not.
 - **Tools in both directions.** Agents can use remote MCP servers, and coding tools such as Claude Code can use an agent's tools through MCP.
@@ -41,7 +41,7 @@ Select an image to enlarge it.
 
 ## Quick start
 
-**You already have CloudStack 4.23 or later.** You need a Linux host with Docker and Python 3.12, and the API key of a root administrator:
+**You already have CloudStack 4.23 or later.** You need a Linux host with Docker and Python 3.12 or later, and the API key of a root administrator:
 
 ```sh
 git clone https://github.com/candlelightner/dirigentenstab.git
