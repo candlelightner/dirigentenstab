@@ -939,10 +939,12 @@ guest licensing service, or development-workload orchestration to V1.
   first in `issues` and makes the status unhealthy. It only observes and warns: it
   never kills processes, stops VMs or frees memory. Default limits: available
   memory below a tenth of the host's (at least 2 GB, a quarter on hosts under
-  8 GB; at most 8 GB), swap more than 75% used, free disk space below a tenth of
-  the file system (at most 20 GB). `HOST_MIN_AVAILABLE_MEMORY_MB`,
+  8 GB; at most 8 GB), swap more than 75% used while available memory is below
+  twice the memory limit (idle pages left in swap are normal), free disk space
+  below a tenth of the file system (at most 20 GB). `HOST_MIN_AVAILABLE_MEMORY_MB`,
   `HOST_MAX_SWAP_USED_PCT` and `HOST_MIN_FREE_DISK_GB` in `.env` override them
-  once the watchdog installer has run again.
+  once the watchdog installer has run again. `HOST_MAX_SWAP_USED_PCT` changes only
+  the swap percentage: the memory condition still applies.
 - The hub refuses, before anything is sent, an agent, MCP export or owner-approved
   request that would take more host memory than the memory limit leaves: deploy
   (also from a backup or as a VNF appliance) unless `startvm=false`, start of a
