@@ -1,26 +1,31 @@
-"""Host-side maintenance: `dirigentenstab update | backup | restore | doctor`; without a command it runs the app.
+"""Host-side maintenance: `dirigentenstab update | backup | schedule | restore | doctor`; without one it runs the app.
 
 The operator runs these from the release checkout, as the checkout's owner. Single steps that need root go through
 sudo: Docker, systemd, and the functions in ROOT_STEPS (the data volume and the secrets are readable by root only).
 Only the standard library is imported at the top, so `python3 -m dirigentenstab.maintenance` still works while an
-interrupted update has left the virtual environment incomplete.
+interrupted update has left the virtual environment incomplete. The scheduled backup runs an installed, root-owned copy
+of this file from systemd, in the same way as_root() does: on stdin, with the system's Python.
 """
 import argparse
 from contextlib import closing, suppress
 from datetime import UTC, datetime
 import errno
 import fcntl
+import hashlib
 import http.client
 import io
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import shlex
 import shutil
 import signal
 import sqlite3
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -44,10 +49,13 @@ STATE = Path('/var/lib/dirigentenstab')
 BACKUPS = STATE / 'backups'
 GPU_JOURNAL = STATE / 'gpu-control.db'
 PLATFORM_STATUS = STATE / 'platform/status.json'
+SCHEDULE = STATE / 'backup-schedule.json'  # settings and result; the watchdog reads it too
+CLOUDSTACK = Path('/etc/cloudstack')
 UNITS = Path('/etc/systemd/system')
 LIBEXEC = Path('/usr/local/libexec')
 GPU_UNIT = 'dirigentenstab-gpu'
 WATCHDOG_UNIT = 'dirigentenstab-platform-watchdog'
+BACKUP_UNIT = 'dirigentenstab-backup'
 
 APP_USER = 10001
 DATABASE = 'dirigentenstab.db'
@@ -58,6 +66,38 @@ SECRETS = {'master_key': ('MASTER_KEY_PATH', './secrets/master_key'),
 FILES = ('guest-assets', 'transfers')
 SMALL = ('manifest.json', 'env', *SECRETS)
 MIB, GIB = 1024 ** 2, 1024 ** 3
+HOUR = 3600
+# In the folder of the schedule: only names like the first are ever deleted; upload tools leave out .dirigentenstab-*
+SCHEDULED = re.compile(r'dirigentenstab-scheduled-\d{8}T\d{12}Z\.tar')
+SCRATCH, MARKER = '.dirigentenstab-', '.dirigentenstab-backup-folder'
+SERVICE = """[Unit]
+Description=Scheduled Dirigentenstab backup
+After=docker.service mysql.service
+RequiresMountsFor={target}
+
+[Service]
+Type=oneshot
+# Also sets HOME, where the MySQL clients look for .my.cnf.
+User=root
+# A root-owned copy: the checkout belongs to a user, so root must not run anything from it unattended.
+StandardInput=file:{program}
+StandardOutput=journal
+ExecStart=/usr/bin/python3 -I -B - scheduled {{}}
+TimeoutStartSec=12h
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=full
+"""
+TIMER = """[Unit]
+Description=Start the scheduled Dirigentenstab backup
+
+[Timer]
+OnCalendar={calendar}
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
 HEALTH_SECONDS = 180
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 interrupted = []
@@ -181,11 +221,47 @@ def inspect(root, data, full=False):
         'data_free': free(data) if data.exists() else None,
         'backups_free': free(BACKUPS),
         'backups': fact(lambda: [[path.stat().st_mtime, path.stat().st_size] for path in BACKUPS.glob('*.tar')]),
+        'schedule': fact(read_schedule),
     }
 
 
-def archive(root, data, target, version, files, uid, gid):
-    """Write one consistent 0600 archive; the app may keep running."""
+def cloudstack_databases():
+    """{name: bytes} of CloudStack's databases, or None if they are not on this host."""
+    try:
+        properties = (CLOUDSTACK / 'management/db.properties').read_text()
+    except FileNotFoundError:
+        return None
+    if not re.search(r'(?m)^db\.cloud\.host=(localhost|127\.0\.0\.1|::1)\s*$', properties):
+        return None
+    rows = run('mysql', '-NBe', "SELECT table_schema, SUM(data_length + index_length) FROM information_schema.tables "
+               "WHERE table_schema IN ('cloud', 'cloud_usage') GROUP BY table_schema", sudo=True)
+    found = {name: int(count) for name, count in (line.split('\t') for line in rows.splitlines())}
+    if 'cloud' not in found:
+        raise Problem("CloudStack is installed here, but root sees no database 'cloud' in MySQL.")
+    return found
+
+
+def dump(databases, path):
+    """One consistent dump, as root through MySQL's local socket (or root's own ~/.my.cnf)."""
+    with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600), 'r+b') as out:
+        done = subprocess.run(['mysqldump', '--single-transaction', '--quick', '--routines', '--events', '--triggers',
+                               '--hex-blob', '--databases', *databases], stdout=out, check=False)
+        out.seek(max(0, out.seek(0, os.SEEK_END) - 200))
+        if done.returncode or b'\n-- Dump completed' not in out.read():
+            raise Problem(f'mysqldump did not finish (exit {done.returncode}); no backup was written.')
+
+
+def check_archive(path, database):
+    """Read a finished archive back: every entry whole and accepted by restore(), the database the checked copy."""
+    with path.open('rb') as raw, tarfile.open(fileobj=raw, mode='r:') as tar, database.open('rb') as copy:
+        read = {name: hashlib.file_digest(file, 'sha256').digest()
+                for name, _, _, _, file in archive_entries(tar, math.inf) if file}
+        if read.get(DATABASE) != hashlib.file_digest(copy, 'sha256').digest():
+            raise Problem('The archive could not be read back correctly; no backup was written.')
+
+
+def archive(root, data, target, version, files, uid, gid, databases=None):
+    """Write one consistent 0600 archive; the app may keep running. `databases` adds CloudStack's part."""
     root, data = Path(root), Path(data)
     if target is None:
         BACKUPS.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -198,7 +274,7 @@ def archive(root, data, target, version, files, uid, gid):
     if not (data / DATABASE).exists():
         raise Problem(f'There is no database in {data}.')
     env = (root / '.env').read_bytes()
-    with tempfile.TemporaryDirectory(dir=target.parent, prefix='.dirigentenstab-') as scratch:
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=SCRATCH) as scratch:
         copy, ready = Path(scratch, DATABASE), Path(scratch, 'archive')
         # Not store.backup_database(): that one replaces the pre-migration copies kept beside the database.
         with open_read_only(data / DATABASE) as source, closing(sqlite3.connect(copy)) as target_db:
@@ -206,7 +282,8 @@ def archive(root, data, target, version, files, uid, gid):
             result, schema = integrity(target_db), target_db.execute('PRAGMA user_version').fetchone()[0]
         if result != 'ok':
             raise Problem(f'The database is damaged ({result}); no backup was written.')
-        manifest = {'format': 1, 'created': stamp(), 'version': version, 'schema': schema}
+        manifest = {'format': 1, 'created': stamp(), 'version': version, 'schema': schema,
+                    'cloudstack': bool(databases)}
         contents = {'manifest.json': json.dumps(manifest).encode(), 'env': env}
         contents.update((name, path.read_bytes()) for name, path in secret_paths(root, env.decode()).items())
 
@@ -216,6 +293,11 @@ def archive(root, data, target, version, files, uid, gid):
             info.mtime = int(time.time())
             tar.addfile(info, file)
 
+        def add_tree(name, folder):
+            for path, status, file in tree(folder):
+                add(str(PurePosixPath(name, path)), file, status.st_size if file else 0, status.st_mode & 0o777,
+                    status.st_uid, status.st_gid, tarfile.REGTYPE if file else tarfile.DIRTYPE)
+
         with os.fdopen(os.open(ready, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as out:
             with tarfile.open(fileobj=out, mode='w') as tar:
                 for name, content in contents.items():
@@ -223,14 +305,20 @@ def archive(root, data, target, version, files, uid, gid):
                 with copy.open('rb') as file:
                     add(DATABASE, file, copy.stat().st_size)
                 for name in [name for name in FILES if files and (data / name).is_dir()]:
-                    for path, status, file in tree(data / name):
-                        add(str(PurePosixPath('files', name, path)), file, status.st_size if file else 0,
-                            status.st_mode & 0o777, status.st_uid, status.st_gid,
-                            tarfile.REGTYPE if file else tarfile.DIRTYPE)
+                    add_tree(f'files/{name}', data / name)
+                if databases:
+                    sql = Path(scratch, 'databases.sql')
+                    dump(databases, sql)
+                    with sql.open('rb') as file:
+                        add('cloudstack/databases.sql', file, sql.stat().st_size)
+                    sql.unlink()
+                    for name in ('management', 'agent'):
+                        add_tree(f'cloudstack/etc/{name}', CLOUDSTACK / name)
             out.flush()
             with suppress(PermissionError):  # for example a USB stick without file owners; reported by `private`
                 os.fchown(out.fileno(), uid, gid)
             os.fsync(out.fileno())
+        check_archive(ready, copy)
         ready.rename(target)
     return {'path': str(target), 'bytes': target.stat().st_size, 'private': not target.stat().st_mode & 0o077}
 
@@ -248,15 +336,15 @@ def archive_entries(tar, free):
     members, seen = tar.getmembers(), set()
     for member in members:
         parts = PurePosixPath(member.name).parts
-        inside = (len(parts) >= 2 and parts[0] == 'files' and parts[1] in FILES and '..' not in parts
-                  and str(PurePosixPath(member.name)) == member.name)
+        inside = (len(parts) >= 2 and (parts[0] == 'files' and parts[1] in FILES or parts[0] == 'cloudstack')
+                  and '..' not in parts and str(PurePosixPath(member.name)) == member.name)
         regular = member.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not member.issparse()
         if not (regular and (inside or member.name in (*SMALL, DATABASE)) or inside and member.isdir()):
             raise Problem(f'Refused: the archive has an unexpected entry {member.name!r}.')
         if member.name in seen or member.name in SMALL and member.size > MIB:
             raise Problem(f'Refused: the archive entry {member.name!r} is repeated or too large.')
         seen.add(member.name)
-    if sum(member.size for member in members) > free - GIB:
+    if sum(member.size for member in members if not member.name.startswith('cloudstack/')) > free - GIB:
         raise Problem('Not enough free disk space to unpack the archive.')
     for member in members:
         yield member.name, member.mode, member.uid, member.gid, None if member.isdir() else tar.extractfile(member)
@@ -275,6 +363,8 @@ def unpack(source, stage):
 
     def write(entries):
         for name, mode, uid, gid, file in entries:
+            if name.startswith('cloudstack/'):  # for a restore by hand, see docs/BACKUP.md
+                continue
             path = stage / name
             path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
             if file:
@@ -358,6 +448,7 @@ def stage(source, root, data, latest):
                 raise Problem('Refused: the TLS certificate and key in the backup do not match.') from exc
         return {'stage': str(folder), 'schema': schema, 'created': details.get('created'),
                 'version': details.get('version'), 'key_checked': bool(opened),
+                'cloudstack': bool(details.get('cloudstack')),
                 'missing': [name for name in ('env', *SECRETS) if not (folder / name).exists()],
                 'files': [name for name in FILES if (folder / 'files' / name).exists()]}
     except BaseException:
@@ -413,7 +504,199 @@ def swap(folder, root, data, image=None, only_database=False):
     return {'aside': str(aside), 'skipped': skipped}
 
 
-ROOT_STEPS = {step.__name__: step for step in (inspect, archive, stage, discard, swap)}
+def read_schedule():
+    try:
+        return json.loads(SCHEDULE.read_text())
+    except FileNotFoundError:
+        return None
+
+
+def save_schedule(state):
+    write_file(SCHEDULE, json.dumps(state, indent=1).encode(), 0o600, 0, 0)
+
+
+def next_runs(calendar, after, count):
+    """Times of the next runs of a systemd calendar expression, which systemd reads in the host's local time."""
+    output = run('env', 'LC_ALL=C', 'systemd-analyze', 'calendar', f'--iterations={count}', f'--base-time=@{int(after)}',
+                 '--', calendar, check=False)
+    if output is None:
+        raise Problem(f'systemd does not understand {calendar!r}. Use a time such as 01:00, or a calendar expression '
+                      'such as "*-*-* 00/6:00:00"; `systemd-analyze calendar` explains them.')
+    # "Original form" and "Normalized form" may have a date of their own. The labels of the runs differ between systemd
+    # versions, and the "(in UTC)" lines are left out on a host whose local time is UTC.
+    lines = [line for line in output.splitlines() if 'form:' not in line]
+    lines = [line for line in lines if '(in UTC):' in line] or lines
+    found = re.findall(r': \w+ (\d{4}-\d\d-\d\d [\d:.]+) ', '\n'.join(lines))
+    return [datetime.fromisoformat(f'{moment}+00:00').timestamp() for moment in found]
+
+
+def overdue_after(calendar, good):
+    """Two runs in a row without a good backup, and an hour for the second to finish; at least six hours."""
+    return max([good + 6 * HOUR, *(moment + HOUR for moment in next_runs(calendar, good, 2))])
+
+
+def owned(path, kind):
+    """Not through links, and only what root alone can change."""
+    status = path.lstat()
+    return kind(status.st_mode) and status.st_uid == os.geteuid() and not status.st_mode & 0o022
+
+
+def check_folder(folder, marker):
+    """An unmounted drive leaves an empty folder, or another one: neither has this schedule's marker."""
+    try:
+        good = owned(folder, stat.S_ISDIR) and (folder / MARKER).read_text() == marker
+    except OSError:
+        good = False
+    if not good:
+        raise Problem(f'{folder} is not the folder this schedule was set up with, or no longer belongs to root alone. '
+                      'Is its drive mounted? After replacing the drive, run `dirigentenstab schedule TIME --to FOLDER`.')
+
+
+def mark_folder(folder):
+    """Leave a random marker, by which check_folder() recognises the folder, and return it."""
+    if not folder.is_dir():
+        raise Problem(f'{folder} does not exist. Mount its drive first if it is on one; then create it with '
+                      f'`sudo install -d -m 700 {folder}`.')
+    if not owned(folder, stat.S_ISDIR):
+        raise Problem(f'{folder} must be a folder, not a link, that belongs to root and that nobody else can write to. '
+                      f'Create one of its own: `sudo install -d -m 700 {folder / "dirigentenstab"}`.')
+    marker, path = secrets.token_hex(16), folder / MARKER
+    write_file(path, marker.encode(), 0o600, 0, 0)
+    if path.stat().st_mode & 0o077 or path.stat().st_uid != os.geteuid():
+        path.unlink()
+        raise Problem(f'The file system of {folder} cannot keep files private to root. Mount it so that only root has '
+                      'access (for example with umask=077), or choose another one.')
+    return marker
+
+
+def install_schedule(root, **changes):
+    """Install or change the schedule; without changes, only bring the installed copy and units up to date."""
+    old = read_schedule() or {}
+    state = {'keep': 7, **old, 'root': root, **changes}
+    if 'target' not in state:
+        raise Problem('Name the folder for the archives: --to FOLDER')
+    folder, program = Path(state['target']), LIBEXEC / f'{BACKUP_UNIT}.py'
+    if 'target' in changes:
+        state['marker'] = mark_folder(folder)
+        if old and old['target'] != state['target']:
+            with suppress(OSError):
+                Path(old['target'], MARKER).unlink()
+    elif changes:
+        check_folder(folder, state['marker'])
+    if any(state[name] != old.get(name) for name in ('calendar', 'target')):  # not to be blamed for missed runs
+        state['overdue'] = overdue_after(state['calendar'], time.time())
+    for parent, mode in ((SCHEDULE.parent, 0o700), (LIBEXEC, 0o755)):
+        parent.mkdir(mode=mode, parents=True, exist_ok=True)
+    write_file(program, Path(root, 'dirigentenstab/maintenance.py').read_bytes(), 0o644, 0, 0)
+    write_file(UNITS / f'{BACKUP_UNIT}.service', SERVICE.format(target=folder, program=program).encode(), 0o644, 0, 0)
+    write_file(UNITS / f'{BACKUP_UNIT}.timer', TIMER.format(calendar=state['calendar']).encode(), 0o644, 0, 0)
+    save_schedule(state)
+    run('systemctl', 'daemon-reload', sudo=True)
+    run('systemctl', 'enable', '--quiet', f'{BACKUP_UNIT}.timer', sudo=True)
+    run('systemctl', 'restart', f'{BACKUP_UNIT}.timer', sudo=True)
+
+
+def remove_schedule():
+    """Returns the folder with the archives, which stay."""
+    state = read_schedule() or {}
+    run('systemctl', 'disable', '--quiet', '--now', f'{BACKUP_UNIT}.timer', sudo=True)
+    if state:
+        with suppress(OSError):
+            Path(state['target'], MARKER).unlink()
+    for path in (UNITS / f'{BACKUP_UNIT}.timer', UNITS / f'{BACKUP_UNIT}.service', SCHEDULE,
+                 LIBEXEC / f'{BACKUP_UNIT}.py'):  # the copy last: it is what counts as installed
+        path.unlink(missing_ok=True)
+    run('systemctl', 'daemon-reload', sudo=True)
+    return state.get('target')
+
+
+def archives(folder):
+    """This schedule's own archives, oldest first: exact name, regular file, written by root."""
+    return sorted(path for path in folder.iterdir() if SCHEDULED.fullmatch(path.name) and owned(path, stat.S_ISREG))
+
+
+def sizes(facts, databases):
+    """(one archive, everything a run needs): the databases are first copied beside the archive."""
+    copies = (facts['bytes'] or 0) + sum((databases or {}).values())
+    return copies + sum(facts['files'].values()), 2 * copies + sum(facts['files'].values())
+
+
+def schedule_facts(root, data):
+    """The schedule with what it needs and whether it can work now, or None."""
+    state = read_schedule()
+    if not state:
+        return None
+    folder, facts = Path(state['target']), {**state, 'problem': None, 'mount': None, 'databases': None}
+    try:
+        facts['databases'] = cloudstack_databases()
+        check_folder(folder, state['marker'])
+        facts['mount'] = next(str(path) for path in (folder, *folder.parents) if path.is_mount())
+        facts['same_drive'] = bool(data) and folder.stat().st_dev == Path(data).stat().st_dev
+        facts['free'], facts['count'] = shutil.disk_usage(folder).free, len(archives(folder))
+    except (Problem, OSError) as exc:
+        facts['problem'] = str(exc)
+    facts['one'], facts['run'] = sizes(inspect(root, data), facts['databases'])
+    if state.get('last'):
+        facts['one'] = state['last']['bytes']
+    return facts
+
+
+def scheduled():
+    """The timer's run, as root from the installed copy; the exit code tells systemd whether it succeeded."""
+    try:
+        state = read_schedule()
+        if not state:
+            raise Problem('There is no schedule.')
+        lock(state['root'], wait=HOUR)  # the next run may be a week away
+        state = read_schedule()  # it may have been changed until then
+        if not state:
+            say('The schedule was removed.')
+            return 0
+        # After a run longer than the interval, systemd at once makes up for the one that was due meanwhile.
+        if 'TRIGGER_UNIT' in os.environ and state.get('ended'):
+            due = next_runs(state['calendar'], state['ended'], 1)
+            if due and time.time() < due[0]:
+                say('Skipped: this run was due while the previous one was still working.')
+                return 0
+    except (Problem, OSError, ValueError) as exc:
+        # Only in the journal: without the lock, saving could undo a change of the schedule made at the same time.
+        say(f'FAILED: {exc}')
+        return 1
+    folder, started = Path(state['target']), time.time()
+    try:
+        check_folder(folder, state['marker'])
+        for left in folder.glob(f'{SCRATCH}*'):  # by a run that was killed; the lock says none is active
+            if owned(left, stat.S_ISDIR):
+                shutil.rmtree(left)
+        data = volume()
+        if not data:
+            raise Problem(f'The Docker volume {VOLUME} does not exist or Docker does not answer.')
+        databases = cloudstack_databases()
+        needed = sizes(inspect(state['root'], data), databases)[1] + GIB
+        if (free := shutil.disk_usage(folder).free) < needed:
+            raise Problem(f'Not enough free disk space in {folder}: {size(free)} free, {size(needed)} needed.')
+        version = released(env_values(Path(state['root'], '.env').read_text()).get('IMAGE'))
+        made = archive(state['root'], data, folder / f'dirigentenstab-scheduled-{stamp()}.tar', version, True, 0, 0,
+                       databases)
+        say(f"Backup written: {made['path']} ({size(made['bytes'])})")
+        if databases is None:
+            say('CloudStack: its databases are not on this host, so they are not in the archive.')
+        state.update(last={'at': started, 'path': made['path'], 'bytes': made['bytes']}, error=None,
+                     overdue=overdue_after(state['calendar'], started))
+        older = [path for path in archives(folder) if str(path) != made['path']]
+        for path in older[:max(0, len(older) + 1 - state['keep'])]:
+            path.unlink()
+            say(f'Deleted, beyond the {state["keep"]} to keep: {path.name}')
+    except (Problem, OSError, ValueError, sqlite3.Error, tarfile.TarError) as exc:
+        state['error'] = {'at': started, 'text': str(exc) or type(exc).__name__}
+        say(f"FAILED: {state['error']['text']}")
+    state['ended'] = time.time()
+    save_schedule(state)
+    return int(bool(state['error']))
+
+
+ROOT_STEPS = {step.__name__: step for step in (inspect, archive, stage, discard, swap, install_schedule,
+                                               remove_schedule, schedule_facts)}
 
 
 def root_step(action, arguments):
@@ -425,9 +708,12 @@ def root_step(action, arguments):
 
 def root_main():
     action, arguments = sys.argv[1:]
-    for number in SIGNALS:  # swap() takes moments and must not stop halfway; the others clean up after themselves
-        signal.signal(number, signal.SIG_IGN if action == 'swap' else signal.default_int_handler)
+    for number in SIGNALS:  # these take moments and must not stop halfway; the others clean up after themselves
+        moments = action in ('swap', 'install_schedule', 'remove_schedule')
+        signal.signal(number, signal.SIG_IGN if moments else signal.default_int_handler)
     try:
+        if action == 'scheduled':
+            return scheduled()
         print(root_step(action, arguments))
     except KeyboardInterrupt:
         return 130
@@ -463,10 +749,10 @@ def run(*args, sudo=False, source=None, check=True, show=False):
     return (result.stdout or '').strip()
 
 
-def as_root(step, check=True, **arguments):
+def as_root(step, check=True, code=None, **arguments):
     # -B: root must not leave bytecode in the checkout's virtual environment.
-    output = run(sys.executable, '-I', '-B', '-', step.__name__, json.dumps(arguments), sudo=True, source=SOURCE,
-                 check=check)
+    output = run(sys.executable, '-I', '-B', '-', step.__name__, json.dumps(arguments), sudo=True,
+                 source=code or SOURCE, check=check)
     if output is None:
         return None
     answer = json.loads(output)
@@ -582,20 +868,23 @@ def recovery(journal):
                 f"restore {shlex.quote(journal['source'])}` again. Whatever it already replaced is kept in the "
                 f"replaced-* folders in {journal['holding']}.")
     if journal['phase'] == 'helpers':
-        return (f"The app runs {journal['version']}; only the host tools (virtual environment, GPU helper, watchdog) "
-                'are unfinished. Fix the cause and run `dirigentenstab update` again.')
+        return (f"The app runs {journal['version']}; only the host tools (virtual environment, GPU helper, watchdog, "
+                'scheduled backup) are unfinished. Fix the cause and run `dirigentenstab update` again.')
     backup = f" Backup made before the update: {journal['archive']}" if journal.get('archive') else ''
     return (f"The update to {journal['version']} is unfinished and the app may be stopped. Run `dirigentenstab update` "
             f"again: it finishes the update or returns to {journal['from_image']}.{backup}")
 
 
-def lock():
+def lock(root=None, wait=0):
     """Held on the checkout directory until this process ends, so nothing is left behind to clean up."""
-    handle = os.open(ROOT, os.O_RDONLY)
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise Problem('Another update, backup or restore is running.') from None
+    handle, deadline = os.open(root or ROOT, os.O_RDONLY), time.monotonic() + wait
+    while True:
+        try:
+            return fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise Problem('Another update, backup or restore is running.') from None
+        time.sleep(5)
 
 
 def require_owner():
@@ -634,6 +923,14 @@ def watchdog_outdated():
                    for kind in ('service', 'timer')))
 
 
+def schedule_installed():
+    return (LIBEXEC / f'{BACKUP_UNIT}.py').exists()
+
+
+def schedule_outdated():
+    return differs(LIBEXEC / f'{BACKUP_UNIT}.py', ROOT / 'dirigentenstab/maintenance.py')
+
+
 def refresh_host_tools(journal):
     """Match the virtual environment and the installed root helpers to the checkout, in either direction.
 
@@ -661,6 +958,14 @@ def refresh_host_tools(journal):
         say('Updating the platform watchdog ...')
         run('env', 'PYTHONDONTWRITEBYTECODE=1', 'python3', ROOT / 'scripts/install_platform_watchdog.py',
             sudo=True, show=True)
+    if schedule_installed() and schedule_outdated():
+        # The checkout's own version of the step: it knows what belongs to that release.
+        code = (ROOT / 'dirigentenstab/maintenance.py').read_text()
+        if f'def {install_schedule.__name__}(' in code:
+            say('Updating the scheduled backup ...')
+            as_root(install_schedule, code=code, root=str(ROOT))
+        else:
+            say('This release has no scheduled backup. The installed one stays as it is and goes on.')
 
 
 def stop_writers():
@@ -827,6 +1132,78 @@ def backup(options):
         say('WARNING: this file system cannot restrict access, so other users may read the archive.')
 
 
+def moment(seconds):
+    return time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(seconds))
+
+
+def span(seconds):
+    return f'{seconds / 86400:.1f} days' if seconds >= 2 * 86400 else f'{seconds / HOUR:.0f} hours'
+
+
+def schedule(options):
+    if options.time == 'off':
+        require_owner()
+        if not schedule_installed():
+            say('There is no schedule.')
+            return
+        say(f'The schedule was removed. Its archives stay in {as_root(remove_schedule)}.')
+        return
+    if options.time:
+        require_owner()
+        if len(next_runs(options.time, time.time(), 2)) < 2:
+            raise Problem(f'{options.time!r} does not repeat.')
+        changes = {'calendar': options.time}
+        if options.to:
+            changes['target'] = os.path.normpath(Path(options.to).absolute())
+            if re.search(r'[\s%"\'\\]', changes['target']):
+                raise Problem('Choose a folder without spaces, quotes, % or \\ in its path.')
+        if options.keep is not None:
+            if options.keep < 1:
+                raise Problem('Keep at least 1 archive.')
+            changes['keep'] = options.keep
+        as_root(install_schedule, root=str(ROOT), **changes)
+    elif options.to or options.keep is not None:
+        raise Problem('Give the time as well, for example `dirigentenstab schedule 01:00 --keep 7`.')
+    facts = as_root(schedule_facts, root=str(ROOT), data=volume())
+    if not facts:
+        say('There is no schedule. Example: dirigentenstab schedule 01:00 --to /mnt/backup --keep 7')
+        return
+    show_schedule(facts)
+    if options.time:
+        say(f'To make a backup now: sudo systemctl start {BACKUP_UNIT}.service\n'
+            'WARNING: the archives contain the master key. Whoever has one can read every stored credential and '
+            'conversation. Encrypt them before they leave this host.')
+
+
+def show_schedule(facts):
+    keep, runs = facts['keep'], next_runs(facts['calendar'], time.time(), facts['keep'] + 1)
+    say(f"Time: {facts['calendar']} (local time of this host), next run {moment(runs[0]) if runs else 'never'}")
+    if not active(f'{BACKUP_UNIT}.timer'):
+        say(f'WARNING: {BACKUP_UNIT}.timer is not active, so nothing runs.')
+    if facts['problem']:
+        say(f"Folder: {facts['target']}\nWARNING: {facts['problem']}")
+    else:
+        say(f"Folder: {facts['target']} on the drive mounted at {facts['mount']}, {size(facts['free'])} free, "
+            f"{facts['count']} archives")
+        if facts['same_drive']:
+            say("WARNING: this is the drive with the app's data. If it fails, the archives are lost too, unless they "
+                'are uploaded or copied elsewhere.')
+    if runs:
+        say(f"Keep: {keep}, which reaches back about {span(runs[-1] - runs[0])}. One archive takes about "
+            f"{size(facts['one'])}; plan {size(keep * facts['one'] + facts['run'] + GIB)}, including room to write the "
+            'next one.')
+    say("CloudStack: its databases and settings are included" if facts['databases'] else
+        'CloudStack: its databases are not on this host, so back them up where they are')
+    last, error = facts.get('last'), facts.get('error')
+    say(f"Last good backup: {moment(last['at'])}, {last['path']}" if last else 'Last good backup: none yet')
+    if error:
+        say(f"WARNING: the run of {moment(error['at'])} failed: {error['text']}")
+    if time.time() > facts['overdue']:
+        say('WARNING: the backup is overdue.')
+    if not watchdog_installed():
+        say('The platform watchdog is not installed, so the app cannot show an overdue backup; `doctor` does.')
+
+
 def confirm(question):
     signal.signal(signal.SIGINT, signal.default_int_handler)  # Ctrl+C must end the prompt itself
     try:
@@ -855,6 +1232,8 @@ def restore(options):
         f"{found['schema']} (installed release: {latest}). Extra files: {', '.join(found['files']) or 'none'}.")
     if found['missing']:
         say(f"Not in the backup, the current ones stay: {', '.join(found['missing'])}")
+    if found['cloudstack']:
+        say("The backup also has CloudStack's databases and settings. They are not restored here; see docs/BACKUP.md.")
     if not found['key_checked']:
         say('WARNING: the database holds nothing encrypted yet, so the master key could not be checked.')
     if as_root(inspect, root=str(ROOT), data=data)['gpu_pending'] != 0:
@@ -971,6 +1350,14 @@ def doctor(options):
         elif not status.get('healthy'):
             yield 'warn', 'reports: ' + '; '.join(status.get('issues') or ['platform unhealthy'])
 
+    def timer():
+        if not schedule_installed():
+            yield 'ok', 'none set up; see `dirigentenstab schedule` and docs/BACKUP.md'
+            return
+        yield ('ok', 'timer active') if active(f'{BACKUP_UNIT}.timer') else ('fail', 'its timer is not active')
+        if schedule_outdated():
+            yield 'warn', 'not the version of this checkout: run `dirigentenstab schedule TIME` again'
+
     if journal := read_journal():
         report('warn', recovery(journal))
     check('Release', release)
@@ -981,6 +1368,7 @@ def doctor(options):
         check('CloudStack', cloudstack)
     check('GPU helper', gpu)
     check('Platform watchdog', watchdog)
+    check('Scheduled backup', timer)
 
     data = None if options.no_sudo else volume()
     facts = None if options.no_sudo else as_root(inspect, check=False, root=str(ROOT), data=data, full=True)
@@ -999,11 +1387,18 @@ def doctor(options):
 
     def backups():
         if not facts['backups']:
-            yield 'warn', f'none in {BACKUPS}'
+            yield 'ok' if (facts['schedule'] or {}).get('last') else 'warn', f'none in {BACKUPS}'
             return
         age = (time.time() - max(changed for changed, _ in facts['backups'])) / 86400
         yield 'ok', (f"{len(facts['backups'])} in {BACKUPS}, {size(sum(count for _, count in facts['backups']))}, "
                      f'newest {age:.0f} days old')
+
+    def last_run():
+        state = facts['schedule']
+        last = f"last good one {moment(state['last']['at'])}" if state.get('last') else 'none yet'
+        yield ('fail', f'overdue, {last}') if time.time() > state['overdue'] else ('ok', last)
+        if state.get('error'):
+            yield 'warn', f"the run of {moment(state['error']['at'])} failed: {state['error']['text']}"
 
     if not data:
         report('fail', f'Docker does not answer or the volume {VOLUME} is missing')
@@ -1016,6 +1411,8 @@ def doctor(options):
         report('warn', 'Certificate file: missing or unreadable')
     check('Disk space, backups', lambda: space(facts['backups_free']))
     check('Backups', backups)
+    if schedule_installed():
+        check('Scheduled backup', last_run)
     return int(bool(failed))
 
 
@@ -1037,6 +1434,11 @@ def main():
     command = commands.add_parser('backup', help='write database, .env, master key, TLS and agent files to one file')
     command.add_argument('target', nargs='?', help=f'file or existing folder (default: {BACKUPS})')
     command.add_argument('--no-files', action='store_true', help=f'leave out {" and ".join(FILES)}')
+    command = commands.add_parser('schedule', help='back up regularly into a folder; without a time, show the schedule')
+    command.add_argument('time', nargs='?', help='daily time such as 01:00, a systemd calendar expression in quotes such '
+                         'as "*-*-* 00/6:00:00", or `off`; in the local time of this host')
+    command.add_argument('--to', metavar='FOLDER', help='existing folder that belongs to root')
+    command.add_argument('--keep', type=int, metavar='N', help='number of archives (default: 7)')
     command = commands.add_parser('restore', help='check a backup completely, then replace the current state with it')
     command.add_argument('archive', help='a backup, or a replaced-* folder kept by an earlier update or restore')
     command.add_argument('--yes', action='store_true', help='do not ask for confirmation')
@@ -1048,12 +1450,14 @@ def main():
     interrupted.clear()
     catch_signals()
     try:
-        if options.command != 'doctor':
+        if options.command != 'doctor' and vars(options).get('time', True):  # both only look
             lock()
-        return {'update': update, 'backup': backup, 'restore': restore, 'doctor': doctor}[options.command](options)
+        return {'update': update, 'backup': backup, 'schedule': schedule, 'restore': restore,
+                'doctor': doctor}[options.command](options)
     except Interrupted:
         changed = options.command in ('update', 'restore')
-        say('\nInterrupted. ' + (recovery(read_journal()) if changed else 'Nothing was changed.'))
+        say('\nInterrupted. ' + (recovery(read_journal()) if changed else '`dirigentenstab schedule` shows what is set.'
+                                 if options.command == 'schedule' else 'Nothing was changed.'))
         return 130
     except (Problem, OSError) as exc:
         say(f'\nFAILED: {exc}')
