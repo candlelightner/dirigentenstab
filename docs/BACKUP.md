@@ -41,7 +41,7 @@ A network share that maps root to another user is refused, because the folder wo
 .venv/bin/dirigentenstab schedule hourly --keep 48
 ```
 
-A run missed while the server was off is made up after it starts. Runs never overlap: one that becomes due while the previous one is still working is left out. If an `update`, `backup` or `restore` is running, a run waits for up to an hour; after that it fails, which only `journalctl -u dirigentenstab-backup` shows, until the backup is overdue.
+A run can start up to a minute after its time. One that was missed while the server was off is made up after it starts. Runs never overlap: one that becomes due while the previous one is still working is left out. If an `update`, `backup` or `restore` is running, a run waits for up to an hour; after that it fails, which only `journalctl -u dirigentenstab-backup` shows, until the backup is overdue.
 
 **Keep.** `--keep` is a number of archives, not days. Seven daily archives reach back a week, but seven archives every six hours less than two days. The command shows how far your choice reaches and how much space to plan: about `keep` times the size of one archive, plus one more archive and a second copy of the databases while a run is working.
 
@@ -56,6 +56,8 @@ A run missed while the server was off is made up after it starts. Runs never ove
 **The archive contains the master key and CloudStack's keys: whoever has it can read every stored credential and conversation.** Never upload it unencrypted.
 
 The run is a systemd service started by root. It executes a root-owned copy of the program in `/usr/local/libexec`, not the checkout; `dirigentenstab update` keeps that copy current.
+
+Tested on 2026-12-23 in a virtual machine with Ubuntu 24.04 (systemd 255) and without a local CloudStack: runs started by the timer and by hand, deleting beyond `--keep`, a drive that was not mounted (with and without an entry in `/etc/fstab`), a run that waited longer than the interval, and `schedule off`.
 
 ## 2. The disks of the VMs
 
@@ -212,6 +214,7 @@ What was tested, with release 0.1.45:
 | Unpacking the archive, importing `databases.sql` into an empty MySQL 8.4 | yes, with CloudStack's own table definitions but not with a CloudStack running on it |
 | Decrypting the database password and setting it in MySQL | yes, with test values |
 | `restore` of the app from an archive with a CloudStack part | yes |
+| `restore` of the app from an archive that the timer had written, without a CloudStack part, on the same host | yes, in a virtual machine: a conversation written after the backup was gone, the older one was there, and the app was healthy after 12 seconds |
 | Starting CloudStack with the imported databases and settings on a new server | **no** |
 | Restoring VM disks on a new server | **no** |
 

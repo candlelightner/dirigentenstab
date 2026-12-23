@@ -869,6 +869,7 @@ guest licensing service, or development-workload orchestration to V1.
 - Setup checks `.env`, names, port, networks, Docker, resources and, for an existing
   CloudStack, its API and key before it changes anything. It reports every problem
   at once and exits nonzero. The port of the already running app is not a problem.
+  It also refuses a checkout whose migrations are newer than its published image.
 - The operator maintains an installation from its checkout on the host with
   `dirigentenstab update`, `backup`, `schedule`, `restore`, `doctor` and `uninstall`;
   without a command `dirigentenstab` runs the application. `update` installs a published release and
