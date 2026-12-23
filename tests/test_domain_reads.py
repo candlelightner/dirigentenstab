@@ -66,6 +66,8 @@ def env(tmp_path, monkeypatch):
             return await self.raw(command, params)
 
     monkeypatch.setattr(service_module, 'Cloud', Cloud)
+    # A shared answer must not expire just because the machine is slow; the expiry test moves the clock past this.
+    monkeypatch.setattr(service_module, 'DOMAIN_READ_SECONDS', 3600)
     monkeypatch.setattr(runtime, 'RETRY_WINDOW', 0)
     e.service = Service(store, SimpleNamespace(max_output=65536, workspace=str(tmp_path / 'w'), ssh_networks='10.0.0.0/8',
                                                guest_assets=str(tmp_path / 'none')))
@@ -153,7 +155,7 @@ async def test_errors_are_never_remembered_and_answers_expire(env, monkeypatch):
     env.domains.pop('leaf')
     assert set(await env.service.domain_tree(cloud)) == {'leaf'}
     real = time.monotonic
-    monkeypatch.setattr(service_module.time, 'monotonic', lambda: real() + 5)
+    monkeypatch.setattr(service_module.time, 'monotonic', lambda: real() + service_module.DOMAIN_READ_SECONDS)
     assert await env.service.domain_tree(cloud) == {}
 
 
