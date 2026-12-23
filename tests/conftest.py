@@ -36,6 +36,11 @@ def cloudstack():
         def log_message(self, *args):
             pass
 
+        def do_GET(self):  # an unsigned probe, as doctor and setup send it
+            self.send_response(401)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get('Content-Length', 0))).decode()
             values = dict(parse_qsl(body, keep_blank_values=True))

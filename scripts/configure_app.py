@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Run with the project's Python environment; credentials are read only from private files."""
-import argparse
 import asyncio
 import datetime
 import ipaddress
@@ -8,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import re
-import socket
 import subprocess
 import sys
 import tomllib
@@ -25,7 +23,7 @@ from dirigentenstab.limits import GLOBAL_ADMIN_AGENT
 from dirigentenstab.service import Service
 from dirigentenstab.settings import Settings
 from dirigentenstab.store import Store
-from network_config import load_network
+from native_setup import credentials_path
 
 ROOT = Path(__file__).resolve().parent.parent
 RELEASE_IMAGE = 'ghcr.io/candlelightner/dirigentenstab:'
@@ -86,7 +84,8 @@ def renew_certificate(cert_path, tls_path, *, owner=10001):
     print(f'TLS certificate valid until {cert.not_valid_after_utc:%Y-%m-%d}.')
 
 
-def configure(args):
+def configure():
+    """The last part of setup.sh, which has already checked .env, the port, the networks and CloudStack."""
     env_path = ROOT / '.env'
     if not env_path.exists():
         raise SystemExit('Copy .env.example to .env and configure the private endpoint and HTTPS origin first.')
@@ -94,26 +93,6 @@ def configure(args):
     values = dotenv_values(env_path)
     origin, api = values['PUBLIC_ORIGIN'], values['CLOUDSTACK_URL']
     settings = Settings(api, origin, instance_name=values.get('INSTANCE_NAME') or '')
-    if urlsplit(origin).scheme != 'https':
-        raise SystemExit('PUBLIC_ORIGIN must use HTTPS. See docs/INSTALLATION.md.')
-    network = load_network(env_path)
-    for net in json.loads(subprocess.check_output(['ip', '-json', 'route'])):
-        if (net.get('dst') != 'default' and net.get('dst')
-                and ipaddress.ip_network(net['dst']).overlaps(ipaddress.ip_network(network['APP_NETWORK']))
-                and not net.get('dev', '').startswith('br-')):
-            raise SystemExit('Application Docker subnet conflicts with an existing route.')
-    port = int(values.get('BIND_PORT', 3000))
-    try:
-        with socket.socket() as listener:
-            listener.bind((values.get('BIND_ADDRESS', '127.0.0.1'), port))
-    except OSError:
-        containers = json.loads(subprocess.check_output(['docker', 'ps', '--filter',
-                                 'label=com.docker.compose.project=dirigentenstab', '--filter',
-                                 'label=com.docker.compose.service=app', '--format', '{{json .}}']).decode()
-                                .strip() or '{}')
-        owned = bool(containers and f':{port}->8088/tcp' in containers.get('Ports', ''))
-        if not args.resume or not owned:
-            raise SystemExit(f'Application port {port} is occupied. Set BIND_PORT and PUBLIC_ORIGIN to a free port.') from None
     secret_dir = ROOT / 'secrets'
     secret_dir.mkdir(mode=0o700, exist_ok=True)
     master = Path(values.get('MASTER_KEY_PATH', './secrets/master_key'))
@@ -147,10 +126,7 @@ def configure(args):
     match_image(env_path)
     service = Service(store, settings)
     if not store.one('SELECT id FROM agents WHERE id=?', (GLOBAL_ADMIN_AGENT,)):
-        credentials_file = args.credentials_file or values.get('CLOUDSTACK_BOOTSTRAP_CREDENTIALS_FILE')
-        if not credentials_file:
-            raise SystemExit('Provide a root-private CloudStack administrator API credential JSON file.')
-        path = Path(credentials_file)
+        path = credentials_path(values)
         if path.stat().st_mode & 0o077:
             raise SystemExit('Bootstrap credentials file must be private (chmod 600).')
         credentials = json.loads(path.read_text())
@@ -164,14 +140,10 @@ def configure(args):
     for path in [data, *data.iterdir()]:
         os.chown(path, 10001, 10001)
     print(f'Application configured. Keep {master} backed up separately from the database.')
-    print(f'Run docker compose up -d. Browser origin: {origin}')
+    print(f'Start the app with `docker compose up -d`, then open {origin} and sign in as a CloudStack administrator.')
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--credentials-file')
-    parser.add_argument('--resume', action='store_true')
-    options = parser.parse_args()
     if os.geteuid() != 0:
         sys.exit('Run application setup as root to prepare private Docker secrets and volume ownership.')
-    configure(options)
+    configure()
