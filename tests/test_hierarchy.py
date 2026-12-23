@@ -66,7 +66,8 @@ def test_malformed_or_inconsistent_parent_metadata_fails_closed(parent):
 
 
 @pytest.mark.parametrize('name', [None, 7, '', '.', '..', '../ROOT', 'child/name', 'child\n',
-                                 'child\0', '😀', '\ud800', 'a' * 256])
+                                 pytest.param('child\0', id='null-byte'), '😀',
+                                 pytest.param('\ud800', id='lone-surrogate'), pytest.param('a' * 256, id='256-characters')])
 def test_invalid_or_unstorable_generated_name_fails_closed(name):
     with pytest.raises(ValueError):
         validate_child(domain('ROOT', 0), name)
