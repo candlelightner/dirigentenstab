@@ -459,11 +459,12 @@ def setup_sidebar(ctx):
                         await ctx.show_agent(child['id'])
                 ui.button('Close', on_click=domain_dialog.close).props('flat')
 
-            def restore_selection():
-                if ctx.tree.props.get('selected') == 'domain:' + identifier:
-                    ctx.tree.props['selected'] = 'agent:' + state['agent'] if state.get('agent') and not state.get('current_vm') else None
-                    ctx.tree.update()
-            domain_dialog.on('hide', lambda: (restore_selection(), not domain_dialog.is_deleted and domain_dialog.delete()))
+            domain_dialog.on('hide', lambda: not domain_dialog.is_deleted and domain_dialog.delete())
+            # Give the highlight back at once: Quasar unselects a selected node, so while a domain kept it until the page
+            # heard of the closed dialog, a click on the same domain was lost.
+            if ctx.tree.props.get('selected') == value:
+                ctx.tree.props['selected'] = 'agent:' + state['agent'] if state.get('agent') and not state.get('current_vm') else None
+                ctx.tree.update()
             ctx.close_drawer()
             domain_dialog.open()
         elif kind == 'vm':
