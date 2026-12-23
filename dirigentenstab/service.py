@@ -24,11 +24,11 @@ from .diagnostics import OperationError
 from .hierarchy import validate_child
 from . import shell_image
 from .shell_tunnel import SHELL_TUNNEL_PORT, ShellTunnel
-from .limits import (APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, RUN_SLOTS, check_host_memory, check_vm_policy, gpu_count,
-                     run_slots)
+from .limits import (APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, RUN_SLOTS, VM_POLICY_COMMANDS, check_host_memory, check_vm_policy,
+                     gpu_count, run_slots)
 from .auth import NATIVE_POLL_SECONDS
-from .gpu import (FLAGS, GPU_COMMANDS, GPU_CONTEXT, effective_policy, helper_call, overview, policy_gain,
-                  validate_policy)
+from .gpu import (FLAGS, GPU_COMMANDS, GPU_CONTEXT, effective_policy, helper_call, is_passthrough, overview, policy_gain,
+                  validate_policy, whole_cards)
 from .gpu_control import Controller
 from . import platform_status
 
@@ -558,9 +558,15 @@ class Service:
         """GPUs, slices and unfinished operations for any signed-in administrator, without names they may not see."""
         if identity.get('_agent_id') or identity.get('type') not in {1, 2}:
             raise PermissionError('A CloudStack administrator account is required')
+        async def whole_gpus():  # Whole cards need no helper; only a platform administrator sees their state in CloudStack.
+            if identity['type'] != 1:
+                raise PermissionError('GPU status without the GPU helper requires a platform administrator')
+            devices = (await self.human_call(identity, 'listGpuDevices', {})).get('gpudevice', [])
+            return {'gpus': [], 'cards': whole_cards(devices), 'devices': [], 'pools': [], 'profiles': [], 'operations': []}
         async with asyncio.timeout(GPU_STATUS_SECONDS):
             data, agents, vms = await asyncio.gather(
-                helper_call(self.settings, 'status', session=identity['_session']), self.visible_agents(identity),
+                helper_call(self.settings, 'status', session=identity['_session']) if self.settings.gpu_helper_socket
+                else whole_gpus(), self.visible_agents(identity),
                 self.human_call(identity, 'listVirtualMachines', {'listall': 'true'}))
         return overview(data, {vm['id']: vm.get('name') or vm.get('displayname') for vm in vms.get('virtualmachine', [])},
                         {agent['id']: agent for agent in agents},
@@ -589,7 +595,7 @@ class Service:
             parent = {'name': data['label'](chain[-2]), 'max_allocations': allowed['max_allocations'],
                       'profiles': sorted(data['names'].get(p, p) for p in allowed['profiles'])}
         owners = {pool['uuid'] for pool in data['pools']}
-        # The helper manages one GPU; slices of the host's other GPUs cannot be assigned.
+        # Slices of GPUs that the helper does not manage cannot be assigned.
         other = {s['uuid'] for gpu in data.get('gpus', []) if not gpu['managed'] for s in gpu['slices']}
         return {'profiles': data['names'], 'policy': self._gpu_current(data, chain[-1]), 'parent': parent,
                 'owned': [pool for pool in data['pools'] if pool['domain_id'] == agent['domain_id']],
@@ -820,13 +826,16 @@ class Service:
                     if not vm:
                         raise PermissionError('VM is unavailable to this agent')
                 offering_ids = {value for value in (params.get('serviceofferingid'), (vm or {}).get('serviceofferingid')) if value}
-                gpu = False
+                gpu, whole = False, set()
                 for offering_id in offering_ids:
                     offering = next((o for o in (await cloud.raw('listServiceOfferings', {'id': offering_id})).get(
                         'serviceoffering', []) if o['id'] == offering_id), None)
                     if not offering:
                         raise PermissionError('Compute offering is unavailable to this agent')
-                    gpu |= gpu_count(offering) > 0
+                    if is_passthrough(offering):
+                        whole.add(offering_id)
+                    else:
+                        gpu |= gpu_count(offering) > 0
                 if gpu:
                     if command in {'deployVirtualMachine', 'startVirtualMachine'}:
                         self.preflight()
@@ -836,6 +845,9 @@ class Service:
                     gpu_request = {'agent_id': agent_id, 'command': command, 'params': params,
                                    'session': context.get('session'),
                                    'context': {field: context[field] for field in ('run_id', 'call_id')}}
+                elif whole:  # CloudStack hands over whole GPUs by itself: its normal path, with the policies checked first.
+                    target = params.get('serviceofferingid') or vm['serviceofferingid']
+                    await self._check_passthrough(agent, command, params, target in whole)
                 elif command != 'deployVirtualMachine':
                     raise ValueError('Managed enrollment supports VM deployment, private template creation and GPU lifecycle operations')
             if gpu_request:
@@ -861,6 +873,29 @@ class Service:
         finally:
             if not isinstance(command, str) or not command.startswith(READ_COMMANDS):
                 self.forget_domains()
+
+    async def _check_passthrough(self, agent, command, params, takes_gpu):
+        """Hold a managed operation on a whole-GPU VM to the same quotas and policies as one on a vGPU VM."""
+        if command not in VM_POLICY_COMMANDS:
+            return  # Stopping or destroying a VM takes no GPU.
+        if command == 'startVirtualMachine':
+            self.preflight()
+        if command != 'deployVirtualMachine':  # _deploy_managed checks this itself.
+            await check_vm_policy(self, agent, params, command=command)
+        if not takes_gpu or not self.settings.gpu_helper_socket:
+            return
+        context = GPU_CONTEXT.get() or {}
+        if not all(isinstance(context.get(field), str) and context[field] for field in ('run_id', 'call_id')):
+            raise PermissionError('Managed GPU operations require an authenticated durable agent execution')
+        try:
+            await helper_call(self.settings, 'authorize', agent_id=agent['id'], command=command, params=params,
+                              session=context.get('session'),
+                              context={field: context[field] for field in ('run_id', 'call_id')})
+        except PermissionError as exc:
+            if 'does not reference an actual mediated profile' in str(exc):  # Only a helper of an older release says so here.
+                raise PermissionError('The installed GPU helper is older than the app and cannot check the policy for whole GPUs. '
+                                      'Update the helper, then retry.') from exc
+            raise
 
     def platform_status(self):
         return platform_status.read(getattr(self.settings, 'platform_status', ''))

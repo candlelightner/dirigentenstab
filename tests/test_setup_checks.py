@@ -269,6 +269,19 @@ def test_gpu_control_without_a_vgpu_manager_is_found_first(machine, monkeypatch)
     assert len(found) == 2 and 'vGPU Manager' in found[0] and 'cloudstack-admin.json' in found[1]
 
 
+def test_the_checks_accept_several_gpus_as_the_helper_installer_does(machine, monkeypatch, tmp_path):
+    (tmp_path / 'pci/0000:07:00.0/mdev_supported_types/nvidia-51').mkdir(parents=True)
+    (tmp_path / 'pci/0000:41:00.0').mkdir()  # with a VM as a whole, so without profiles
+    monkeypatch.setattr(install_gpu_helper, 'Path', lambda path: tmp_path / 'pci')
+    machine.state.mkdir(exist_ok=True)
+    (machine.state / 'cloudstack-admin.json').touch()
+    machine.env.update(ENABLE_GPU_CONTROL='true', GPU_PARENT='0000:07:00.0, 0000:41:00.0')
+    assert machine.problems() == []
+    for wrong in ('0000:41:00.0', '0000:07:00.0,0000:99:00.0'):
+        machine.env['GPU_PARENT'] = wrong
+        assert len(machine.problems()) == 1 and 'GPU_PARENT' in machine.problems()[0]
+
+
 def test_a_check_that_breaks_hides_no_other(machine):
     machine.missing = {'ip'}
     machine.env['PUBLIC_ORIGIN'] = 'http://localhost'

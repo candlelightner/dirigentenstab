@@ -709,6 +709,77 @@ async def test_managed_gpu_lifecycle_uses_authenticated_controller_and_native_ca
     assert len(requests) == routed
 
 
+@pytest.mark.parametrize('command', ['deployVirtualMachine', 'startVirtualMachine', 'stopVirtualMachine',
+                                     'changeServiceForVirtualMachine', 'destroyVirtualMachine'])
+@pytest.mark.parametrize('socket', ['', '/gpu'])
+async def test_whole_gpus_take_the_normal_path_after_the_policy_check(store, monkeypatch, command, socket):
+    add_parent(store)
+    service = Service(store, SimpleNamespace(max_output=65536, gpu_helper_socket=socket))
+    done, asked, checked, refusal = [], [], [], []
+    whole = {'gpucount': 1, 'gpucardid': 'card', 'vgpuprofileid': 'profile', 'vgpuprofilename': 'passthrough'}
+    offers = {'whole': whole, 'cpu': {'gpucount': 0}, 'slice': {**whole, 'vgpuprofilename': 'GRID P40-8Q'}}
+
+    class AgentCloud:
+        async def raw(self, name, params):
+            if name == 'listVirtualMachines':
+                return {'virtualmachine': [{'id': 'vm', 'serviceofferingid': 'whole'}]}
+            return {'serviceoffering': [{'id': params['id'], **offers[params['id']]}]}
+
+        async def execute(self, name, params):
+            done.append((name, params))
+            return {'path': 'native'}
+
+    async def client(agent):
+        return AgentCloud()
+
+    async def deploy(agent, client, params):
+        done.append(('deployVirtualMachine', params))
+        return {'path': 'local'}
+
+    async def limits(service, agent, params, *, command):
+        checked.append(command)
+
+    async def helper(settings, action, **request):
+        asked.append((action, request))
+        if refusal:
+            raise PermissionError(refusal[0])
+
+    service.cloud_client, service._deploy_managed = client, deploy
+    monkeypatch.setattr(service_module, 'check_vm_policy', limits)
+    monkeypatch.setattr(service_module, 'helper_call', helper)
+    params = {'serviceofferingid': 'whole'} if command == 'deployVirtualMachine' else {'id': 'vm'}
+    if command == 'changeServiceForVirtualMachine':
+        params['serviceofferingid'] = 'whole'
+    takes = command not in {'stopVirtualMachine', 'destroyVirtualMachine'}
+    if socket and takes:
+        with pytest.raises(PermissionError, match='authenticated durable'):
+            await service.execute('parent', command, params, managed=True)
+    checked.clear()
+    token = GPU_CONTEXT.set({'session': None, 'run_id': 'run', 'call_id': 'call'})
+    try:
+        await service.execute('parent', command, params, managed=True)
+        assert done == [(command, params)]
+        assert checked == ([command] if takes and command != 'deployVirtualMachine' else [])
+        assert asked == ([('authorize', {'agent_id': 'parent', 'command': command, 'params': params, 'session': None,
+                                         'context': {'run_id': 'run', 'call_id': 'call'}})] if socket and takes else [])
+        for reason, text in (('denied by an ancestor domain policy', 'denied by an ancestor'),
+                             ('The offering does not reference an actual mediated profile on this physical GPU', 'older than the app')):
+            refusal[:] = [reason]
+            if socket and takes:
+                with pytest.raises(PermissionError, match=text):
+                    await service.execute('parent', command, params, managed=True)
+                assert len(done) == 1
+        refusal.clear()
+        if command == 'changeServiceForVirtualMachine':
+            asked.clear()
+            await service.execute('parent', command, {**params, 'serviceofferingid': 'cpu'}, managed=True)  # gives the GPU back
+            assert asked == [] and len(done) == 2
+            await service.execute('parent', command, {**params, 'serviceofferingid': 'slice'}, managed=True)
+            assert [action for action, _ in asked] == ['execute'] and len(done) == 2  # vGPU work stays with the controller
+    finally:
+        GPU_CONTEXT.reset(token)
+
+
 @pytest.mark.parametrize('failure', ['transport', 'async-job', 'http-rejection'])
 @pytest.mark.parametrize('guest_admin', [None, 0, 1])
 @pytest.mark.parametrize('groups', [{}, {'securitygroupids': 'explicit-group'},

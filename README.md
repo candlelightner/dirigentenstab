@@ -46,6 +46,7 @@ Select an image to enlarge it.
 ```sh
 git clone https://github.com/candlelightner/dirigentenstab.git
 cd dirigentenstab
+git reset --keep "$(git describe --tags --abbrev=0)"    # the latest release
 # create .env (four lines) and the key file, see docs/INSTALLATION.md
 sudo ./setup.sh --install --existing
 sudo docker compose up -d

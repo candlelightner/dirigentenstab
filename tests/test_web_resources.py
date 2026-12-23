@@ -102,7 +102,7 @@ def test_operation_titles():
     assert title(None) == 'GPU operation 01234567'
 
 
-async def gpu_card(user, overview, kind=1):
+async def gpu_card(user, overview, kind=1, socket='/gpu'):
     """The Resources panel with only the GPU card's service calls."""
     from types import SimpleNamespace
     from nicegui import ui
@@ -123,7 +123,7 @@ async def gpu_card(user, overview, kind=1):
         ctx = SimpleNamespace(state={'agent': 'a1', 'data': {'domains': [{'id': 'd1', 'name': 'Shown'}]}},
                               agents={'a1': {'domain_id': 'd1'}}, identity={'userid': 'u1', 'type': kind}, protect=protect,
                               actor=actor, service=SimpleNamespace(platform_status=lambda: None, gpu_admin=gpu_admin,
-                                                                   gpu_overview=overview, settings=SimpleNamespace(gpu_helper_socket='/gpu')))
+                                                                   gpu_overview=overview, settings=SimpleNamespace(gpu_helper_socket=socket)))
         with ui.column():
             build_resources(ctx)
         ui.timer(.2, lambda: next(iter(el for el in ui.context.client.elements.values()
@@ -201,3 +201,28 @@ async def test_slow_gpu_helper_does_not_delay_the_other_resources():
             await asyncio.sleep(.1)
         assert asked == [1]
         await user.should_see('Domain Shown')
+
+
+async def test_whole_cards_are_shown_without_the_helper_and_nothing_without_a_card():
+    import asyncio
+    from nicegui.testing.user_simulation import user_simulation
+    whole = {'name': 'RTX A6000', 'address': '08:00.0', 'managed': True, 'memory': None, 'used': 0, 'whole': True,
+             'slices': [{'profile': 'Whole GPU', 'memory': None, 'state': 'in use', 'vm': 'web-1', 'agent': 'Research'}]}
+    for kind, cards in ((1, [whole]), (1, []), (2, [whole])):
+        asked = []
+
+        async def overview(identity, cards=cards, asked=asked):
+            asked.append(1)
+            return {'gpus': cards, 'operations': [], 'outdated': False}
+        async with user_simulation() as user:
+            await gpu_card(user, overview, kind, socket='')
+            await user.should_see('Domain Shown', retries=30)
+            if kind == 1 and cards:
+                await user.should_see('RTX A6000 · 08:00.0', retries=30)
+                await user.should_see('Whole GPU · web-1 (Research)')
+                await user.should_not_see('Memory 0')
+                await user.should_not_see('Not managed by the GPU helper')
+            else:
+                await asyncio.sleep(1)
+                await user.should_not_see('GPUs')
+            assert asked == ([1] if kind == 1 else [])

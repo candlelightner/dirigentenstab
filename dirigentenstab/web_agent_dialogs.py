@@ -9,7 +9,7 @@ from nicegui import ui
 
 from . import agent_setup, shell_image
 from .diagnostics import diagnose
-from .gpu import FLAG_LABELS, FLAGS, describe_plan
+from .gpu import FLAG_LABELS, FLAGS, PASSTHROUGH, describe_plan
 from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT
 from .web_admin_dialogs import confirm_delete, settings_card, tabbed
 from .web_resources import ago
@@ -197,7 +197,7 @@ def _gpu_fields(ctx, agent, dialog):
                         claim_button.enable()
             claim_button = ui.button('Assign free GPU to this agent', on_click=lambda: protect(claim)).props('outline')
             with ui.expansion('Prepare authorized GPU offering', icon='memory').classes('w-full'):
-                offering_profile = ui.select(gpu['profiles'], label='GPU offering profile').classes('w-full')
+                offering_profile = ui.select({k: v for k, v in gpu['profiles'].items() if k != PASSTHROUGH}, label='GPU offering profile').classes('w-full')
                 offering_cpus = ui.number('Offering vCPUs', value=1, min=1, precision=0)
                 offering_memory = ui.number('Offering RAM MiB', value=1024, min=512, precision=0)
                 offering_disk = ui.number('Offering root disk GiB', value=20, min=8, precision=0)

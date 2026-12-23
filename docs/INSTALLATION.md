@@ -51,7 +51,7 @@ The app works without these. Each needs a small root service, and the app must r
 | Feature | Without it | Install |
 | --- | --- | --- |
 | Host health: memory, disk space and CloudStack's state, and refusing new VMs when the host's memory would run low | The health display says "unknown"; CloudStack alone decides about capacity | `sudo python3 scripts/install_platform_watchdog.py` ([details](RECOVERY.md#platform-watchdog)) |
-| vGPU control: preparing NVIDIA vGPUs for agents | VMs have no vGPUs prepared by the app; everything else is the same | Save the API key file as `/var/lib/dirigentenstab/setup/cloudstack-admin.json` (mode 600), set `ENABLE_GPU_CONTROL=true`, run setup again ([details](GPU_PREPARATION.md)) |
+| vGPU control: preparing NVIDIA vGPUs for agents | VMs have no vGPUs prepared by the app; everything else is the same. Giving a VM a [whole GPU](GPU_QUOTAS.md#whole-gpus-passthrough) needs no host helper | Save the API key file as `/var/lib/dirigentenstab/setup/cloudstack-admin.json` (mode 600), set `ENABLE_GPU_CONTROL=true`, run setup again ([details](GPU_PREPARATION.md)) |
 
 The watchdog also repairs one known fault of the CloudStack agent and restarts it in some cases. Read its description before you install it on a host that you manage in another way.
 
@@ -134,7 +134,7 @@ Set optional `CLOUDSTACK_UI_URL` to the native dashboard URL reachable from the 
 
 Creating the private reverse proxy is an operator action. For example, `tailscale serve --bg --https=3002 http://10.253.80.1:8080` adds a route for your tailnet only, with the browser URL `https://<host>.<tailnet>.ts.net:3002/client`; choose a port that has no route yet. Do not enable Funnel or bind CloudStack's management API publicly. A fresh installation leaves the URL blank until its operator supplies a suitable private endpoint.
 
-vGPU control is optional; see [GPU_PREPARATION.md](GPU_PREPARATION.md). Set `ENABLE_GPU_CONTROL=true` before standard setup to install its dependencies and persistent private controller automatically. The standard installer requires no imported hierarchy/workspaces and does not automatically install NVIDIA drivers, partition GPUs or grant policies/change quotas. NVIDIA's licensed host manager and any private guest bundle remain operator-supplied prerequisites.
+vGPU control is optional; see [GPU_PREPARATION.md](GPU_PREPARATION.md). Whole GPUs need none; see [GPU_QUOTAS.md](GPU_QUOTAS.md#whole-gpus-passthrough). Set `ENABLE_GPU_CONTROL=true` before standard setup to install its dependencies and persistent private controller automatically. The standard installer requires no imported hierarchy/workspaces and does not automatically install NVIDIA drivers, partition GPUs or grant policies/change quotas. NVIDIA's licensed host manager and any private guest bundle remain operator-supplied prerequisites.
 
 ## Network configuration
 
