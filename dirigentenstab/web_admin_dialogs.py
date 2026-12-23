@@ -35,6 +35,13 @@ SHELL_RERUN_MESSAGE = ('Please re-run the agent-shell-host skill on the existing
 AGE_CUTOFFS = {'any': 0, '1h': 3600, '24h': 86400}
 
 
+def lock_fields(fields, locked):
+    """Refuse input in the page while a form loads. Unlike disable(), the server still takes what was already on its way,
+    so the values it sets afterwards always reach the page."""
+    for field in fields:
+        field.props('readonly inert') if locked else field.props(remove='readonly inert')
+
+
 def filter_escalations(rows, *, agent='__all__', command='__all__', age='any', now=None):
     """Filter escalation rows by agent id, command name, and minimum age bucket."""
     cutoff = AGE_CUTOFFS.get(age or 'any', 0)
@@ -505,40 +512,53 @@ def setup_admin_dialogs(ctx):
                                                                        row.delete())).props('flat round aria-label="Remove header"')
                     header_rows.append((header_name, header_value))
 
-                ui.button('Add header', icon='add', on_click=lambda: add_header()).props('flat')
+                add_button = ui.button('Add header', icon='add', on_click=lambda: add_header()).props('flat')
             test_status = ui.label('').classes('whitespace-pre-wrap text-sm')
             model_options = ui.select([], label='Discovered models',
                                       on_change=lambda e: model.set_value(e.value or '')).classes('w-full')
 
             selection_generation = 0
+            form_provider = ''  # whose values the form holds; None while they load
+
+            def form_fields():
+                return (preset, name, protocol, base_url, key, model, timeout_input, add_button, model_options,
+                        *action_buttons, *(field for row in header_rows for field in row))
 
             async def selected(event):
-                nonlocal selection_generation
+                nonlocal selection_generation, form_provider
+                if event.value == form_provider:
+                    return  # save() has just stored what the form shows
                 selection_generation += 1
                 generation = selection_generation
-                await actor()
+                form_provider = None
+                lock_fields(form_fields(), True)
+                current = await actor()
+                saved = (await service.get_provider(current, event.value))['extra_headers'] if event.value else None
                 if generation != selection_generation or dialog.is_deleted:
                     return
+                lock_fields(form_fields(), False)
                 provider = providers.get(event.value, {})
                 preset.set_value('Other')
                 name.set_value(provider.get('name', ''))
                 protocol.set_value(provider.get('protocol', 'chat'))
                 base_url.set_value(provider.get('base_url', ''))
+                model_options.set_options([])  # first: losing its value empties the model
                 model.set_value(provider.get('default_model', ''))
                 timeout_input.set_value(provider.get('timeout_seconds'))
                 key.set_value('')
                 test_status.set_text('')
                 health_rows.set_text('\n'.join(usage_rows(usage.get(event.value))) if event.value else '')
-                model_options.set_options([])
                 header_box.clear()
                 header_rows.clear()
-                saved = (await service.get_provider(await actor(), event.value))['extra_headers'] if event.value else None
-                if generation != selection_generation or dialog.is_deleted:
-                    return
                 for header in (service.store.open(saved) if saved else {}):
                     add_header(header, saved=True)
+                form_provider = event.value
 
             async def save():
+                nonlocal form_provider
+                if existing.value != form_provider:
+                    raise ValueError('The chosen provider is not loaded. Wait a moment or choose it again.')
+                generation = selection_generation
                 timeout_val = timeout_input.value
                 if timeout_val in (None, ''):
                     timeout_seconds = None
@@ -547,25 +567,31 @@ def setup_admin_dialogs(ctx):
                     raise ValueError('Provider request timeout must be a whole number of seconds from 10 to 1800')
                 else:
                     timeout_seconds = int(timeout_val)
-                provider_id = await service.save_provider(await actor(), (name.value or '').strip(), protocol.value,
-                                                          (base_url.value or '').strip(), key.value or '',
-                                                          (model.value or '').strip(), existing.value or None,
-                                                          {(n.value or '').strip(): (v.value or '') for n, v in header_rows
-                                                           if (n.value or '').strip() or (v.value or '')},
-                                                          timeout_seconds=timeout_seconds)
+                secrets = [(field, field.value) for field in (key, *(value for _, value in header_rows))]
+                values = ((name.value or '').strip(), protocol.value, (base_url.value or '').strip(), key.value or '',
+                          (model.value or '').strip(), form_provider or None,
+                          {(n.value or '').strip(): (v.value or '') for n, v in header_rows
+                           if (n.value or '').strip() or (v.value or '')})
+                provider_id = await service.save_provider(await actor(), *values, timeout_seconds=timeout_seconds)
                 if dialog.is_deleted:
                     return provider_id
-                key.set_value('')
-                for _, header_value in header_rows:
-                    header_value.set_value('')
-                    header_value.props('placeholder=unchanged')
+                if generation == selection_generation:
+                    for field, value in secrets:
+                        if field.value == value:  # else typed since: not saved yet
+                            field.set_value('')
+                        if field is not key:
+                            field.props('placeholder=unchanged')
                 updated = await service.providers(await actor())
                 if dialog.is_deleted:
                     return provider_id
                 providers.clear()
                 providers.update({p['id']: p for p in updated})
+                chosen = existing.value
+                if generation == selection_generation and chosen == form_provider != provider_id:
+                    chosen = form_provider = provider_id
+                    health_rows.set_text('\n'.join(usage_rows(usage.get(provider_id))))
                 existing.set_options({'': 'New provider', **{k: p['name'] for k, p in providers.items()}},
-                                     value=provider_id)
+                                     value=chosen)
                 summary_provider.set_options({'': 'Disabled', **{k: p['name'] for k, p in providers.items()}},
                                              value=summary_provider.value)
                 test_status.set_text('Provider saved. Run the tool-calling test before assigning it to an agent.')
@@ -573,33 +599,33 @@ def setup_admin_dialogs(ctx):
 
             async def discover():
                 provider_id = await save()
-                if dialog.is_deleted:
+                if dialog.is_deleted or existing.value != provider_id:
                     return
                 provider = await service.get_provider(await actor(), provider_id)
-                if dialog.is_deleted:
+                if dialog.is_deleted or existing.value != provider_id:
                     return
                 try:
                     models = await provider_models(provider, service.store)
                 except (httpx.HTTPError, ValueError) as exc:
-                    if not dialog.is_deleted:
+                    if not dialog.is_deleted and existing.value == provider_id:
                         test_status.set_text('No model list: ' + explain(exc, provider, service.store)
                                              + ' You can also enter a model ID.')
                     return
-                if dialog.is_deleted:
+                if dialog.is_deleted or existing.value != provider_id:
                     return
                 model_options.set_options(models)
                 test_status.set_text(f'{len(models)} model(s) discovered. Manual IDs are also supported.')
 
             async def test():
                 provider_id = await save()
-                if dialog.is_deleted:
+                if dialog.is_deleted or existing.value != provider_id:
                     return
                 provider = await service.get_provider(await actor(), provider_id)
-                if dialog.is_deleted:
+                if dialog.is_deleted or existing.value != provider_id:
                     return
                 test_status.set_text('Testing reachability, authentication, model and actual tool calling…')
                 result = await test_provider(provider, (model.value or '').strip(), service.store)
-                if dialog.is_deleted:
+                if dialog.is_deleted or existing.value != provider_id:
                     return
                 labels = {'reachable': 'Reachable', 'authenticated': 'Authenticated',
                           'model_available': 'Model available', 'tool_calling': 'Tool calling'}
@@ -628,7 +654,8 @@ def setup_admin_dialogs(ctx):
                 if dialog.is_deleted:
                     return
                 providers.pop(provider_id, None)
-                existing.set_options({'': 'New provider', **{k: p['name'] for k, p in providers.items()}}, value='')
+                existing.set_options({'': 'New provider', **{k: p['name'] for k, p in providers.items()}},
+                                     value='' if existing.value == provider_id else existing.value)
                 summary_provider.set_options(
                     {'': 'Disabled', **{k: p['name'] for k, p in providers.items()}},
                     value='' if summary_provider.value == provider_id else summary_provider.value)
