@@ -11,7 +11,7 @@ import pytest
 from cryptography.fernet import Fernet
 
 from dirigentenstab.gpu import FLAGS, effective_policy, operation_id, validate_policy
-from dirigentenstab.gpu_control import Controller, Journal
+from dirigentenstab.gpu_control import Controller, Journal, NativeHost, NativeHosts, native_host
 from dirigentenstab.limits import APP_ROOT_AGENT
 from dirigentenstab.store import Store
 from dirigentenstab.cloud import CloudError
@@ -28,9 +28,19 @@ def policy(maximum=3, **overrides):
 
 
 class Host:
-    def __init__(self):
+    def __init__(self, parent='0000:07:00.0'):
         self.items, self.attached, self.calls = {}, set(), []
         self.fail_once = False
+        self.parent = parent
+
+    def cards(self):
+        return [self]
+
+    def address(self):
+        return self.parent
+
+    def defined(self, identifier):
+        return identifier in self.items
 
     def profiles(self):
         return {p: {'id': p, 'name': name, 'maximum': maximum, 'memory': memory, 'heads': 4,
@@ -42,7 +52,7 @@ class Host:
         return copy.deepcopy(self.items)
 
     def gpus(self):
-        return [{'address': '0000:07:00.0', 'managed': True, 'memory': 24576, 'slices': [
+        return [{'address': self.parent, 'managed': True, 'memory': 24576, 'slices': [
             {'uuid': i, 'profile': self.profiles()[d['profile']]['name'], 'memory': self.profiles()[d['profile']]['memory']}
             for i, d in self.items.items()]}]
 
@@ -59,6 +69,8 @@ class Host:
                 raise RuntimeError('Interrupted after kernel mdev creation')
 
     async def remove(self, identifier):
+        if identifier not in self.items:
+            return
         assert identifier not in self.attached
         self.calls.append(('remove', identifier, self.items[identifier]['profile']))
         del self.items[identifier]
@@ -71,6 +83,9 @@ class Native:
         self.detach, self.calls, self.pending = {}, [], False
         self.offers = {'o8': {'id': 'o8', 'gpucount': 1, 'vgpuprofilename': 'GRID P40-8Q', 'vgpuprofileid': 'profile8'},
                        'o24': {'id': 'o24', 'gpucount': 1, 'vgpuprofilename': 'GRID P40-24Q', 'vgpuprofileid': 'profile24'},
+                       'o24x2': {'id': 'o24x2', 'gpucount': 2, 'vgpuprofilename': 'GRID P40-24Q', 'vgpuprofileid': 'profile24'},
+                       'whole': {'id': 'whole', 'gpucount': 1, 'gpucardid': 'p40', 'vgpuprofilename': 'passthrough',
+                                 'vgpuprofileid': 'profile-whole'},
                        'cpu': {'id': 'cpu', 'gpucount': 0}}
         self.scope = None
 
@@ -110,10 +125,11 @@ class Native:
             del self.devices[params['ids']]
             return {'success': True}
         if command == 'discoverGpuDevices':
-            for key, item in self.host.items.items():
-                self.devices.setdefault(key, {'id': key, 'busaddress': key, 'gpudevicetype': 'MDEV',
-                    'hostid': 'host', 'vgpuprofilename': self.host.profiles()[item['profile']]['name'],
-                    'state': 'Free', 'managedstate': 'Managed'})
+            for card in self.host.cards():
+                for key, item in card.items.items():
+                    self.devices.setdefault(key, {'id': key, 'busaddress': key, 'gpudevicetype': 'MDEV',
+                        'hostid': 'host', 'vgpuprofilename': card.profiles()[item['profile']]['name'],
+                        'state': 'Free', 'managedstate': 'Managed'})
             return {'success': True}
         if command == 'listServiceOfferings':
             return {'serviceoffering': [o for o in self.offers.values() if o['id'] == params.get('id')]}
@@ -1310,3 +1326,211 @@ def test_host_lists_every_gpu_and_joins_virtual_functions(tmp_path):
     assert [(g['address'], g['managed'], g['memory'], sorted(s['uuid'] for s in g['slices'])) for g in gpus] == [
         ('0000:07:00.0', True, 24576, ['a', 'b']), ('0000:41:00.0', False, 32768, []), ('0000:81:00.0', False, 49152, ['c', 'd'])]
     assert gpus[0]['slices'][0]['profile'] == 'GRID P40-8Q'
+
+
+class Hosts(NativeHosts):
+    """Two synthetic cards behind the real multi-GPU host; libvirt attachments are per host, not per card."""
+    def __init__(self, cards):
+        super().__init__(cards)
+        self.attached = cards[0].attached = cards[1].attached = set()
+
+    def gpus(self):
+        return [gpu for card in self.all for gpu in card.gpus()]
+
+    async def attachments(self):
+        return set(self.attached)
+
+
+def second_card(controller):
+    first, second = controller.host, Host('0000:41:00.0')
+    controller.host = controller.cloud.host = Hosts([first, second])
+    return first, second
+
+
+def whole_card(controller, address, **values):
+    """CloudStack's record of a physical card, as its discovery writes it."""
+    device = {'id': 'pci-' + address, 'busaddress': address, 'gpudevicetype': 'PCI', 'vgpuprofilename': 'passthrough',
+              'vgpuprofileid': 'profile-whole', 'gpucardname': 'Tesla P40', 'state': 'Free', 'managedstate': 'Managed', **values}
+    controller.cloud.devices[device['id']] = device
+    return device
+
+
+async def slices(controller, card, profile, count, domain=MAIN):
+    """Unused slices on one card, known to CloudStack and owned by a domain."""
+    created = [f'{card.parent[5:7]}-{profile}-{number}' for number in range(count)]
+    for item in created:
+        card.items[item] = {'uuid': item, 'profile': profile}
+        controller.journal.write('INSERT INTO pools VALUES(?,?,?)', (item, domain, profile))
+    await controller.cloud.raw('discoverGpuDevices')
+    return created
+
+
+async def test_new_profile_uses_the_free_card_and_leaves_the_other_alone(controller):
+    first, second = second_card(controller)
+    unused = await slices(controller, first, P8, 2)
+    result = await controller.dispatch(request('large', serviceofferingid='o24'), 10001)
+    assert result['virtualmachine']['state'] == 'Running'
+    assert set(first.items) == set(unused) and first.calls == []
+    assert [d['profile'] for d in second.items.values()] == [P24] and [c[0] for c in second.calls] == ['create']
+    assert 'unmanageGpuDevice' not in [c for c, _ in controller.cloud.calls]
+
+
+async def test_switching_one_card_never_touches_slices_or_vms_of_another(controller):
+    first, second = second_card(controller)
+    vm = await controller.dispatch(request('small'), 10001)
+    kept, free = dict(first.items), await slices(controller, second, P2, 3)
+    first.calls.clear()
+    await controller.dispatch(request('large', serviceofferingid='o24'), 10001)
+    assert first.items == kept and first.calls == []
+    assert [c[1] for c in second.calls if c[0] == 'remove'] == free
+    assert [d['profile'] for d in second.items.values()] == [P24]
+    changed = {params['ids'] for name, params in controller.cloud.calls if name in {'unmanageGpuDevice', 'deleteGpuDevice'}}
+    assert changed == set(free) and controller.cloud.vms[vm['virtualmachine']['id']]['state'] == 'Running'
+
+
+@pytest.mark.parametrize('both_foreign', [False, True])
+async def test_card_with_foreign_slices_is_skipped_for_one_that_may_change(controller, both_foreign):
+    first, second = second_card(controller)
+    foreign = await slices(controller, first, P8, 1, OTHER)
+    own = await slices(controller, second, P2, 2, OTHER if both_foreign else MAIN)
+    if both_foreign:
+        with pytest.raises(PermissionError, match='foreign or have unknown ownership'):
+            await controller.dispatch(request('large', serviceofferingid='o24'), 10001)
+        assert set(second.items) == set(own) and not controller.cloud.vms
+        assert controller.journal.rows('SELECT phase FROM operations') == [{'phase': 'failed'}]
+    else:
+        await controller.dispatch(request('large', serviceofferingid='o24'), 10001)
+        assert [d['profile'] for d in second.items.values()] == [P24]
+    assert set(first.items) == set(foreign) and first.calls == []
+
+
+async def test_several_slices_spread_over_cards_and_a_shortage_changes_nothing(controller):
+    first, second = second_card(controller)
+    await slices(controller, second, P8, 1)
+    controller.cloud.offers['o24x2']['gpucount'] = 3
+    with pytest.raises(PermissionError, match='do not have enough capacity'):
+        await controller.dispatch(request('three', serviceofferingid='o24x2'), 10001)
+    assert not first.calls and not second.calls
+    controller.cloud.offers['o24x2']['gpucount'] = 2
+    await controller.dispatch(request('two', serviceofferingid='o24x2'), 10001)
+    assert [[d['profile'] for d in card.items.values()] for card in (first, second)] == [[P24], [P24]]
+
+
+async def test_interrupted_creation_continues_on_the_card_where_it_began(controller):
+    first, second = second_card(controller)
+    second.fail_once = True
+    controller.host.all.reverse()  # the interrupted attempt prefers the second card, the resumed one the first
+    with pytest.raises(RuntimeError, match='Interrupted'):
+        await controller.dispatch(request('resume', serviceofferingid='o24'), 10001)
+    (item, saved), = second.items.items()
+    second.items.clear()  # defined for mdevctl, but not started
+    second.defined = lambda identifier: identifier == item
+    controller.host.all.reverse()
+    await controller.dispatch(request('resume', serviceofferingid='o24'), 10001)
+    assert second.items == {item: saved} and first.items == {}
+
+
+@pytest.mark.parametrize('attached', [False, True])
+async def test_card_held_by_a_vm_as_a_whole_is_never_sliced(controller, attached):
+    """Also while its VM is stopped: libvirt does not know such a VM, but CloudStack keeps the card for it."""
+    host = controller.host
+    whole_card(controller, '07:00.0', state='Allocated', virtualmachineid='vm-whole')
+    with pytest.raises(PermissionError, match='given to a VM as a whole'):
+        await controller.dispatch(request('sliced'), 10001)
+    assert host.calls == [] and controller.journal.rows('SELECT phase,changed FROM operations') == [{'phase': 'failed', 'changed': 0}]
+    first, second = second_card(controller)
+    if attached:
+        first.attached.add('0000:07:00.0')
+        first.profiles = lambda: (_ for _ in ()).throw(PermissionError('The configured GPU exposes no real mediated profiles'))
+    await controller.dispatch(request('elsewhere'), 10001)
+    assert not first.items and len(second.items) == 1
+
+
+def test_several_native_cards_are_read_together(tmp_path, monkeypatch):
+    fake_gpu(tmp_path, '0000:07:00.0', {'nvidia-51': ('GRID P40-8Q', 8192, 3, ['a'])})
+    fake_gpu(tmp_path, '0000:41:00.0', {'nvidia-51': ('GRID P40-8Q', 8192, 3, ['b'])})
+    (tmp_path / '0000:81:00.0').mkdir()  # with a VM as a whole: no profiles
+    host = native_host('0000:07:00.0,0000:41:00.0,0000:81:00.0')
+    for card in host.all:
+        card.path = tmp_path / card.parent
+    assert [card.parent for card in host.cards()] == ['0000:07:00.0', '0000:41:00.0']
+    assert set(host.devices()) == {'a', 'b'} and list(host.profiles()) == ['nvidia-51']
+    assert [g['managed'] for g in host.gpus()] == [True, True]
+    (tmp_path / '0000:41:00.0/mdev_supported_types/nvidia-51/name').write_text('GRID V100-16Q')
+    with pytest.raises(PermissionError, match='nvidia-51 for different profiles'):
+        host.profiles()
+    assert type(native_host('0000:07:00.0')) is NativeHost
+    for wrong in ('0000:07:00.0,0000:07:00.0', '0000:07:00.0,', '07:00.0'):
+        with pytest.raises(ValueError):
+            native_host(wrong)
+
+
+async def test_attached_physical_card_stops_only_the_single_card_controller(monkeypatch):
+    async def command(self, *args):
+        return 'vm\n' if 'list' in args else (
+            "<domain><hostdev type='pci'><source><address domain='0x0000' bus='0x07' slot='0x00' function='0x0'/></source></hostdev>"
+            "<hostdev type='mdev'><source><address uuid='u-1'/></source></hostdev></domain>")
+    monkeypatch.setattr(NativeHost, 'command', command)
+    with pytest.raises(PermissionError, match='physical GPU is attached'):
+        await native_host('0000:07:00.0').attachments()
+    assert await native_host('0000:07:00.0,0000:41:00.0').attachments() == {'0000:07:00.0', 'u-1'}
+
+
+def ask(call, **values):
+    return {**request(call, **{'serviceofferingid': 'whole', **values}), 'action': 'authorize'}
+
+
+async def grant_whole(controller, *domains):
+    for domain in domains:
+        maximum = {ROOT: -1, MAIN: 3, CHILD: 2}[domain]
+        await controller.dispatch({'action': 'set_policy', 'session': 'human-session', 'domain_id': domain,
+                                   'policy': policy(maximum, profiles=[P8, P24, P2, 'passthrough'])}, 10001)
+
+
+async def test_whole_gpus_need_the_permission_of_every_ancestor_and_no_preparation(controller):
+    with pytest.raises(PermissionError, match='whole GPUs need the profile "passthrough"'):
+        await controller.dispatch(ask('main'), 10001)
+    with pytest.raises(PermissionError, match='only narrow'):
+        await grant_whole(controller, CHILD)
+    await grant_whole(controller, ROOT, MAIN)
+    with pytest.raises(PermissionError, match='denied by an ancestor'):
+        await controller.dispatch(ask('child', agent='child'), 10001)
+    await grant_whole(controller, CHILD)
+    async with controller.lock:  # a running vGPU operation does not hold up the question
+        for agent in (APP_ROOT_AGENT, 'child'):
+            assert (await controller.dispatch(ask(agent, agent=agent), 10001))['profile'] == 'passthrough'
+    controller.cloud.quotas[MAIN] = 9
+    with pytest.raises(PermissionError, match='no longer enforces'):
+        await controller.dispatch(ask('child', agent='child'), 10001)
+    # The controller itself still dispatches vGPU work only.
+    with pytest.raises(PermissionError, match='actual mediated profile'):
+        await controller.dispatch(request('execute', serviceofferingid='whole'), 10001)
+    assert controller.journal.rows('SELECT * FROM operations') == [] and controller.host.calls == []
+    names = await controller.dispatch({'action': 'profiles', 'run_id': 'run-' + APP_ROOT_AGENT}, 10001)
+    assert names[-1] == {'id': 'passthrough', 'name': 'Whole GPU (passthrough)'}
+
+
+async def test_whole_card_with_slices_unknown_to_cloudstack_is_refused(controller):
+    await grant_whole(controller, ROOT, MAIN)
+    card = whole_card(controller, '07:00.0')
+    await controller.dispatch(ask('empty'), 10001)
+    controller.host.items['new'] = {'uuid': 'new', 'profile': P8}
+    with pytest.raises(PermissionError, match='07:00.0 as a whole although it carries vGPU slices'):
+        await controller.dispatch(ask('sliced'), 10001)
+    card['gpudevicetype'] = 'VGPUOnly'  # CloudStack found the slices and now keeps the card back by itself
+    await controller.dispatch(ask('known'), 10001)
+
+
+async def test_status_reports_whole_cards_even_when_the_managed_card_is_one(controller):
+    status = {'action': 'status', 'session': 'human-session'}
+    card = whole_card(controller, '07:00.0')
+    result = await controller.dispatch(status, 10001)
+    assert result['cards'] == [card] and result['devices'] == [] and result['profiles'][-1]['id'] == 'passthrough'
+    def gone():
+        raise PermissionError('The configured GPU exposes no real mediated profiles')
+    controller.host.profiles, controller.host.gpus = gone, lambda: []
+    with pytest.raises(PermissionError, match='no real mediated profiles'):  # the vGPU Manager is missing
+        await controller.dispatch(status, 10001)
+    card.update(state='Allocated', virtualmachineid='vm-whole')
+    result = await controller.dispatch(status, 10001)
+    assert result['cards'] == [card] and [p['id'] for p in result['profiles']] == ['passthrough']

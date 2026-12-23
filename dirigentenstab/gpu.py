@@ -8,6 +8,7 @@ import socket
 import struct
 from .diagnostics import OperationError
 from .cloud import CloudError
+from .limits import gpu_count
 
 GPU_CONTEXT = ContextVar('gpu_context', default=None)
 GPU_COMMANDS = frozenset({'deployVirtualMachine', 'startVirtualMachine', 'stopVirtualMachine',
@@ -17,6 +18,30 @@ UNFINISHED = ('preparing', 'dispatching', 'reconciliation')  # Each blocks new G
 FLAGS = ('release_on_stop', 'reconfigure_unused', 'subgroup_requests')
 FLAG_LABELS = {'release_on_stop': 'Release GPU when its VM stops', 'reconfigure_unused': 'May switch unused GPU sizes',
                'subgroup_requests': 'GPU capacity requests'}
+
+PASSTHROUGH = 'passthrough'
+PASSTHROUGH_PROFILE = {'id': PASSTHROUGH, 'name': 'Whole GPU (passthrough)'}  # As a permission in GPU policies.
+
+
+def is_passthrough(offering):
+    """Whether this compute offering certainly gives a VM whole physical GPUs, which needs no preparation here.
+
+    CloudStack (4.21 and later) describes a whole card as one more vGPU profile of that card. No response field marks it;
+    CloudStack's own discovery and KVM agent recognise it by exactly this name, which is unique per card.
+    """
+    return bool(gpu_count(offering) and offering.get('gpucardid') and offering.get('vgpuprofileid')
+                and offering.get('vgpuprofilename') == PASSTHROUGH)
+
+
+def pci_address(value):
+    """CloudStack leaves out PCI domain 0: '07:00.0' is '0000:07:00.0'."""
+    return value if value.count(':') == 2 else '0000:' + value
+
+
+def whole_cards(devices):
+    """Physical cards in a listGpuDevices answer. SR-IOV functions are PCI devices too, but carry their own profile."""
+    return [d for d in devices if d.get('gpudevicetype') != 'MDEV' and d.get('vgpuprofilename') == PASSTHROUGH
+            and d.get('busaddress')]
 
 
 def validate_policy(value, available):
@@ -73,7 +98,7 @@ def describe_plan(plan):
 
 def overview(data, vms, agents, owners):
     """The Resources card from a helper status. `vms` (id: name) and `agents` hold only what the viewer may see:
-    any other holder stays unnamed. `owners` maps a VM to its agent. An older helper sends no `gpus`."""
+    any other holder stays unnamed. `owners` maps a VM to its agent. An older helper sends no `gpus` and no `cards`."""
     devices = {d['busaddress']: d for d in data['devices']}
     pools = {p['uuid']: p['domain_id'] for p in data['pools']}
     by_domain = {a['domain_id']: a['name'] for a in agents.values()}
@@ -82,8 +107,8 @@ def overview(data, vms, agents, owners):
     def agent_name(agent_id):
         return agents[agent_id]['name'] if agent_id in agents else None
 
-    def entry(identifier, profile, memory):
-        device = devices.get(identifier, {})
+    def entry(identifier, profile, memory, device=None):
+        device = device or devices.get(identifier, {})
         vm = device.get('virtualmachineid')
         if vm or device.get('state') == 'Allocated':
             state, agent = 'in use', agent_name(owners.get(vm))
@@ -93,14 +118,35 @@ def overview(data, vms, agents, owners):
             state, agent = 'reserved', None
         return {'profile': profile, 'memory': memory, 'state': state, 'vm': vms.get(vm), 'agent': agent}
 
-    def block(name, address, managed, memory, slices):
+    def block(name, address, managed, memory, slices, whole=False):
         short = re.search(r'\[(.+)\]', name or '')  # 'NVIDIA Corporation GP102GL [Tesla P40]'
         return {'name': short[1] if short else name or 'GPU', 'address': address, 'managed': managed, 'memory': memory, 'slices': slices,
-                'used': sum(s['memory'] or 0 for s in slices if s['state'] == 'in use')}
+                'whole': whole, 'used': sum(s['memory'] or 0 for s in slices if s['state'] == 'in use')}
 
     gpus = [block(g.get('name'), g['address'].removeprefix('0000:'), g['managed'], g['memory'],
                   [entry(s['uuid'], s['profile'], s['memory']) for s in sorted(g['slices'], key=lambda s: s['uuid'])])
             for g in data.get('gpus', [])]
+    cards = whole_cards(data.get('cards', []))
+    hosts = {c.get('hostname') for c in cards}
+    for card in cards:
+        address = pci_address(card['busaddress']).removeprefix('0000:')
+        used = card.get('virtualmachineid') or card.get('state') == 'Allocated'
+        listed = next((n for n, g in enumerate(gpus) if g['address'] == address), None)
+        # Without a VM of its own, a card that can be or is split shows its slices instead.
+        if not used and (listed is not None or card.get('gpudevicetype') == 'VGPUOnly'):
+            continue
+        item = entry(None, 'Whole GPU', None, card)
+        if card.get('state') == 'Error':  # CloudStack's discovery did not find it any more.
+            item |= {'state': 'missing on the host'}
+        shown = block(card.get('gpucardname'), address, True, None, [item], whole=True)
+        if len(hosts) > 1:
+            shown['address'] = f"{card.get('hostname')} {address}"
+        if listed is None:
+            gpus.append(shown)
+        else:
+            shown['slices'] += gpus[listed]['slices']
+            gpus[listed] = shown
+    gpus.sort(key=lambda g: pci_address(g['address']))
     placed = {s['uuid'] for g in data.get('gpus', []) for s in g['slices']}
     rest = {}  # An older helper, or slices CloudStack lists that no GPU of the host has.
     for identifier, device in sorted(devices.items()):

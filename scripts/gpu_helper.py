@@ -11,7 +11,7 @@ import struct
 from admin import service
 from dirigentenstab.cloud import CloudError
 from dirigentenstab.diagnostics import diagnose
-from dirigentenstab.gpu_control import Controller, Journal, NativeHost
+from dirigentenstab.gpu_control import Controller, Journal, native_host
 from dirigentenstab.gpu import operation_id
 
 
@@ -62,7 +62,7 @@ async def main():
     credentials = json.loads(await asyncio.to_thread(Path('/var/lib/dirigentenstab/setup/cloudstack-admin.json').read_text))
     cloud = app.client({k: credentials[k] for k in ('apikey', 'secretkey')})
     controller = Controller(app, cloud, Journal('/var/lib/dirigentenstab/gpu-control.db'),
-                            NativeHost(config['parent']), config['host_id'])
+                            native_host(config['parent']), config['host_id'])
 
     listener = socket.socket(fileno=3)
     async with await asyncio.start_unix_server(lambda r, w: connection(controller, r, w), sock=listener, limit=65537) as server:

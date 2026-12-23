@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from cryptography.fernet import Fernet
 
-from dirigentenstab.gpu import describe_plan, overview, validate_policy
+from dirigentenstab.gpu import describe_plan, is_passthrough, overview, validate_policy
 from dirigentenstab.service import Service
 from dirigentenstab.store import Store
 
@@ -351,3 +351,60 @@ async def test_only_slices_of_the_managed_gpu_can_be_assigned(environment, monke
         return status
     monkeypatch.setattr('dirigentenstab.service.helper_call', helper_call)
     assert set((await environment.service.gpu_agent_settings(environment.owner, 'main'))['free']) == {'a'}
+
+
+WHOLE = {'id': 'whole', 'gpucount': 1, 'gpucardid': 'card', 'vgpuprofileid': 'profile', 'vgpuprofilename': 'passthrough'}
+
+
+def test_only_certain_whole_gpu_offerings_are_passthrough():
+    assert is_passthrough(WHOLE) and is_passthrough({**WHOLE, 'gpucount': '2'})
+    for uncertain in ({'vgpuprofilename': 'GRID P40-24Q'}, {'vgpuprofilename': 'Passthrough'}, {'vgpuprofilename': None},
+                      {'vgpuprofileid': None}, {'gpucardid': None}):
+        assert not is_passthrough({**WHOLE, **uncertain})
+    assert not is_passthrough({'id': 'cpu'})
+    for broken in ({**WHOLE, 'gpucount': 0}, {'details': {'pciDevice': 'Group', 'vgpuType': 'passthrough'}}):
+        with pytest.raises(PermissionError, match='positive native GPU count'):
+            is_passthrough(broken)
+
+
+def card(address, vm=None, **values):
+    return {'busaddress': address, 'gpudevicetype': 'PCI', 'vgpuprofilename': 'passthrough', 'managedstate': 'Managed',
+            'gpucardname': 'NVIDIA Corporation GA102GL [RTX A6000]', 'state': 'Allocated' if vm else 'Free',
+            **({'virtualmachineid': vm, 'virtualmachinename': 'leak-' + vm} if vm else {}), **values}
+
+
+def test_overview_shows_whole_cards_beside_sliced_ones():
+    status = gpu_status(
+        [gpu('0000:07:00.0', 'Tesla P40', True, 24576, ('a', 'GRID P40-8Q', 8192)), gpu('0000:0a:00.0', 'Tesla P40', True, 24576),
+         gpu('0000:0b:00.0', 'Tesla P40', True, 24576)],
+        [device('a', 'GRID P40-8Q', 'Allocated', 'vm-1')],
+        cards=[card('07:00.0', gpudevicetype='VGPUOnly', state='PartiallyAllocated'), card('0a:00.0'), card('0b:00.0', 'vm-2'),
+               card('0001:03:00.0', 'vm-3'), card('08:00.0', 'vm-1'), card('09:00.0'), card('0c:00.0', state='Error'),
+               card('0d:00.0', vgpuprofilename='NVIDIA A6000-8Q')])  # an SR-IOV function is not a whole card
+    result = overview(status, {'vm-1': 'web-1'}, AGENTS, {'vm-1': 'child', 'vm-2': 'sibling'})
+    assert [(g['address'], g['whole'], rows(g)) for g in result['gpus']] == [
+        ('07:00.0', False, [('GRID P40-8Q', 'in use', 'web-1', 'Child Agent')]),
+        ('08:00.0', True, [('Whole GPU', 'in use', 'web-1', 'Child Agent')]),
+        ('09:00.0', True, [('Whole GPU', 'free', None, None)]),
+        ('0a:00.0', False, []),
+        ('0b:00.0', True, [('Whole GPU', 'in use', None, None)]),  # kept for its stopped VM
+        ('0c:00.0', True, [('Whole GPU', 'missing on the host', None, None)]),
+        ('0001:03:00.0', True, [('Whole GPU', 'in use', None, None)])]
+    assert result['gpus'][1]['name'] == 'RTX A6000' and 'leak' not in json.dumps(result)
+
+
+async def test_overview_without_the_helper_lists_whole_cards_for_platform_administrators(environment, monkeypatch):
+    e = environment
+    e.service.settings.gpu_helper_socket = ''
+
+    async def human_call(identity, command, params=None):
+        return {'listDomains': {'domain': DOMAINS}, 'listVirtualMachines': {'virtualmachine': [{'id': 'vm-1', 'name': 'web-1'}]},
+                'listGpuDevices': {'gpudevice': [card('07:00.0', 'vm-1', hostname='kvm1'), card('07:00.0', hostname='kvm2'),
+                                                 device('a', 'GRID P40-8Q', gpudevicetype='MDEV')]}}[command]
+    e.service.human_call = human_call
+    result = await e.service.gpu_overview(e.owner)
+    assert [(g['address'], rows(g)) for g in result['gpus']] == [
+        ('kvm1 07:00.0', [('Whole GPU', 'in use', 'web-1', None)]), ('kvm2 07:00.0', [('Whole GPU', 'free', None, None)])]
+    assert not result['outdated'] and e.calls == []
+    with pytest.raises(PermissionError):
+        await e.service.gpu_overview({**e.owner, 'type': 2})

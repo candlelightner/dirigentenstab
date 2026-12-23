@@ -13,7 +13,8 @@ import uuid
 import xml.etree.ElementTree as ET
 
 from .cloud import CloudError, JOB_HOOK, validate
-from .gpu import GPU_COMMANDS, UNFINISHED, effective_policy, narrows, operation_id, validate_policy
+from .gpu import (GPU_COMMANDS, PASSTHROUGH, PASSTHROUGH_PROFILE, UNFINISHED, effective_policy, is_passthrough, narrows,
+                  operation_id, pci_address, validate_policy, whole_cards)
 from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, gpu_count
 
 JOB_WAIT, JOB_POLL = 30, 2  # Seconds a pool change waits for unrelated CloudStack jobs to finish.
@@ -72,6 +73,15 @@ class NativeHost:
         self.parent = parent
         self.path = Path('/sys/bus/pci/devices') / parent
 
+    def cards(self):
+        """The managed GPUs that can carry slices now, each with its own slices and capacity."""
+        return [self]
+
+    def address(self):
+        """The physical card: SR-IOV virtual functions belong to one."""
+        card = self.path / 'physfn'
+        return card.resolve().name if card.exists() else self.parent
+
     async def command(self, *args):
         proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
@@ -104,9 +114,9 @@ class NativeHost:
         return {p.name: {'uuid': p.name, 'profile': p.parent.parent.name}
                 for p in (self.path / 'mdev_supported_types').glob('*/devices/*') if p.is_dir()}
 
-    def gpus(self):
-        """Every mdev-capable GPU of this host with its slices, for display; only self.parent is managed here."""
-        found = {}
+    def gpus(self, managed=None):
+        """Every mdev-capable GPU of this host with its slices, for display; only the managed ones are changed here."""
+        managed, found = managed or {self.parent}, {}
         for types in sorted(self.path.parent.glob('*/mdev_supported_types')):
             try:
                 host = NativeHost(types.parent.name)
@@ -115,17 +125,17 @@ class NativeHost:
                 memory = max(p['memory'] * p['maximum'] for p in profiles.values())
             except (OSError, ValueError, KeyError):
                 continue  # An unreadable GPU must not hide the others.
-            card = host.path / 'physfn'  # Virtual functions belong to one physical card.
-            address = card.resolve().name if card.exists() else host.parent
+            address = host.address()
             gpu = found.setdefault(address, {'address': address, 'managed': False, 'memory': 0, 'slices': []})
-            gpu['managed'] |= host.parent == self.parent
+            gpu['managed'] |= host.parent in managed
             gpu['memory'] = max(gpu['memory'], memory)
             gpu['slices'] += [{'uuid': d['uuid'], 'profile': profiles[d['profile']]['name'],
                                'memory': profiles[d['profile']]['memory']}
                               for d in devices.values() if d['profile'] in profiles]
         return [found[address] for address in sorted(found)]
 
-    async def attachments(self):
+    async def attached(self):
+        """Mdev UUIDs and PCI addresses that libvirt has given to VMs."""
         attached = set()
         for line in (await self.command('virsh', '-c', 'qemu:///system', 'list', '--all', '--name')).splitlines():
             if not line.strip():
@@ -138,11 +148,18 @@ class NativeHost:
                 if device.get('type') == 'mdev':
                     attached.add(address.get('uuid'))
                 elif device.get('type') == 'pci':
-                    bdf = '%04x:%02x:%02x.%x' % tuple(int(address.get(k, '0'), 16)
-                                                    for k in ('domain', 'bus', 'slot', 'function'))
-                    if bdf == self.parent:
-                        raise PermissionError('The physical GPU is attached to a VM; no pool changes are permitted')
+                    attached.add('%04x:%02x:%02x.%x' % tuple(int(address.get(k, '0'), 16)
+                                                            for k in ('domain', 'bus', 'slot', 'function')))
         return attached
+
+    async def attachments(self):
+        attached = await self.attached()
+        if self.parent in attached:
+            raise PermissionError('The physical GPU is attached to a VM; no pool changes are permitted')
+        return attached
+
+    def defined(self, identifier):
+        return (Path('/etc/mdevctl.d') / self.parent / identifier).exists()
 
     async def create(self, identifier, profile):
         if profile not in self.profiles():
@@ -164,8 +181,56 @@ class NativeHost:
         uuid.UUID(identifier)
         if identifier in self.devices():
             await self.command('mdevctl', 'stop', '--uuid', identifier)
-        if (Path('/etc/mdevctl.d') / self.parent / identifier).exists():
+        if self.defined(identifier):
             await self.command('mdevctl', 'undefine', '--uuid', identifier)
+
+
+class NativeHosts:
+    """Several managed GPUs of one host. A card given to a VM as a whole has no slices and is left out."""
+
+    def __init__(self, cards):
+        if len({card.parent for card in cards}) != len(cards):
+            raise ValueError('Name every managed GPU only once')
+        self.all = cards
+
+    def cards(self):
+        usable = []
+        for card in self.all:
+            with suppress(OSError, ValueError, KeyError):  # A card without profiles is a PermissionError, thus an OSError.
+                card.profiles()
+                usable.append(card)
+        return usable
+
+    def profiles(self):
+        result = {}
+        for card in self.cards():
+            for identifier, profile in card.profiles().items():
+                known = result.setdefault(identifier, profile)
+                # Policies and pools name a profile by its id alone.
+                if known['name'] != profile['name']:
+                    raise PermissionError(f'The managed GPUs use the id {identifier} for different profiles; manage only one of them')
+        if not result:
+            raise PermissionError('The configured GPUs expose no real mediated profiles')
+        return result
+
+    def devices(self):
+        return {identifier: device for card in self.all for identifier, device in card.devices().items()}
+
+    def gpus(self):
+        return self.all[0].gpus({card.parent for card in self.all})
+
+    async def attachments(self):
+        return await self.all[0].attached()
+
+    async def remove(self, identifier):
+        for card in self.all:
+            await card.remove(identifier)
+
+
+def native_host(parents):
+    """One PCI address, or several separated by commas."""
+    cards = [NativeHost(parent) for parent in parents.split(',')]
+    return cards[0] if len(cards) == 1 else NativeHosts(cards)
 
 
 def _scaled_matches(vm, params):
@@ -249,12 +314,18 @@ class Controller:
         """Domain administrators get no policies; the hub hides the names they may not see."""
         actor = await self.human(session_hash, platform=False)
         listed = await self.host_devices()
-        gpus = self.host.gpus()
+        gpus, cards = self.host.gpus(), whole_cards(listed)
+        try:
+            profiles = list(self.host.profiles().values())
+        except PermissionError:
+            if not any(card.get('virtualmachineid') for card in cards):
+                raise
+            profiles = []  # A VM has the managed GPU as a whole.
         for gpu in gpus:
             slices = {item['uuid'] for item in gpu['slices']}
             gpu['name'] = next((d['gpucardname'] for d in listed if d.get('gpucardname') and d.get('busaddress')
                                 and (d['busaddress'] in slices or gpu['address'].endswith(d['busaddress']))), None)
-        result = {'gpus': gpus, 'profiles': list(self.host.profiles().values()),
+        result = {'gpus': gpus, 'cards': cards, 'profiles': [*profiles, PASSTHROUGH_PROFILE],
                   'pools': list(self.journal.owners().values()),
                   'devices': [d for d in listed if d.get('gpudevicetype') == 'MDEV'], 'operations': self.operations()}
         if actor['type'] == 1:
@@ -265,7 +336,7 @@ class Controller:
         actor = await self.human(request['session'])
         domains = await self.domains()
         chain = self.chain(domains, request['domain_id'])
-        policy = validate_policy(request['policy'], self.host.profiles())
+        policy = validate_policy(request['policy'], {*self.host.profiles(), PASSTHROUGH})
         if len(chain) == 1:
             if policy['max_allocations'] != -1:
                 raise ValueError('CloudStack native ROOT has an unlimited quota; cap managed child domains')
@@ -325,8 +396,10 @@ class Controller:
         if (type(cpus) is not int or not 1 <= cpus <= 64 or type(memory) is not int or not 512 <= memory <= 262144
                 or type(disk) is not int or not 8 <= disk <= 4096):
             raise ValueError('Choose valid platform-admin compute resources')
+        physical = next(card for card in self.host.cards() if profile['id'] in card.profiles())
+        device = (physical.path / 'device').read_text().strip()[2:]
         cards = (await self.cloud.raw('listGpuCards')).get('gpucard', [])
-        card = next((c for c in cards if c.get('deviceid') == (self.host.path / 'device').read_text().strip()[2:]), None)
+        card = next((c for c in cards if c.get('deviceid') == device), None)
         if not card:
             raise PermissionError('Physical GPU card has not been discovered by CloudStack')
         profiles = (await self.cloud.raw('listVgpuProfiles', {'gpucardid': card['id']})).get('vgpuprofile', [])
@@ -351,7 +424,8 @@ class Controller:
         chain = self.chain(domains, agent['domain_id'])
         policy = effective_policy(chain, self.journal.policies())
         if profile not in policy['profiles'] or policy['max_allocations'] == 0:
-            raise PermissionError('GPU profile or allocation is denied by an ancestor domain policy')
+            raise PermissionError('GPU profile or allocation is denied by an ancestor domain policy'
+                                  + (f' (whole GPUs need the profile "{PASSTHROUGH}")' if profile == PASSTHROUGH else ''))
         if agent['id'] not in {APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT} and not policy['subgroup_requests']:
             raise PermissionError('Subgroup GPU capacity requests are disabled by an ancestor policy')
         await self.quota_enforced(chain)
@@ -403,6 +477,46 @@ class Controller:
         if any(inventory.get(item, {}).get('managedstate') != 'Managed' for item in items):
             raise RuntimeError('CloudStack did not take the unused GPU devices back')
 
+    async def assert_not_sliced(self, offering):
+        """CloudStack never gives away a whole card on which it has discovered slices; refuse while it missed some."""
+        sliced = {gpu['address'] for gpu in self.host.gpus() if gpu['slices']}
+        for card in whole_cards(await self.host_devices()):
+            if (card.get('vgpuprofileid') == offering['vgpuprofileid'] and card.get('gpudevicetype') != 'VGPUOnly'
+                    and card.get('state') == 'Free' and card.get('managedstate') == 'Managed'
+                    and pci_address(card['busaddress']) in sliced):
+                raise PermissionError(f"CloudStack still offers GPU {card['busaddress']} as a whole although it carries vGPU slices; "
+                                      'an administrator must rediscover the GPU devices of the host first')
+
+    async def slicing_plan(self, profile, needed, devices, attached, assert_unused):
+        """The GPUs that take the missing slices, and the unused slices of another size that must go first.
+
+        A GPU with room is used before any other is changed; a GPU whose slices may not go is skipped if another one can.
+        """
+        held = {pci_address(card['busaddress']) for card in whole_cards(await self.host_devices()) if card.get('virtualmachineid')}
+        cards = [card for card in self.host.cards() if profile in card.profiles() and not {card.address(), card.parent} & (held | attached)]
+        if not cards:
+            raise PermissionError('The physical GPU is given to a VM as a whole; no pool changes are permitted')
+        different = {card.parent: [item for item in card.devices() if item in devices and devices[item]['profile'] != profile]
+                     for card in cards}
+        targets = [card for card in cards if not different[card.parent]]
+        room, removed, refusal = sum(card.profiles()[profile]['available'] for card in targets), [], None
+        gain = {card.parent: card.profiles()[profile]['maximum'] - len(card.devices()) + len(different[card.parent])
+                for card in cards if different[card.parent]}
+        for card in sorted((card for card in cards if card.parent in gain), key=lambda card: -gain[card.parent]):
+            if room >= needed:
+                break
+            try:
+                await assert_unused(different[card.parent])
+            except PermissionError as exc:
+                refusal = refusal or exc
+                continue
+            targets.append(card)
+            removed += different[card.parent]
+            room += gain[card.parent]
+        if room < needed and (refusal or len(cards) > 1):
+            raise refusal or PermissionError('The physical GPUs do not have enough capacity for the requested profile')
+        return targets, removed
+
     async def prepare(self, identifier, agent, profile, count, policy, permitted):
         await self.cloud.raw('discoverGpuDevices', {'id': self.host_id})
         devices = self.host.devices()
@@ -433,8 +547,9 @@ class Controller:
             raise PermissionError('Owned capacity is unmanaged/reserved; an administrator must reconcile it before allocation')
         if len(free) >= count:
             return
-        different = [item for item, host in devices.items() if host['profile'] != profile]
-        if different:
+        needed = count - len(free)
+
+        async def assert_unused(different):
             if not policy['reconfigure_unused']:
                 raise PermissionError('Unused GPU pool reconfiguration is not permitted by every ancestor policy')
             foreign = [item for item in different if item not in owners or owners[item]['domain_id'] not in permitted]
@@ -446,6 +561,8 @@ class Controller:
                 owner = owners[item]['domain_id']
                 if not effective_policy(self.chain(await self.domains(), owner), self.journal.policies())['reconfigure_unused']:
                     raise PermissionError('The device owner’s effective policy forbids pool reconfiguration')
+        targets, different = await self.slicing_plan(profile, needed, devices, attached, assert_unused)
+        if different:
             # Look before changing anything, and again afterwards: a job may appear in between.
             await self.jobs_finished()
             # A resumed plan may already have changed something; the undo below must not erase that.
@@ -468,8 +585,7 @@ class Controller:
                 await self.host.remove(item)
                 await self.cloud.raw('deleteGpuDevice', {'ids': device['id']})
                 self.journal.write('DELETE FROM pools WHERE uuid=?', (item,))
-        available = self.host.profiles()[profile]['available']
-        needed = count - len(free)
+        available = sum(card.profiles()[profile]['available'] for card in targets)
         if needed > available:
             raise PermissionError('The physical GPU does not have enough capacity for the requested profile')
         for number in range(count):
@@ -484,7 +600,10 @@ class Controller:
             if item in self.host.devices():
                 continue
             self.journal.write('UPDATE operations SET changed=1 WHERE id=?', (identifier,))
-            await self.host.create(item, profile)
+            # An interrupted creation continues on the GPU where it began.
+            card = (next((c for c in self.host.cards() if c.defined(item)), None)
+                    or next((c for c in targets if c.profiles()[profile]['available'] > 0), targets[0]))
+            await card.create(item, profile)
             needed -= 1
         await self.cloud.raw('discoverGpuDevices', {'id': self.host_id})
         final = await self.inventory()
@@ -683,8 +802,12 @@ class Controller:
         if vm and vm.get('serviceofferingid') != native_id:
             current = next((o for o in (await cloud.raw('listServiceOfferings', {'id': vm['serviceofferingid']})).get(
                 'serviceoffering', []) if o['id'] == vm['serviceofferingid']), None)
-        name = (offering if required else current or {}).get('vgpuprofilename')
-        profile = next((p['id'] for p in self.host.profiles().values() if p['name'] == name), None)
+        used = offering if required else current or {}
+        if preflight and is_passthrough(used):  # The hub only asks: CloudStack alone prepares and assigns whole GPUs.
+            await self.assert_not_sliced(used)
+            profile = PASSTHROUGH
+        else:
+            profile = next((p['id'] for p in self.host.profiles().values() if p['name'] == used.get('vgpuprofilename')), None)
         if not profile:
             raise PermissionError('The offering does not reference an actual mediated profile on this physical GPU')
         policy, permitted = await self.authorize(agent, profile)
@@ -810,7 +933,11 @@ class Controller:
         if action == 'profiles':
             if not self.service.store.one("SELECT 1 FROM chat_runs WHERE id=? AND status='running'", (request['run_id'],)):
                 raise PermissionError('Host vGPU profiles are listed only to an active agent run')
-            return [{'id': p['id'], 'name': p['name']} for p in self.host.profiles().values()]
+            return [{'id': p['id'], 'name': p['name']} for p in [*self.host.profiles().values(), PASSTHROUGH_PROFILE]]
+        if action == 'authorize':  # Only reads, so it need not wait for a running operation.
+            actor = await self.execution_actor(request)
+            await self.service.authorize(actor, request['agent_id'])
+            return await self.execute(request, preflight=True, actor=actor)
         async with self.lock:
             if action in {'result', 'recover'}:
                 return await self.owned_result(request, recover=action == 'recover')
@@ -834,4 +961,4 @@ class Controller:
                 return await self.reconcile(rows[0])
             actor = await self.execution_actor(request)
             await self.service.authorize(actor, request['agent_id'])
-            return await self.execute(request, preflight=action == 'authorize', actor=actor)
+            return await self.execute(request, actor=actor)

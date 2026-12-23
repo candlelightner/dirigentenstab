@@ -196,6 +196,20 @@ def test_gpu_automatic_setup_checks_opt_in_and_detects_local_hardware(tmp_path, 
     monkeypatch.setattr(installer.socket, 'getfqdn', lambda: 'test-host.local')
     installer.automatic()
     assert installed == [('0000:07:00.0', 'local-host')]
+    second = tmp_path / 'hardware' / '0000:41:00.0'
+    (second / 'mdev_supported_types' / 'nvidia-51').mkdir(parents=True)
+    with pytest.raises(RuntimeError, match='explicit local GPU_PARENT'):  # never guesses between two
+        installer.automatic()
+    env = tmp_path / '.env'
+    env.write_text('ENABLE_GPU_CONTROL=true\nGPU_PARENT=0000:07:00.0, 0000:41:00.0\n')
+    installer.automatic()
+    (second / 'mdev_supported_types' / 'nvidia-51').rmdir()  # with a VM as a whole during an update
+    installer.automatic()
+    assert installed[1:] == [('0000:07:00.0,0000:41:00.0', 'local-host')] * 2
+    for wrong in ('0000:41:00.0', '0000:07:00.0,0000:99:00.0'):
+        env.write_text(f'ENABLE_GPU_CONTROL=true\nGPU_PARENT={wrong}\n')
+        with pytest.raises(RuntimeError, match='explicit local GPU_PARENT'):
+            installer.automatic()
 
 
 def test_test_runner_manifest_computation_and_invalidation(tmp_path):
