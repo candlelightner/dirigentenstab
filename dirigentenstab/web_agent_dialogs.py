@@ -11,7 +11,7 @@ from . import agent_setup, shell_image
 from .diagnostics import diagnose
 from .gpu import FLAG_LABELS, FLAGS, PASSTHROUGH, describe_plan
 from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT
-from .web_admin_dialogs import confirm_delete, settings_card, tabbed
+from .web_admin_dialogs import confirm_delete, lock_fields, settings_card, tabbed
 from .web_resources import ago
 from .web_sidebar import agent_label
 from .web_mcp_export import keys_panel
@@ -519,6 +519,7 @@ def setup_agent_dialogs(ctx):
             choices = {key: set(row['tools']) for key, row in servers.items()}
             catalogues, checkboxes = {}, {}
             displayed, ready, generation = None, None, 0
+            form_server = None  # whose settings the form holds; None while they load
 
             def remember():
                 if displayed and (catalogues.get(displayed) or '*' not in choices.get(displayed, set())):
@@ -538,7 +539,13 @@ def setup_agent_dialogs(ctx):
                             ui.label(catalogue.get(tool_name, '(unavailable)')).classes(
                                 'text-sm whitespace-pre-wrap break-words')
 
+            def server_fields():
+                return (agent_enabled, *((name, url, token, clear_token, enabled, save_server_button) if manage else ()))
+
             def load():
+                nonlocal form_server
+                form_server = selected.value
+                lock_fields(server_fields(), False)
                 row = servers.get(selected.value, {})
                 if manage:
                     name.set_value(row.get('name', ''))
@@ -586,16 +593,22 @@ def setup_agent_dialogs(ctx):
                         refresh_tools.enable()
 
             async def selection_changed():
-                await actor()
-                if dialog.is_deleted:
-                    return
-                remember()
-                load()
+                nonlocal form_server
+                if selected.value != form_server:  # else save_server() has just filled the form
+                    form_server = None
+                    lock_fields(server_fields(), True)
+                    await actor()
+                    if dialog.is_deleted or selected.value == form_server:
+                        return
+                    remember()
+                    load()
                 await discover()
 
             async def save_server():
                 nonlocal generation, ready
                 previous = selected.value
+                if previous != form_server:
+                    raise ValueError('The chosen server is not loaded. Wait a moment or choose it again.')
                 values = ((name.value or '').strip(), (url.value or '').strip(),
                           '' if clear_token.value else token.value or None, bool(enabled.value))
                 remember()
@@ -666,7 +679,8 @@ def setup_agent_dialogs(ctx):
                     return
                 servers.pop(server_id, None)
                 choices.pop(server_id, None)
-                selected.set_options({'': 'New server', **{key: row['name'] for key, row in servers.items()}}, value='')
+                selected.set_options({'': 'New server', **{key: row['name'] for key, row in servers.items()}},
+                                     value='' if selected.value == server_id else selected.value)
                 ui.notify('MCP server deleted.', type='positive')
 
             selected.on_value_change(lambda: protect(selection_changed))
