@@ -504,6 +504,16 @@ def main():
         return await restore(self, identity, conversation_id, **options)
     runtime_module.Runtime.restore = held_restore
     auth = Auth(service)
+    identity_of = auth.identity
+
+    async def held_identity(token, renew=True):
+        # A slow permission check: the next one that a user action makes waits until the file held-identity is gone.
+        if renew and (args.state_dir / 'hold-identity').exists():
+            (args.state_dir / 'hold-identity').rename(args.state_dir / 'held-identity')
+            while (args.state_dir / 'held-identity').exists():  # noqa: ASYNC110 - as above
+                await asyncio.sleep(0.05)
+        return await identity_of(token, renew)
+    auth.identity = held_identity
     real_model = runtime_module.build_model  # used for Claude: a test points it at scripts/fake_anthropic.py
     runtime_module.build_model = lambda provider, *args: (
         real_model(provider, *args) if provider['protocol'] == 'anthropic' else

@@ -2426,6 +2426,13 @@ async def test_sidebar_domain_toggle_and_add_agent_entry_point(browser_app, widt
         await browser.close()
 
 
+async def open_advanced(page):
+    await page.get_by_text('Advanced settings', exact=True).click()
+    # Until it is fully open its content moves: a click meant for a button inside can miss it.
+    await playwright.expect(page.locator('.q-expansion-item', has_text='Advanced settings').locator(
+        '.q-expansion-item__content')).not_to_have_attribute('style', re.compile('display|height'))
+
+
 async def test_browser_provider_headers_persist_stay_masked_and_can_be_removed(browser_app):
     from dirigentenstab.store import Store
 
@@ -2442,7 +2449,8 @@ async def test_browser_provider_headers_persist_stay_masked_and_can_be_removed(b
             await page.get_by_role('button', name='Model providers', exact=True).click()
             await page.get_by_label('Provider', exact=True).click()
             await page.get_by_role('option', name='Local fixture', exact=True).click()
-            await page.get_by_text('Advanced settings', exact=True).click()
+            await playwright.expect(page.get_by_label('Name', exact=True)).to_have_value('Local fixture')
+            await open_advanced(page)
 
         await open_provider()
         await page.get_by_role('button', name='Add header', exact=True).click()
@@ -2469,6 +2477,156 @@ async def test_browser_provider_headers_persist_stay_masked_and_can_be_removed(b
                 break
             await page.wait_for_timeout(100)
         assert store.one("SELECT extra_headers FROM providers WHERE id='fixture'")['extra_headers'] is None
+        await browser.close()
+
+
+async def test_browser_provider_form_takes_no_input_until_the_chosen_provider_is_loaded(browser_app):
+    from dirigentenstab.store import Store
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    for provider, address in (('alpha', 'http://alpha/v1'), ('beta', 'http://beta/v1')):
+        store.execute("INSERT INTO providers(id,name,base_url,api_key,protocol,default_model,extra_headers) VALUES(?,?,?,?,'chat','m',?)",
+                      (provider, provider.title(), address, store.seal(provider + '-key'), store.seal({'x-' + provider: 'v'})))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        await login(page, url)
+        await open_sidebar(page)
+        await page.get_by_role('button', name='Settings', exact=True).click()
+        await page.get_by_role('button', name='Model providers', exact=True).click()
+        dialog = page.get_by_role('dialog').first
+        name, key = dialog.get_by_label('Name', exact=True), dialog.get_by_label('API key (blank keeps existing)', exact=True)
+        add, save = (dialog.get_by_role('button', name=text, exact=True).first for text in ('Add header', 'Save'))
+
+        async def choose(provider):
+            await dialog.get_by_label('Provider', exact=True).click()
+            await page.get_by_role('option', name=provider, exact=True).click()
+            await page.get_by_role('listbox').wait_for(state='hidden')
+
+        await open_advanced(page)
+        await choose('Local fixture')
+        await playwright.expect(name).to_have_value('Local fixture')
+        await dialog.get_by_role('button', name='Discover models', exact=True).click()
+        await dialog.get_by_text(re.compile(r'^\d+ model\(s\) discovered')).wait_for()
+        await dialog.get_by_label('Discovered models', exact=True).click()
+        await page.get_by_role('option').first.click()
+        await page.get_by_role('listbox').wait_for(state='hidden')
+        await choose('Alpha')
+        await playwright.expect(name).to_have_value('Alpha')
+        await playwright.expect(dialog.get_by_label('Default model / test model', exact=True)).to_have_value('m')
+        (state / 'hold-identity').touch()
+        await choose('Beta')
+        await playwright.expect(name).not_to_be_editable()
+        await choose('Alpha')
+        await playwright.expect(name).to_be_editable()
+        (state / 'held-identity').unlink()  # the late answer for Beta changes nothing any more
+        await name.fill('Alpha renamed')
+        await key.fill('typed-for-alpha')
+        (state / 'hold-identity').touch()
+        await choose('Beta')
+        # While the check runs the form still holds the values of Alpha: nothing can be typed, added or saved.
+        await save.dispatch_event('click')  # as a click that was already on its way
+        await page.get_by_text('The chosen provider is not loaded', exact=False).wait_for()
+        for field in (name, key, dialog.get_by_label('Header name', exact=True)):
+            await playwright.expect(field).not_to_be_editable()
+        for button in (add, save):
+            await playwright.expect(button).to_have_js_property('inert', True)
+        (state / 'held-identity').unlink()
+        await playwright.expect(name).to_have_value('Beta')
+        await playwright.expect(key).to_have_value('')
+        await playwright.expect(dialog.get_by_label('Header name', exact=True)).to_have_count(1)
+        await playwright.expect(dialog.get_by_label('Header name', exact=True)).to_have_value('x-beta')
+        await add.click()
+        await playwright.expect(dialog.get_by_label('Header name', exact=True)).to_have_count(2)
+        await save.click()
+        await dialog.get_by_text('Provider saved.', exact=False).wait_for()
+        rows = {row['id']: row for row in store.all("SELECT * FROM providers WHERE id IN ('alpha','beta')")}
+        assert {i: (r['name'], r['base_url'], store.open(r['api_key']), store.open(r['extra_headers'])) for i, r in rows.items()} == {
+            'alpha': ('Alpha', 'http://alpha/v1', 'alpha-key', {'x-alpha': 'v'}),
+            'beta': ('Beta', 'http://beta/v1', 'beta-key', {'x-beta': 'v'})}
+        await browser.close()
+
+
+async def test_browser_provider_form_keeps_what_is_typed_while_a_new_provider_is_saved(browser_app):
+    from dirigentenstab.store import Store
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        await login(page, url)
+        await open_sidebar(page)
+        await page.get_by_role('button', name='Settings', exact=True).click()
+        await page.get_by_role('button', name='Model providers', exact=True).click()
+        dialog = page.get_by_role('dialog').first
+        key, save = dialog.get_by_label('API key (blank keeps existing)', exact=True), dialog.get_by_role('button', name='Save', exact=True).first
+        await open_advanced(page)
+        await dialog.get_by_label('Name', exact=True).fill('Gamma')
+        await dialog.get_by_label('Base URL (including /v1)', exact=True).fill('http://gamma/v1')
+        await key.fill('first-key')
+        (state / 'hold-identity').touch()
+        await save.click()
+        await playwright.expect(save).to_be_disabled()
+        await key.fill('second-key')
+        await dialog.get_by_role('button', name='Add header', exact=True).click()
+        header = dialog.get_by_label('Header value', exact=True)
+        await header.wait_for()  # the server has taken the click, so it has the key typed before it, too
+        (state / 'held-identity').unlink()
+        await playwright.expect(dialog.get_by_label('Provider', exact=True)).to_have_value('Gamma')
+        await dialog.get_by_text('Provider saved.', exact=False).wait_for()
+        assert store.open(store.one("SELECT api_key FROM providers WHERE name='Gamma'")['api_key']) == 'first-key'
+        await playwright.expect(key).to_have_value('second-key')
+        await playwright.expect(header).to_have_attribute('placeholder', '')
+        await playwright.expect(save).to_be_enabled()
+        await save.click()
+        await playwright.expect(key).to_have_value('')
+        assert store.open(store.one("SELECT api_key FROM providers WHERE name='Gamma'")['api_key']) == 'second-key'
+        await browser.close()
+
+
+async def test_browser_mcp_form_takes_no_input_until_the_chosen_server_is_loaded(browser_app):
+    from dirigentenstab.store import Store
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    for server in ('alpha', 'beta'):
+        store.execute('INSERT INTO mcp_servers(id,name,url,token) VALUES(?,?,?,?)',
+                      (server, server.title(), f'https://{server}.example/mcp', store.seal(server + '-token')))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        await login(page, url)
+        await open_configuration(page)
+        await open_tab(page, 'Tools')
+        await page.get_by_role('button', name='MCP tools', exact=True).click()
+        name, token = (page.get_by_label(text, exact=True) for text in ('Server name', 'API key / bearer token (blank keeps existing)'))
+        save = page.get_by_role('button', name='Save server settings', exact=True)
+
+        async def choose(server):
+            await page.get_by_label('MCP server', exact=True).click()
+            await page.get_by_role('option', name=server, exact=True).click()
+            await page.get_by_role('listbox').wait_for(state='hidden')
+
+        await playwright.expect(name).to_have_value('Alpha')
+        await page.get_by_text('2 tools available.', exact=False).wait_for()
+        await name.fill('Alpha renamed')
+        await token.fill('typed-for-alpha')
+        (state / 'hold-identity').touch()
+        await choose('Beta')
+        await save.dispatch_event('click')  # as a click that was already on its way
+        await page.get_by_text('The chosen server is not loaded', exact=False).wait_for()
+        for field in (name, token):
+            await playwright.expect(field).not_to_be_editable()
+        (state / 'held-identity').unlink()
+        await playwright.expect(name).to_have_value('Beta')
+        await playwright.expect(token).to_have_value('')
+        await page.get_by_text('2 tools available.', exact=False).wait_for()
+        await save.click()
+        await page.get_by_text('2 tools available.', exact=False).wait_for()
+        assert {r['id']: (r['name'], r['url'], store.open(r['token'])) for r in store.all('SELECT * FROM mcp_servers')} == {
+            'alpha': ('Alpha', 'https://alpha.example/mcp', 'alpha-token'), 'beta': ('Beta', 'https://beta.example/mcp', 'beta-token')}
         await browser.close()
 
 
@@ -4136,6 +4294,8 @@ async def test_browser_first_run_leads_from_the_first_provider_to_the_first_vm(b
                     ('Claude', 'Anthropic Messages (Claude)', 'https://api.anthropic.com/v1')):
                 await dialog.get_by_label('Preset (fills in protocol and address)', exact=True).click()
                 await page.get_by_role('option', name=preset, exact=True).click()
+                # Opened again while it still closes, the menu takes the focus back 0.3 s later, in the middle of a fill().
+                await page.get_by_role('listbox').wait_for(state='hidden')
                 await playwright.expect(dialog.get_by_label('Base URL (including /v1)', exact=True)).to_have_value(address)
                 await playwright.expect(dialog.get_by_label('Protocol', exact=True)).to_have_value(protocol)
             await playwright.expect(dialog.get_by_label('Name', exact=True)).to_have_value('')
@@ -4152,11 +4312,7 @@ async def test_browser_first_run_leads_from_the_first_provider_to_the_first_vm(b
             await playwright.expect(dialog.get_by_label('Preset (fills in protocol and address)', exact=True)).to_be_hidden()
             await dialog.get_by_label('API key (blank keeps existing)', exact=True).fill('test-key')
             await dialog.get_by_role('button', name='Discover models', exact=True).click()
-            try:
-                await dialog.get_by_text(re.compile(r'^3 model\(s\) discovered')).wait_for()
-            except playwright.TimeoutError as error:  # seen once in CI: "rejected the API key" although the page had sent it
-                raise AssertionError('The provider received ' + repr([
-                    (path, headers.get('x-api-key')) for path, headers in zip(claude.paths, claude.headers, strict=False)])) from error
+            await dialog.get_by_text(re.compile(r'^3 model\(s\) discovered')).wait_for()
             await dialog.get_by_role('button', name='Test tool calling', exact=True).click()
             await dialog.get_by_text(re.compile('Tool calling: True')).wait_for()
             await dialog.get_by_role('button', name='Close', exact=True).click()
