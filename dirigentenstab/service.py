@@ -1350,7 +1350,7 @@ class Service:
         elif identity.get('type') not in {1, 2}:
             raise PermissionError('A CloudStack administrator account is required')
         result = []
-        for row in self.store.all('SELECT id,creator_agent_id,name,description,revision,global_revision,shared_agent_ids,builtin FROM skills ORDER BY name,id'):
+        for row in self.store.all('SELECT id,creator_agent_id,name,description,revision,global_revision,shared_agent_ids,builtin FROM skills ORDER BY name,created,id'):
             global_shared = row['global_revision'] == row['revision']
             try:
                 creator = await self.agent(row['creator_agent_id'])
