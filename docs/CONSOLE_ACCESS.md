@@ -1,7 +1,8 @@
 # Persistent private Tailscale VM access
 
-The reference host routes authorized Tailscale clients through `tailscale0` and
-`dscloud0` to all IPv4 VMs in `10.253.80.0/24`, on all ports and protocols.
+The optional forwarding helper routes authorized Tailscale clients through
+`tailscale0` and `dscloud0` to all IPv4 VMs in the VM subnet (default
+`10.253.80.0/24`), on all ports and protocols.
 This includes current/future guest VMs and CloudStack system VMs such as the
 Console Proxy VM (CPVM). The CloudStack management interface remains a separate
 Tailscale Serve endpoint. No Tailscale installation inside guests is needed.
@@ -62,8 +63,8 @@ Docker ingress, bridged VM traffic or traffic from the application bridge.
 
 Client identity authorization remains with the **existing tailnet access policy**;
 `100.64.0.0/10` is an address range, not an authorization list. The helper neither
-grants tailnet permissions nor advertises additional routes. The existing route
-advertisement is `10.253.80.0/24`. The tailnet policy must allow the intended
+grants tailnet permissions nor advertises routes. Advertise the VM subnet
+(default `10.253.80.0/24`) from the host yourself. The tailnet policy must allow the intended
 users/devices to this subnet and desired ports. Linux clients must accept subnet
 routes (`tailscale set --accept-routes`).
 

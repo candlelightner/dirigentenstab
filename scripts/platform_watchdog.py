@@ -2,7 +2,7 @@
 """Root-run host watchdog: publish CloudStack platform health and repair one known agent failure.
 
 Read-only data sources: the CloudStack DB (root MySQL socket auth), the management API landing page,
-agent.properties, the GPU controller's journal (only reported, never changed), /proc/meminfo and the free space of the VM storage, database and Docker file systems. Low memory,
+agent.properties, the GPU controller's journal and the backup schedule (only reported, never changed), /proc/meminfo and the free space of the VM storage, database and Docker file systems. Low memory,
 swap or disk space is only reported: nothing is killed, stopped or freed.
 The only changes it ever makes are fixing the agent's management address (with a backup), restarting cloudstack-agent, restarting cloudstack-agent/cloudstack-management only when their JVM
 runs deleted Java files (a JDK upgrade replaced them; the JVM can no longer spawn processes) and only while no
@@ -41,6 +41,7 @@ PROPERTIES = Path('/etc/cloudstack/agent/agent.properties')
 MEMINFO = Path('/proc/meminfo')
 DOCKER_CONFIG = Path('/etc/docker/daemon.json')
 GPU_JOURNAL = Path('/var/lib/dirigentenstab/gpu-control.db')
+BACKUP_SCHEDULE = Path('/var/lib/dirigentenstab/backup-schedule.json')
 GPU_OPEN_SECONDS = 3600  # the controller itself ends an operation after 11 minutes
 GPU_ACTIONS = {'deployVirtualMachine': 'deployment', 'startVirtualMachine': 'start', 'stopVirtualMachine': 'stop',
                'rebootVirtualMachine': 'reboot', 'destroyVirtualMachine': 'deletion', 'recoverVirtualMachine': 'recovery',
@@ -227,6 +228,19 @@ def gpu_issues(now):
     return [f"GPU operation open for {f'{hours // 24} d' if hours >= 24 else f'{hours} h'}: "
             f"{GPU_ACTIONS.get(command, 'action')} of a VM. It blocks new GPU work and updates. "
             'Resources → GPUs → Reconcile.' for command, hours in ages]
+
+
+def backup_issues(now):
+    """The scheduled run itself writes until when the next good backup is due (maintenance.py, overdue_after)."""
+    try:
+        schedule = json.loads(BACKUP_SCHEDULE.read_text())
+    except FileNotFoundError:
+        return []
+    if now <= schedule['overdue']:
+        return []
+    last = schedule.get('last')
+    since = datetime.fromtimestamp(last['at']).strftime('last good one %Y-%m-%d %H:%M') if last else 'none has succeeded yet'
+    return [f'Scheduled backup overdue: {since}. Run `dirigentenstab schedule` on the host to see why.']
 
 
 def add_resources(status, sample, hosts):
@@ -455,6 +469,12 @@ def main(dry_run=False, now=None, collector=collect, restart=systemctl_restart, 
         status['healthy'] = status['healthy'] and not stuck
     except (OSError, sqlite3.Error, TypeError) as error:
         print(f'platform-watchdog: GPU journal unreadable: {error}', file=sys.stderr, flush=True)
+    try:
+        overdue = backup_issues(now)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        overdue = [f'Backup schedule unreadable: {type(error).__name__}']  # not silent: a backup may be missing
+    status['issues'] += overdue
+    status['healthy'] = status['healthy'] and not overdue
     if dry_run:
         print(json.dumps({'status': status, 'planned_actions': [{'action': a, 'detail': d} for a, d in steps]},
                          indent=2))

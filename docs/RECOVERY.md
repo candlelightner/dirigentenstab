@@ -1,21 +1,22 @@
 # Recovery and migration
 
-Keep the SQLite database and its encryption master key in **independent backups**. Losing the key makes encrypted credentials and conversations unrecoverable. Store a protected copy of `.env`, the TLS key/certificate, and root-private native installation state separately from public source code. Use your normal encrypted backup system; never commit these files.
+Keep the SQLite database and its encryption master key in **independent backups**. Losing the key makes encrypted credentials and conversations unrecoverable. Store a protected copy of `.env`, the TLS key/certificate, and root-private native installation state separately from public source code. Use your normal encrypted backup system; never commit these files. [BACKUP.md](BACKUP.md) describes regular backups of the app, CloudStack and the VM disks, their upload, and restoring to an empty server.
 
 ## Application backup and restore
 
-Run these on the host from the installation's checkout, as its owner and without sudo; they ask for sudo for the single steps that need it. Only one update, backup or restore can run at a time.
+Run these on the host from the installation's checkout, as its owner and without sudo; they ask for sudo for the single steps that need it. Only one update, backup or restore can run at a time; a scheduled backup waits up to an hour for its turn.
 
 ```sh
 .venv/bin/dirigentenstab backup            # to /var/lib/dirigentenstab/backups, readable by root only
 .venv/bin/dirigentenstab backup /media/usb # to a file or existing folder of your choice, owned by you
+.venv/bin/dirigentenstab schedule 01:00 --to /mnt/backup/dirigentenstab   # regularly; see BACKUP.md
 .venv/bin/dirigentenstab restore FILE
 .venv/bin/dirigentenstab doctor            # read-only checks; --no-sudo skips those that need root
 ```
 
 If the virtual environment is broken, use `python3 -m dirigentenstab.maintenance` instead of `.venv/bin/dirigentenstab`; `restore` then needs Ubuntu's `python3-cryptography`.
 
-**`backup`** writes one archive (mode 0600) while the app keeps running: a consistent, checked copy of the database, `.env`, the master key, the TLS certificate and key, and from the data volume `guest-assets` (binaries you approved for guests) and `transfers` (files agents fetched from guests). It prints the size of both folders; `--no-files` leaves them out. Links in them are skipped. **The archive contains the master key: whoever has it can read every stored credential and conversation.** Encrypt it before it leaves the host, and keep a copy elsewhere. Archives are never deleted automatically; `doctor` shows how many there are and their size. The archive does not contain CloudStack's databases, guest disks, `/var/lib/dirigentenstab/setup` or the GPU controller's state (see below).
+**`backup`** writes one archive (mode 0600) while the app keeps running: a consistent, checked copy of the database, `.env`, the master key, the TLS certificate and key, and from the data volume `guest-assets` (binaries you approved for guests) and `transfers` (files agents fetched from guests). It prints the size of both folders; `--no-files` leaves them out. Links in them are skipped. **The archive contains the master key: whoever has it can read every stored credential and conversation.** Encrypt it before it leaves the host, and keep a copy elsewhere. These archives are never deleted automatically; `doctor` shows how many there are and their size. The archive does not contain CloudStack's databases, guest disks, `/var/lib/dirigentenstab/setup` or the GPU controller's state (see below). [`schedule`](BACKUP.md) does the same at set times, adds CloudStack's databases and settings, and keeps a limited number of archives; `restore` accepts those too and takes only the app's part from them.
 
 **`restore`** first checks the whole archive in a private folder: only the expected files and no links or outside paths, an intact database, a master key that opens it, a matching TLS pair, and a schema the installed release knows. Then it asks for confirmation, stops the app, replaces the current state, starts the app and checks its health. The installed release stays: only `IMAGE` is kept from the current `.env`, everything else comes from the backup. After restoring on another host, check the addresses and paths in `.env`. Everything written after the backup is gone from the running app, and unfinished conversations continue from their state in the backup, so check what their agents did since then.
 
@@ -31,7 +32,7 @@ The master key is never in the Docker image or the database. Do not generate a r
 .venv/bin/dirigentenstab update            # latest published release, or: update 0.1.43
 ```
 
-It checks first and changes nothing if a check fails: a clean checkout on `main`, free disk space, an intact database, no unfinished GPU operation, a healthy app (`--allow-unhealthy` skips only this) and the image download. Then it stops the app, writes a backup without the two folders, moves the checkout to the release's tag, sets only `IMAGE` in `.env`, starts the app and waits up to three minutes for `/healthz` through `PUBLIC_ORIGIN`. Only when that succeeds does it bring the virtual environment, an installed GPU helper and an installed, changed platform watchdog to the same release.
+It checks first and changes nothing if a check fails: a clean checkout on `main`, free disk space, an intact database, no unfinished GPU operation, a healthy app (`--allow-unhealthy` skips only this) and the image download. Then it stops the app, writes a backup without the two folders, moves the checkout to the release's tag, sets only `IMAGE` in `.env`, starts the app and waits up to three minutes for `/healthz` through `PUBLIC_ORIGIN`. Only when that succeeds does it bring the virtual environment, an installed GPU helper, an installed, changed platform watchdog and the program of an installed backup schedule to the same release.
 
 If the new release is not healthy, `update` returns to the previous image and checkout, and restores the database only if the new release had migrated it. The replaced database is kept as described above. The command then checks the previous release and exits with code 1.
 
@@ -49,7 +50,7 @@ mkdir -p .work && git show v0.1.43:dirigentenstab/maintenance.py > .work/mainten
 
 ### Going back later
 
-To leave a release that has already been used, set `IMAGE` in `.env` to the previous release and restore the backup made before the update; this sets aside everything written since. Then run `git reset --keep v<previous>` and, if installed, refresh the GPU helper with `sudo .venv/bin/python scripts/install_gpu_helper.py --auto`. A release that does not know the database's schema refuses to open it (releases up to 0.1.42 do not check).
+To leave a release that has already been used, set `IMAGE` in `.env` to the previous release and restore the backup made before the update; this sets aside everything written since. Then run `git reset --keep v<previous>` and, if installed, refresh the GPU helper with `sudo .venv/bin/python scripts/install_gpu_helper.py --auto`. A release that does not know the database's schema refuses to open it (releases up to 0.1.42 do not check). An installed [backup schedule](BACKUP.md) keeps running on a release that does not have this command.
 
 ### Updating by hand
 
@@ -58,7 +59,7 @@ Migrations run transactionally from numbered SQL files. Before applying one to a
 1. Check that no GPU operation is unfinished, back up `.env`, the database and the secrets, and note the current `IMAGE`.
 2. `git pull --ff-only`, `docker pull` the release image, set only `IMAGE`, then `docker compose up -d app`.
 3. Check `/healthz` through `PUBLIC_ORIGIN`.
-4. Only then refresh the GPU helper and the watchdog with their installers, if installed. The helper opens the same database: a newer one would migrate it under the old app, an older one refuses a newer schema.
+4. Only then refresh the GPU helper and the watchdog with their installers, if installed, and repeat `dirigentenstab schedule` with its time if `doctor` says that the scheduled backup is not the checkout's version. The helper opens the same database: a newer one would migrate it under the old app, an older one refuses a newer schema.
 
 To go back over a migration by hand, which discards everything written after the upgrade:
 
@@ -141,19 +142,15 @@ Run Dirigentenstab alongside Agentor on a different local port until authenticat
 
 Recreate a workload as a CloudStack-managed VM, transfer application data at its own supported consistency boundary, validate the new workload, and cut over only that workload's endpoint. Maintain a tested route back to the old instance until its data has been reconciled. An image conversion/import needs CloudStack's supported import tools and an explicit administrator review of guest hardware, networking and data consistency. Group agents must never recreate legacy arbitrary host directory shares.
 
-Retire Agentor/Incus only after all workloads are verified and backups/recovery have been exercised. The implementation preserves the existing Agentor container, its running administrative VM, Cloudflare Tunnel, Tailscale and host SSH; deployment of the new application alone is not evidence that migration has finished.
+Retire Agentor/Incus only after all workloads are verified and backups/recovery have been exercised. Installing Dirigentenstab leaves existing containers, VMs, tunnels and host SSH as they are; deploying it alone does not mean that the migration has finished.
 
 The approved workspace-and-history import follows [MIGRATION.md](MIGRATION.md) and [HISTORY_MIGRATION.md](HISTORY_MIGRATION.md). It retains legacy operating-system disks for rollback. Include the migration manifest, dedicated external CloudStack primary pool, encrypted original archives and per-file verification reports in the backup inventory. The application's SQLite database alone does not contain guest workspace disks. Restore the native CloudStack databases and every corresponding primary-storage filesystem together; never format or replace the external filesystem while recovering a management service.
 
-### Verified legacy inventory
+### Legacy inventory
 
 `sudo python3 scripts/migration_inventory.py` collects metadata only and writes a root-private inventory under native setup state. It reads container mounts, Incus device/volume metadata, disk file sizes, and SQLite schema/row counts. It does not read conversation rows, credential contents, guest files or shared-directory contents, and does not stop, snapshot, export, mount or modify a legacy VM.
 
-The reference deployment contains **nine legacy VMs: one running and eight stopped**, with nine root disk files and **54 additional custom storage volumes**. Of those custom volumes, 23 have recorded references and 31 do not. Unattached volumes remain retained data; they are not automatically considered disposable. Root disk files account for approximately 68 GiB of allocated space, before custom-volume data and backups.
-
-Seven legacy workers depend on host-mounted shared credential/configuration/data directories, and two also have a host shared-skills mount: **23 host-path device attachments across four distinct sources**. The legacy authentication database has four tables and one human identity; its sessions and account records are not CloudStack identities and cannot be copied into Dirigentenstab's session database. Historical agent state/workspace data are held separately from the VM root disks. Therefore, importing only root disks would omit required data, and reproducing the old credential/host mounts would violate the new guest boundary.
-
-A safe cutover must inventory each workload's root disk **and every attached custom volume**, retain the unattached volumes and original backups, establish a workload-specific consistency boundary, and transfer the approved workspace/application datasets into guest-owned storage. Reconfigure providers and human identities through the new platform rather than copying legacy host credential directories into guests. Validate the workload and its data in CloudStack, then change only its endpoint while retaining a rollback route. The existing running administrator requires its own tested replacement before shutdown. This inventory phase is complete; legacy workload and conversation migration are explicitly **not complete** until those checks and transfers are performed.
+A safe cutover must inventory each workload's root disk **and every attached custom volume**, retain the unattached volumes (they are not automatically disposable) and original backups, establish a workload-specific consistency boundary, and transfer the approved workspace/application datasets into guest-owned storage. Importing only root disks can omit required data, and reproducing host-mounted credential or data directories would violate the new guest boundary. Legacy sessions and account records are not CloudStack identities: reconfigure providers and human identities through the new platform rather than copying host credential directories into guests. Validate the workload and its data in CloudStack, then change only its endpoint while retaining a rollback route. A workload that is still needed for administration requires its own tested replacement before shutdown.
 
 ## Platform watchdog
 
@@ -167,6 +164,7 @@ A safe cutover must inventory each workload's root disk **and every attached cus
 
 - **Host resources**: `MemAvailable` and swap from `/proc/meminfo`, and free space of the VM storage (`local.storage.path` from `agent.properties`, else `/var/lib/libvirt/images`), database (`/var/lib/mysql`) and Docker (`data-root`, else `/var/lib/docker`) file systems; folders on one file system are reported together.
 - **GPU operations**: every operation in the GPU controller's journal (`/var/lib/dirigentenstab/gpu-control.db`, opened read-only) that has been `preparing`, `dispatching` or `reconciliation` for more than an hour, for example `GPU operation open for 35 d: start of a VM. It blocks new GPU work and updates. Resources → GPUs → Reconcile.` It sets `healthy` to false, so the owner banner and `doctor` show it. VMs and agents are not named, because every agent can read this status. Without a journal nothing is reported; a locked or damaged one is only noted in the watchdog's own log.
+- **Scheduled backup**: when a [schedule](BACKUP.md) is installed and two runs in a row have brought no good backup (at least six hours), the issue `Scheduled backup overdue: ...` sets `healthy` to false. Every run stores in `/var/lib/dirigentenstab/backup-schedule.json` until when the next good one is due. The message names neither the folder nor the cause, because every agent can read this status; `dirigentenstab schedule` shows both. Without a schedule nothing is reported.
 
 **Low resources** are only reported, never acted on: the watchdog kills, stops and frees nothing. A value past its limit is listed first in `issues`, sets `healthy` to false (so the owner banner and `doctor` show it), and for memory makes the hub refuse new VM deployments, starts and scale-ups that would not fit.
 
@@ -178,7 +176,7 @@ A safe cutover must inventory each workload's root disk **and every attached cus
 
 After changing a limit, run the installer below again; it takes effect at the next run of the timer. When a refusal is wrong for your host, lower `HOST_MIN_AVAILABLE_MEMORY_MB` (0 disables the reserve, not the check that the VM fits). Stop and delete are never refused.
 
-**What it fixes.** Only when the host it runs on has not been `Up` for 3 minutes (matched by name or by the management address; another host being down is reported, never repaired from here): if `/etc/cloudstack/agent/agent.properties` `host=` does not start with the management address (`CLOUDSTACK_GATEWAY`), it saves `agent.properties.bak-<UTC timestamp>` and sets `host=<address>@static` (an unattended-upgrade once left `10.0.0.203`, which the agent certificate does not cover); then it restarts `cloudstack-agent`, at most once per 15 minutes. Separately, a service whose JVM runs deleted Java files (see above) is restarted (`restart-stale-jvm`, `cloudstack-agent` or `cloudstack-management`, per unit at most once per 15 minutes), but only while no CloudStack async job created in the last 30 minutes is in progress; the issue text then says `restart deferred: N CloudStack jobs running`. It never restarts `nfs-server` and never touches VMs, volumes or the database. An unreachable API or non-running system VMs are reported only. Actions go to the journal (`journalctl -u dirigentenstab-platform-watchdog`) and to `actions`.
+**What it fixes.** Only when the host it runs on has not been `Up` for 3 minutes (matched by name or by the management address; another host being down is reported, never repaired from here): if `/etc/cloudstack/agent/agent.properties` `host=` does not start with the management address (`CLOUDSTACK_GATEWAY`), it saves `agent.properties.bak-<UTC timestamp>` and sets `host=<address>@static` (an unattended upgrade can leave the default-route address there, which the agent certificate does not cover); then it restarts `cloudstack-agent`, at most once per 15 minutes. Separately, a service whose JVM runs deleted Java files (see above) is restarted (`restart-stale-jvm`, `cloudstack-agent` or `cloudstack-management`, per unit at most once per 15 minutes), but only while no CloudStack async job created in the last 30 minutes is in progress; the issue text then says `restart deferred: N CloudStack jobs running`. It never restarts `nfs-server` and never touches VMs, volumes or the database. An unreachable API or non-running system VMs are reported only. Actions go to the journal (`journalctl -u dirigentenstab-platform-watchdog`) and to `actions`.
 
 **Install** (root; restarts no CloudStack service): `setup.sh --install` does it, as does `setup.sh --existing` on a host that `--install` set up; on any other KVM host run `sudo python3 scripts/install_platform_watchdog.py`. `dirigentenstab update` keeps an installed watchdog current. Re-running is safe. Preview without changing anything: `sudo python3 scripts/platform_watchdog.py --dry-run`.
 
@@ -200,7 +198,7 @@ After changing a limit, run the installer below again; it takes effect at the ne
  "actions": [{"at": 1767225180.0, "action": "restart-cloudstack-agent", "result": "restarted"}]}
 ```
 
-`secondary_nfs` is `{"nfsd_threads": <configured>, "blocked": <nfsd threads in D state>, "stuck": <bool>}`. `healthy` is false whenever `issues` names a host, API, system-VM, stale-JVM, stuck-NFS, low-resource or open GPU operation problem; capacity issues alone do not flip it. `since` is when the watchdog first saw that host status. A stale `updated` (older than a few minutes) means the watchdog itself is not running. If the database cannot be read, `issues` says so and no remediation is attempted.
+`secondary_nfs` is `{"nfsd_threads": <configured>, "blocked": <nfsd threads in D state>, "stuck": <bool>}`. `healthy` is false whenever `issues` names a host, API, system-VM, stale-JVM, stuck-NFS, low-resource, open GPU operation or overdue backup problem; capacity issues alone do not flip it. `since` is when the watchdog first saw that host status. A stale `updated` (older than a few minutes) means the watchdog itself is not running. If the database cannot be read, `issues` says so and no remediation is attempted.
 
 ## Template or snapshot copy hangs on secondary storage
 
@@ -214,15 +212,19 @@ After changing a limit, run the installer below again; it takes effect at the ne
 
 **Hung nfsd control.** The watchdog never touches `/proc/fs/nfsd/threads` itself; it reads and writes it through a `cat`/`tee` child with a 5 s timeout and never waits for a timed-out child (a D-state process cannot be killed). A timeout, or a leftover D-state reader from an earlier run, is reported at once as stuck NFS (`secondary_nfs.nfsd_threads` null, issue "nfsd control interface hung"), `healthy` false, and no thread raise is attempted. Status keeps updating. The unit uses `KillMode=process` so systemd does not wait on an unkillable reader.
 
-### Loopback NFS deadlock (2026-11-14)
+### Loopback NFS deadlock under memory pressure
 
-One nfsd thread held an ext4 inode lock, entered direct reclaim and waited on an NFS COMMIT for the loopback mount; the other threads blocked on that lock. A later `nfs-server` restart (needrestart) then hung in `svc_set_num_threads` holding the nfsd mutex, so `/proc/fs/nfsd/threads` blocked forever.
+An nfsd thread that holds an ext4 inode lock can enter direct reclaim and wait on an NFS COMMIT for the loopback mount while the other threads block on that lock. An `nfs-server` restart in this state (for example by needrestart after an upgrade) can hang in `svc_set_num_threads` holding the nfsd mutex, so `/proc/fs/nfsd/threads` blocks forever.
 
 1. Confirm via nfsd thread stacks (`sudo cat /proc/<pid>/stack`): one in `nfs_wb_folio`/`wait_on_commit` under `ext4_buffered_write_iter`, the rest in `ext4_buffered_write_iter`.
 2. `sudo umount -f <secondary mount under /mnt/>`. It answers "device is busy" but aborts the pending RPCs and clears the deadlock.
 3. Check `nfs-server` is active, kill leftover CloudStack agent `find / -type d -name vmware-vix-disklib-distrib` processes, then `sudo systemctl restart cloudstack-agent`.
 
-Host hardening already in place: `/etc/needrestart/conf.d/dirigentenstab-platform.conf` (no auto-restart of nfs-server, nfs-*, rpcbind, cloudstack-*, libvirt*), `/etc/sysctl.d/90-loopback-nfs-headroom.conf` (`vm.min_free_kbytes = 262144`), and `vddk.lib.dir=/opt/cloudstack-vddk-stub` in `agent.properties`. CloudStack 4.23 runs `find /` for VDDK on every agent connect; without a valid dir (`lib64/libvixDiskLib.so`) it hangs on a wedged NFS mount, the management server times out after 120 s and the host stays Alert.
+Optional host hardening, which setup does not apply:
+
+- A needrestart drop-in in `/etc/needrestart/conf.d/` that keeps `nfs-server`, `nfs-*`, `rpcbind`, `cloudstack-*` and `libvirt*` from being restarted automatically.
+- More reclaim headroom, for example `vm.min_free_kbytes = 262144` in a file under `/etc/sysctl.d/`.
+- `vddk.lib.dir` in `agent.properties` pointing to a directory that contains `lib64/libvixDiskLib.so` (an empty stub is enough). CloudStack 4.23 runs `find /` for VDDK on every agent connect; without a valid directory it can hang on a wedged NFS mount, the management server times out after 120 s and the host stays Alert.
 
 ## Private templates and optional GPU preparation
 

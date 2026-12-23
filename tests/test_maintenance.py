@@ -1,9 +1,11 @@
 """Host maintenance commands against a real git checkout and database, with Docker, systemd and pip simulated."""
 import datetime
+import fcntl
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -26,6 +28,8 @@ SCHEMA = max(int(path.stem) for path in Path(maintenance.__file__).with_name('mi
 REAL_RUN, REAL_HEALTHY = maintenance.run, maintenance.healthy
 SETTINGS = ('PUBLIC_ORIGIN=https://hub.example:3000\nCLOUDSTACK_GATEWAY=10.0.0.1\n'
             'CLOUDSTACK_URL=http://${CLOUDSTACK_GATEWAY}:8080/client/api\nSESSION_SECONDS=43200\n')
+CALENDARS = {'01:00': (86400, 3600), '02:00': (86400, 7200), 'hourly': (3600, 0), '*-*-* 00/6:00:00': (21600, 0),
+             'weekly': (7 * 86400, 4 * 86400)}  # interval and offset from the epoch, in UTC
 
 
 def certificate(days=300):
@@ -47,6 +51,7 @@ class Host:
         self.root, self.data, self.base = base / 'checkout', base / 'volume/_data', base
         self.releases = {OLD: (SCHEMA, True), NEW: (SCHEMA, True)}
         self.image, self.commands, self.owners, self.fail, self.interrupt = OLD, [], {}, set(), None
+        self.mysql = ''
         self.active = {'dirigentenstab-gpu.socket', 'dirigentenstab-gpu.service',
                        'dirigentenstab-platform-watchdog.timer'}
         origin = base / 'origin.git'
@@ -59,6 +64,7 @@ class Host:
         (self.root / 'compose.yaml').touch()
         (self.root / 'dirigentenstab/migrations').mkdir(parents=True)
         (self.root / f'dirigentenstab/migrations/{SCHEMA:03}.sql').touch()
+        (self.root / 'dirigentenstab/maintenance.py').write_text(maintenance.SOURCE)
         (self.root / 'scripts').mkdir()
         for name in ('platform_watchdog.py', 'platform-watchdog.service', 'platform-watchdog.timer',
                      'network_config.py', 'gpu_helper.py', 'admin.py'):
@@ -141,10 +147,22 @@ class Host:
         if args[0] == 'git':
             return REAL_RUN(*args, check=check)
         if args[0] == sys.executable:  # a root step
-            assert sudo and source == maintenance.SOURCE
+            assert sudo and source == (self.root / 'dirigentenstab/maintenance.py').read_text()
             line = args[4]
             self.commands.append(line)
             result = maintenance.root_step(args[4], args[5])
+        elif 'systemd-analyze' in args:
+            if args[-1] not in CALENDARS:
+                assert not check
+                return None
+            (interval, offset), after = CALENDARS[args[-1]], int(args[5].removeprefix('--base-time=@'))
+            first = (after - offset) // interval * interval + offset
+            return '\n'.join(f'{"Next elapse" if i == 1 else f"Iteration #{i}"}: '
+                             f'{time.strftime("%a %Y-%m-%d %H:%M:%S UTC", time.gmtime(first + i * interval))}'
+                             for i in range(1, 1 + int(args[4].removeprefix('--iterations='))))
+        elif args[0] == 'mysql':
+            assert sudo and args[1] == '-NBe'
+            return self.mysql
         else:
             assert sudo == (args[:2] != ['systemctl', 'is-active'] and args[:2] != ['systemctl', 'is-failed']), line
             self.commands.append(line)
@@ -167,8 +185,10 @@ class Host:
                 result = None
             elif line.startswith('systemctl stop'):
                 self.active.discard(args[2])
-            elif line.startswith('systemctl start'):
+            elif line.startswith(('systemctl start', 'systemctl restart')):
                 self.active.add(args[2])
+            elif line.startswith('systemctl disable'):
+                self.active.discard(args[4])
             elif 'install_gpu_helper.py' in line:
                 # What the rule is about: the helper opens the database with this checkout's migrations.
                 assert self.image == maintenance.env_values(self.env())['IMAGE']
@@ -188,6 +208,8 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setattr(maintenance, 'BACKUPS', tmp_path / 'backups')
     monkeypatch.setattr(maintenance, 'GPU_JOURNAL', tmp_path / 'gpu-control.db')
     monkeypatch.setattr(maintenance, 'PLATFORM_STATUS', tmp_path / 'status.json')
+    monkeypatch.setattr(maintenance, 'SCHEDULE', tmp_path / 'state/backup-schedule.json')
+    monkeypatch.setattr(maintenance, 'CLOUDSTACK', tmp_path / 'etc-cloudstack')
     monkeypatch.setattr(maintenance, 'UNITS', tmp_path / 'units')
     monkeypatch.setattr(maintenance, 'LIBEXEC', tmp_path / 'libexec')
     monkeypatch.setattr(maintenance, 'HEALTH_SECONDS', -1)
@@ -205,18 +227,22 @@ def host(tmp_path, monkeypatch):
         signal.signal(number, handler)
 
 
+def release_lock():
+    """The lock ends with the process; the tests share one."""
+    for handle in Path('/proc/self/fd').iterdir():
+        try:
+            if handle.readlink() == maintenance.ROOT:
+                os.close(int(handle.name))
+        except OSError:
+            pass
+
+
 @pytest.fixture
 def call(monkeypatch, capsys):
     def call(*args):
         monkeypatch.setattr(sys, 'argv', ['dirigentenstab', *map(str, args)])
         code = maintenance.main() or 0
-        # The lock ends with the process; the tests share one.
-        for handle in Path('/proc/self/fd').iterdir():
-            try:
-                if handle.readlink() == maintenance.ROOT:
-                    os.close(int(handle.name))
-            except OSError:
-                pass
+        release_lock()
         return code, capsys.readouterr().out
     return call
 
@@ -702,3 +728,343 @@ def test_health_needs_the_apps_own_answer(monkeypatch):
 def test_env_values_resolve_references_and_quotes():
     assert maintenance.env_values('# A=1\nA=x # note\nexport B="${A} y"\nC=it\'s\nD=\n') == {
         'A': 'x', 'B': 'x y', 'C': "it's", 'D': ''}
+
+
+@pytest.fixture
+def folder(host):
+    (host.base / 'units').mkdir(exist_ok=True)
+    path = host.base / 'mnt'
+    path.mkdir(mode=0o700)
+    return path
+
+
+@pytest.fixture
+def due(host, monkeypatch, capsys):
+    """What systemd starts: the installed copy's `scheduled`, as root."""
+    def due(**environment):
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, 'argv', ['-', 'scheduled', '{}'])
+            for name, value in environment.items():
+                patch.setenv(name, value)
+            code = maintenance.root_main()
+        release_lock()
+        return code, capsys.readouterr().out
+    return due
+
+
+def made(folder):
+    return sorted(path.name for path in folder.glob('dirigentenstab-scheduled-*.tar'))
+
+
+def state(host):
+    return json.loads((host.base / 'state/backup-schedule.json').read_text())
+
+
+def test_schedule_is_installed_changed_shown_and_removed(host, call, folder, due):
+    assert 'There is no schedule' in call('schedule')[1]
+    assert 'Name the folder' in call('schedule', '01:00')[1]
+    code, output = call('schedule', '01:00', '--to', folder)
+    assert code == 0, output
+    assert 'reaches back about 7.0 days' in output and 'none yet' in output and 'contain the master key' in output
+    assert 'databases are not on this host' in output
+    timer, service = (host.base / f'units/dirigentenstab-backup.{kind}' for kind in ('timer', 'service'))
+    program = host.base / 'libexec/dirigentenstab-backup.py'
+    assert 'OnCalendar=01:00\nPersistent=true\n' in timer.read_text()
+    assert f'RequiresMountsFor={folder}\n' in service.read_text()
+    # The unattended run executes the root-owned copy and nothing from the checkout.
+    assert f'StandardInput=file:{program}\n' in service.read_text() and str(host.root) not in service.read_text()
+    assert '\nUser=root\n' in service.read_text()  # or there is no HOME, and mysqldump misses root's .my.cnf
+    assert program.read_text() == maintenance.SOURCE and program.stat().st_mode & 0o777 == 0o644
+    assert host.owners['.dirigentenstab-backup.py.new'] == host.owners['.dirigentenstab-backup.service.new'] == 0
+    assert (host.base / 'state/backup-schedule.json').stat().st_mode & 0o777 == 0o600
+    assert 'dirigentenstab-backup.timer' in host.active
+
+    assert due()[0] == 0
+    code, output = call('schedule', '*-*-* 00/6:00:00', '--keep', '4')
+    assert code == 0 and 'reaches back about 24 hours' in output and made(folder)[0] in output
+    assert 'OnCalendar=*-*-* 00/6:00:00\n' in timer.read_text() and state(host)['target'] == str(folder)
+    host.active.discard('dirigentenstab-backup.timer')
+    assert 'is not active' in call('schedule')[1]
+
+    other = host.base / 'other'
+    other.mkdir(mode=0o700)
+    assert call('schedule', 'hourly', '--to', other)[0] == 0
+    assert state(host)['keep'] == 4 and made(folder) and not (folder / maintenance.MARKER).exists()
+    code, output = call('schedule', 'off')
+    assert code == 0 and str(other) in output and 'dirigentenstab-backup.timer' not in host.active
+    assert not any(path.exists() for path in (timer, service, program, host.base / 'state/backup-schedule.json'))
+    assert made(folder) and 'There is no schedule' in call('schedule', 'off')[1]
+
+
+@pytest.mark.parametrize('arguments, message', [
+    (['nonsense', '--to', 'mnt'], 'does not understand'), (['01:00', '--to', 'missing'], 'does not exist'),
+    (['01:00', '--to', 'open'], 'nobody else can write'), (['01:00', '--to', 'link'], 'not a link'),
+    (['01:00', '--to', 'mnt', '--keep', '0'], 'at least 1'), (['01:00', '--to', 'a b'], 'without spaces'),
+    (['--keep', '3'], 'Give the time')])
+def test_bad_schedules_are_refused_before_anything_is_installed(host, call, folder, arguments, message, monkeypatch):
+    (host.base / 'open').mkdir()
+    (host.base / 'open').chmod(0o777)
+    (host.base / 'link').symlink_to(folder)
+    monkeypatch.chdir(host.base)
+    code, output = call('schedule', *arguments)
+    assert code == 1 and message in output, output
+    assert not (host.base / 'libexec').exists() and not list((host.base / 'units').iterdir())
+    assert not list(folder.iterdir()) and not (host.base / 'state').exists()
+
+
+def test_retention_deletes_only_the_schedules_own_archives(host, call, folder, due):
+    call('schedule', '01:00', '--to', folder, '--keep', '2')
+    own = [f'dirigentenstab-scheduled-20260101T00000{i}000000Z.tar' for i in range(4)]
+    foreign = ['dirigentenstab-20260101T000000000000Z.tar', 'mine.tar', 'dirigentenstab-scheduled-20260101.tar',
+               f'{own[0]}.part', f'copy-{own[0]}']
+    for name in (*own[:3], *foreign):
+        (folder / name).write_text('x')
+        (folder / name).chmod(0o600)
+    (folder / own[3]).symlink_to(folder / 'mine.tar')
+    killed = folder / f'{maintenance.SCRATCH}abcdefgh'
+    killed.mkdir(mode=0o700)
+    (killed / 'archive').write_text('half')
+    code, output = due()
+    assert code == 0, output
+    assert not killed.exists() and own[0] in output and own[1] in output
+    left = {path.name for path in folder.iterdir()}
+    [new] = left - {*foreign, *own, maintenance.MARKER}
+    assert left == {new, own[2], own[3], *foreign, maintenance.MARKER}
+    assert (folder / new).stat().st_mode & 0o777 == 0o600 and state(host)['last']['path'] == str(folder / new)
+
+
+def test_new_archive_is_kept_even_if_the_clock_went_back(host, call, folder, due):
+    call('schedule', '01:00', '--to', folder, '--keep', '1')
+    (folder / 'dirigentenstab-scheduled-20990101T000000000000Z.tar').write_text('x')
+    (folder / 'dirigentenstab-scheduled-20990101T000000000000Z.tar').chmod(0o600)
+    assert due()[0] == 0
+    assert [str(folder / name) for name in made(folder)] == [state(host)['last']['path']]
+
+
+def failing(host, folder, monkeypatch, how):
+    if how == 'space':
+        usage = shutil.disk_usage(folder)
+        monkeypatch.setattr(maintenance.shutil, 'disk_usage', lambda path: usage._replace(free=2000))
+    elif how == 'unmounted':  # the empty mount point under the drive
+        folder.rename(host.base / 'drive')
+        folder.mkdir(mode=0o700)
+    elif how == 'other owner':
+        folder.chmod(0o777)
+    elif how == 'docker':
+        host.fail = {'docker volume'}
+    elif how == 'damaged archive':
+        read = tarfile.TarFile.addfile
+
+        def addfile(tar, info, file=None):
+            if info.name == maintenance.DATABASE:
+                file = io.BytesIO(b'x' * info.size)
+            return read(tar, info, file)
+        monkeypatch.setattr(maintenance.tarfile.TarFile, 'addfile', addfile)
+
+
+@pytest.mark.parametrize('how, message', [
+    ('space', 'Not enough free disk space'), ('unmounted', 'Is its drive mounted?'),
+    ('other owner', 'Is its drive mounted?'), ('docker', 'Docker does not answer'),
+    ('damaged archive', 'could not be read back')])
+def test_failed_run_deletes_and_leaves_nothing(host, call, folder, due, monkeypatch, how, message):
+    call('schedule', '01:00', '--to', folder, '--keep', '1')
+    assert due()[0] == 0
+    before, good = made(folder), state(host)
+    failing(host, folder, monkeypatch, how)
+    code, output = due()
+    assert code == 1 and message in output, output
+    assert made(folder if how != 'unmounted' else host.base / 'drive') == before
+    assert not list(folder.glob('.dirigentenstab-????????')) and (how != 'unmounted' or not list(folder.iterdir()))
+    assert state(host)['last'] == good['last'] and state(host)['overdue'] == good['overdue']
+    assert message in state(host)['error']['text']
+
+
+def test_half_archive_is_never_visible_under_its_final_name(host, call, folder, due, monkeypatch):
+    call('schedule', '01:00', '--to', folder)
+    seen, check = [], maintenance.check_archive
+
+    def checking(path, database):
+        seen.append((made(folder), path.relative_to(folder).parts[0].startswith('.dirigentenstab-')))
+        check(path, database)
+    monkeypatch.setattr(maintenance, 'check_archive', checking)
+    assert due()[0] == 0
+    assert seen == [([], True)] and len(made(folder)) == 1
+
+    def killed(path, database):
+        os.kill(os.getpid(), signal.SIGTERM)
+    monkeypatch.setattr(maintenance, 'check_archive', killed)
+    assert due()[0] == 130  # systemd stops the unit, for example at shutdown
+    assert len(made(folder)) == 1 and not list(folder.glob('.dirigentenstab-????????'))
+
+
+@pytest.fixture
+def cloudstack(host, monkeypatch):
+    for name, content in (('management/db.properties', 'db.cloud.host=localhost\ndb.cloud.password=hidden\n'),
+                          ('management/key', 'k'), ('agent/agent.properties', 'zone=1\n')):
+        path = host.base / 'etc-cloudstack' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    host.mysql = 'cloud\t1000\ncloud_usage\t200'
+    tool = host.base / 'bin/mysqldump'
+    tool.parent.mkdir()
+    tool.write_text(f'#!/bin/sh\necho "$@" > {host.base}/dump-arguments\necho "CREATE DATABASE cloud;"\n'
+                    'echo "-- Dump completed on 2026-12-22"\n')
+    tool.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tool.parent}:{os.environ["PATH"]}')
+    return tool
+
+
+def test_archive_with_cloudstack_restores_the_app_only(host, call, folder, due, cloudstack):
+    add_files(host)
+    assert 'databases and settings are included' in call('schedule', '01:00', '--to', folder)[1]
+    code, output = due()
+    assert code == 0 and 'hidden' not in output, output
+    arguments = (host.base / 'dump-arguments').read_text().split()
+    assert '--single-transaction' in arguments and arguments[-3:] == ['--databases', 'cloud', 'cloud_usage']
+    [name] = made(folder)
+    with tarfile.open(folder / name) as tar:
+        names = tar.getnames()
+        assert {'cloudstack/databases.sql', 'cloudstack/etc/management/key', 'cloudstack/etc/agent/agent.properties',
+                'files/guest-assets/manifest.json', 'files/transfers/a1/report.txt', 'env', 'master_key'} <= set(names)
+        assert tar.extractfile('cloudstack/databases.sql').read().startswith(b'CREATE DATABASE')
+    host.write('after')
+    code, output = call('restore', folder / name, '--yes')
+    assert code == 0 and "CloudStack's databases" in output, output
+    assert host.written() == ['before', OLD]
+    assert (host.data / 'transfers/a1/report.txt').read_text() == 'kept'
+    assert not list(host.data.parent.rglob('databases.sql')) and not list(host.data.parent.rglob('agent.properties'))
+
+
+@pytest.mark.parametrize('script', ['echo half', 'echo "-- Dump completed"; exit 2'])
+def test_incomplete_cloudstack_dump_fails_the_run(host, call, folder, due, cloudstack, script):
+    call('schedule', '01:00', '--to', folder)
+    cloudstack.write_text(f'#!/bin/sh\n{script}\n')
+    code, output = due()
+    assert code == 1 and 'mysqldump did not finish' in output and not made(folder)
+
+
+def test_cloudstack_with_a_remote_database_is_left_out(host, call, folder, due, cloudstack):
+    (host.base / 'etc-cloudstack/management/db.properties').write_text('db.cloud.host=10.0.0.9\n')
+    call('schedule', '01:00', '--to', folder)
+    code, output = due()
+    assert code == 0 and 'not on this host' in output
+    with tarfile.open(folder / made(folder)[0]) as tar:
+        assert not any(name.startswith('cloudstack') for name in tar.getnames())
+
+
+def test_a_run_never_starts_beside_another_or_makes_up_for_one_due_meanwhile(host, call, folder, due, monkeypatch):
+    call('schedule', 'hourly', '--to', folder)
+    clock = [0]
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, 'argv', ['-', 'scheduled', '{}'])
+        patch.setattr(maintenance.time, 'monotonic', lambda: clock[0])
+        patch.setattr(maintenance.time, 'sleep', lambda seconds: clock.append(clock.pop() + seconds))
+        maintenance.lock()
+        with pytest.raises(maintenance.Problem, match='is running'):
+            maintenance.lock()  # the interactive commands do not wait
+        assert clock == [0] and maintenance.root_main() == 1
+        assert clock == [3600] and not made(folder) and 'error' not in state(host)
+        release_lock()
+    # systemd (before 257) starts the unit again as soon as a run that took longer than the interval has ended.
+    now = 1_800_000_000 // 3600 * 3600 + 600
+    monkeypatch.setattr(maintenance.time, 'time', lambda: now)
+    assert due(TRIGGER_UNIT='dirigentenstab-backup.timer')[0] == 0
+    assert 'Skipped' in due(TRIGGER_UNIT='dirigentenstab-backup.timer')[1] and len(made(folder)) == 1
+    assert due()[0] == 0 and len(made(folder)) == 2  # started by hand
+    now += 3600
+    assert due(TRIGGER_UNIT='dirigentenstab-backup.timer')[0] == 0 and len(made(folder)) == 3
+
+
+@pytest.mark.parametrize('calendar, hours', [('hourly', 6), ('*-*-* 00/6:00:00', 13), ('01:00', 49),
+                                             ('weekly', 14 * 24 + 1)])
+def test_a_backup_is_overdue_after_two_missed_runs(host, calendar, hours):
+    interval, offset = CALENDARS[calendar]
+    good = 2000 * 7 * 86400 + offset
+    assert maintenance.overdue_after(calendar, good) == good + hours * 3600
+
+
+@pytest.mark.parametrize('again', ['       Iter. #2:', '   Iteration #2:'])
+@pytest.mark.parametrize('local', [True, False])
+def test_next_runs_from_recorded_outputs(monkeypatch, again, local):
+    """As printed by systemd 255, and with the label from the source of 252; the expression's own date is no run."""
+    lines = ['  Original form: Fri 2027-1-1 0/12:0 UTC', 'Normalized form: Fri 2027-01-01 00/12:00:00 UTC']
+    for label, here, utc in (('    Next elapse:', 'Fri 2027-01-01 01:00:00 CET', 'Fri 2027-01-01 00:00:00 UTC'),
+                             (again, 'Fri 2027-01-01 13:00:00 CET', 'Fri 2027-01-01 12:00:00 UTC')):
+        lines += [f'{label} {here}', f'       (in UTC): {utc}'] if local else [f'{label} {utc}']
+        lines.append('       From now: 1 week 2 days left')
+    monkeypatch.setattr(maintenance, 'run', lambda *args, **options: '\n'.join(lines))
+    assert maintenance.next_runs('Fri 2027-1-1 0/12:0 UTC', 0, 2) == [1798761600, 1798804800]
+    lines[1:] = ['Normalized form: Fri 2027-01-01 00:00:00 UTC', '    Next elapse: never']
+    assert maintenance.next_runs('Fri 2027-1-1 UTC', 0, 2) == []
+
+
+@pytest.mark.skipif(not shutil.which('systemd-analyze'), reason='needs systemd')
+@pytest.mark.parametrize('zone, first', [('UTC', 1798765200), ('Europe/Berlin', 1798761600),
+                                         ('Europe/London', 1798765200), ('Atlantic/Reykjavik', 1798765200)])
+def test_next_runs_are_read_from_systemd(monkeypatch, zone, first):
+    monkeypatch.setenv('TZ', zone)
+    assert maintenance.next_runs('01:00', 1798750000, 2) == [first, first + 86400]
+    assert maintenance.next_runs('2020-01-01', 1798750000, 2) == []
+    assert maintenance.next_runs('Fri 2027-01-01 00:00:00 UTC', 1798750000, 2) == [1798761600]
+    with pytest.raises(maintenance.Problem, match='does not understand'):
+        maintenance.next_runs('nonsense', 0, 1)
+
+
+def test_doctor_shows_the_scheduled_backup(host, call, network, folder, due, monkeypatch):
+    monkeypatch.setattr(maintenance, 'latest_release', lambda: '0.1.1')
+    assert 'ok    Scheduled backup: none set up' in call('doctor')[1]
+    call('schedule', '01:00', '--to', folder)
+    assert due()[0] == 0
+    code, output = call('doctor')
+    assert code == 0 and 'warn' not in output and 'ok    Scheduled backup: last good one' in output, output
+    host.fail = {'docker volume'}
+    due()
+    host.fail = set()
+    code, output = call('doctor')
+    assert code == 0 and 'warn  Scheduled backup: the run of' in output, output
+    later = time.time() + 3 * 86400
+    monkeypatch.setattr(maintenance.time, 'time', lambda: later)
+    code, output = call('doctor')
+    assert code == 1 and 'fail  Scheduled backup: overdue, last good one' in output, output
+    assert 'the backup is overdue' in call('schedule')[1]
+
+
+def test_a_scheduled_run_waits_for_another_command(host, call, folder, due, monkeypatch):
+    call('schedule', '01:00', '--to', folder)
+
+    def other():
+        handle = os.open(host.root, os.O_RDONLY)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        return handle
+    handle = other()
+    monkeypatch.setattr(maintenance.time, 'sleep', lambda seconds: os.close(handle))
+    assert due()[0] == 0 and len(made(folder)) == 1
+    handle = other()
+
+    def removed(seconds):
+        (host.base / 'state/backup-schedule.json').unlink()
+        os.close(handle)
+    monkeypatch.setattr(maintenance.time, 'sleep', removed)
+    code, output = due()
+    assert code == 0 and 'was removed' in output and len(made(folder)) == 1
+    assert not (host.base / 'state/backup-schedule.json').exists()
+
+
+def test_a_release_without_schedules_leaves_the_installed_one(host, call, folder, capsys):
+    """`update` can go to an older one when IMAGE is not a release, and a rollback when the checkout was pulled."""
+    call('schedule', '01:00', '--to', folder)
+    (host.root / 'dirigentenstab/maintenance.py').write_text('# release 0.1.44\n')
+    maintenance.refresh_host_tools({'action': 'update'})
+    assert 'has no scheduled backup' in capsys.readouterr().out and 'dirigentenstab-backup.timer' in host.active
+    assert (host.base / 'libexec/dirigentenstab-backup.py').read_text() == maintenance.SOURCE
+
+
+def test_update_brings_the_installed_copy_to_the_release(host, call, folder):
+    call('schedule', '01:00', '--to', folder)
+    folder.rename(host.base / 'unmounted')  # must not stop an update
+    program = host.base / 'libexec/dirigentenstab-backup.py'
+    program.write_text('old')
+    before = state(host)
+    code, output = call('update')
+    assert code == 0 and 'Updating the scheduled backup' in output, output
+    assert program.read_text() == maintenance.SOURCE and state(host) == before

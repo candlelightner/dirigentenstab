@@ -39,6 +39,7 @@ def paths(tmp_path, monkeypatch):
     meminfo(tmp_path)
     monkeypatch.setattr(wd, 'storage_paths', lambda: ())
     monkeypatch.setattr(wd, 'GPU_JOURNAL', tmp_path / 'gpu-control.db')
+    monkeypatch.setattr(wd, 'BACKUP_SCHEDULE', tmp_path / 'backup-schedule.json')
     return tmp_path
 
 
@@ -470,3 +471,19 @@ def test_gpu_operations_are_reported_without_the_cloudstack_database(paths):
         raise OSError('down')
     status = wd.main(now=NOW, collector=broken)
     assert len(status['issues']) == 2 and status['issues'][1].startswith('GPU operation open for 2 h')
+
+
+def test_overdue_scheduled_backup_reaches_the_owner_banner(paths):
+    from dirigentenstab import platform_status
+    assert run(data())[0]['healthy']  # no schedule, no banner
+    schedule = {'overdue': NOW, 'target': '/mnt/private', 'last': {'at': NOW - 200_000}, 'error': {'text': 'private'}}
+    (paths / 'backup-schedule.json').write_text(json.dumps(schedule))
+    assert run(data())[0]['healthy']
+    status, _ = run(data(), now=NOW + 1)
+    text, unhealthy = platform_status.banner({**status, 'stale': False})
+    assert unhealthy and 'Scheduled backup overdue: last good one' in text and 'private' not in json.dumps(status)
+    (paths / 'backup-schedule.json').write_text(json.dumps({'overdue': NOW}))
+    assert 'none has succeeded yet' in run(data(), now=NOW + 1)[0]['issues'][0]
+    (paths / 'backup-schedule.json').write_text('{')
+    status, _ = run(data())
+    assert not status['healthy'] and status['issues'] == ['Backup schedule unreadable: JSONDecodeError']
