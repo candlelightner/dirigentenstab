@@ -58,6 +58,15 @@ for branch in range(12):
         parent = identifier
 DOMAINS.append({'id': 'empty-domain', 'name': 'Foreign Empty', 'path': 'ROOT/Foreign Empty',
                 'parentdomainid': ROOT_DOMAIN, 'level': 1})
+# What the fixture shows. scripts/readme_images.py puts its own story in place of these and of DOMAINS.
+VMS = [{'id': '00000000-0000-0000-0000-000000000004', 'name': 'research-vm', 'displayname': 'Research Worker', 'state': 'Running'},
+       {'id': SHELL_HOST, 'name': 'agent-shell-host', 'state': 'Running'}]
+VM_OWNERS = [('00000000-0000-0000-0000-000000000004', AGENT_ID), (SHELL_HOST, APP_ROOT_AGENT)]
+VM_USAGE = [{'timestamp': f'2026-11-01T{i:02d}:00:00+0000', 'cpuused': f'{10 + i * 5}%', 'memorykbs': 1048576,
+             'memoryintfreekbs': 524288 - i * 20000, 'networkkbsread': 100 * i, 'networkkbswrite': 50 * i} for i in range(6)]
+AGENTS = [(AGENT_ID, AGENT_DOMAIN, 'Research Admin'), (APP_ROOT_AGENT, 'main-domain', 'Agents'),
+          (GLOBAL_ADMIN_AGENT, ROOT_DOMAIN, 'Global Admin'),
+          *[(f'agent-{b}-{d}', f'domain-{b}-{d}', f'Team {b} Level {d}') for b in range(12) for d in range(4)]]
 
 
 def fake_api(state):
@@ -136,16 +145,11 @@ ws.onmessage = e => document.getElementById('status').textContent = e.data;
             elif command == 'listDomains':
                 value = {'domain': [d for d in DOMAINS if not params.get('id') or d['id'] == params['id']]}
             elif command == 'listVirtualMachines':
-                value = {'virtualmachine': [{'id': '00000000-0000-0000-0000-000000000004', 'name': 'research-vm',
-                                             'displayname': 'Research Worker',
-                                             'state': 'Running'},
-                                            {'id': SHELL_HOST, 'name': 'agent-shell-host', 'state': 'Running'}]}
+                value = {'virtualmachine': VMS}
             elif command == 'listHostsMetrics':
                 value = {'host': [{'id': 'fixture-host', 'name': 'kvm1', 'cpuused': '12.5%', 'memoryused': 8 * 2**30, 'memorytotal': 32 * 2**30}]}
             elif command == 'listVirtualMachinesUsageHistory':
-                value = {'virtualmachine': [{'id': params.get('id'), 'stats': [
-                    {'timestamp': f'2026-11-01T{i:02d}:00:00+0000', 'cpuused': f'{10 + i * 5}%', 'memorykbs': 1048576,
-                     'memoryintfreekbs': 524288 - i * 20000, 'networkkbsread': 100 * i, 'networkkbswrite': 50 * i} for i in range(6)]}]}
+                value = {'virtualmachine': [{'id': params.get('id'), 'stats': VM_USAGE}]}
             elif command == 'listEvents':
                 events = [{'id': f'event-{i}', 'type': 'VM.START', 'level': 'ERROR' if i == 2 else 'INFO',
                            'description': 'Starting VM research-vm ' + 'long-description-word ' * 12,
@@ -260,7 +264,7 @@ class FixtureService(Service):
             self.store.audit(identity['userid'], operation, vm_id)
         conn = await asyncssh.connect('127.0.0.1', self.sftp_server.get_port(), username='dirigent',
                                       known_hosts=None, config=None, agent_path=None)
-        return conn, {'id': vm_id, 'name': 'research-vm'}
+        return conn, next(vm for vm in VMS if vm['id'] == vm_id)
 
     shell_server = None
     paste_dir = None
@@ -437,36 +441,25 @@ def main():
     with store.connect() as conn:
         conn.execute('INSERT INTO providers(id,name,protocol,base_url,api_key,default_model) VALUES(?,?,?,?,?,?)',
                       ('fixture', 'Local fixture', 'chat', 'http://127.0.0.1/v1', store.seal(PRIVATE_VALUES[4]), 'fixture-model'))
-        conn.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials,provider_id,model) '
-                      'VALUES(?,?,?,?,?,?,?,?)',
-                      (AGENT_ID, 'Research Admin', AGENT_DOMAIN, 'research-account', 'research-user',
-                       store.seal({'apikey': PRIVATE_VALUES[0], 'secretkey': PRIVATE_VALUES[1]}),
-                       'fixture', 'fixture-model'))
         api_port = fake_api(args.state_dir)
         conn.execute('UPDATE providers SET base_url=? WHERE id=?', (f'http://127.0.0.1:{api_port}/v1', 'fixture'))
         for identifier, endpoint in [('unsupported', 'unsupported'), ('empty', 'empty'), ('unauthorized', 'unauthorized')]:
             conn.execute('INSERT INTO providers(id,name,protocol,base_url,api_key,default_model) VALUES(?,?,?,?,?,?)',
                           (identifier, identifier.title(), 'chat', f'http://127.0.0.1:{api_port}/{endpoint}',
                            store.seal(''), ''))
-        for identifier, domain, name in [(APP_ROOT_AGENT, 'main-domain', 'Agents'),
-                                         (GLOBAL_ADMIN_AGENT, ROOT_DOMAIN, 'Global Admin'), *[
-                (f'agent-{b}-{d}', f'domain-{b}-{d}', f'Team {b} Level {d}') for b in range(12) for d in range(4)]]:
+        for identifier, domain, name in AGENTS:
             conn.execute('INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials,provider_id,model) '
                           'VALUES(?,?,?,?,?,?,?,?)', (identifier, name, domain, identifier+'-account', identifier+'-user',
                            store.seal({'apikey': PRIVATE_VALUES[0], 'secretkey': PRIVATE_VALUES[1]}),
                            'fixture', 'fixture-model'))
         conn.execute('INSERT INTO provisioning(id,name,model,instructions,phase,updated) VALUES(?,?,?,?,?,?)',
                       (APP_ROOT_AGENT, 'Agents', 'fixture-model', '', 'complete', 0))
-        conn.execute(
-            'INSERT INTO vm_access(vm_id,owner_agent,username,private_key,host_key,port) VALUES(?,?,?,?,?,?)',
-            ('00000000-0000-0000-0000-000000000004', AGENT_ID, 'dirigent',
-             store.seal('fixture-vm-key'), 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGSLVRtZbt6j3blQyUYXi5uLqk2MmNJc3wB7hc4PKlkV', 22),
-        )
-        conn.execute(
-            'INSERT INTO vm_access(vm_id,owner_agent,username,private_key,host_key,port) VALUES(?,?,?,?,?,?)',
-            (SHELL_HOST, APP_ROOT_AGENT, 'dirigent', store.seal('fixture-vm-key'),
-             'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGSLVRtZbt6j3blQyUYXi5uLqk2MmNJc3wB7hc4PKlkV', 22),
-        )
+        for vm_id, owner in VM_OWNERS:
+            conn.execute(
+                'INSERT INTO vm_access(vm_id,owner_agent,username,private_key,host_key,port) VALUES(?,?,?,?,?,?)',
+                (vm_id, owner, 'dirigent', store.seal('fixture-vm-key'),
+                 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGSLVRtZbt6j3blQyUYXi5uLqk2MmNJc3wB7hc4PKlkV', 22),
+            )
     settings = Settings(f'http://127.0.0.1:{api_port}/client/api', f'https://localhost:{args.port}',
                         database=str(store.path), key_file=str(master),
                         platform_status=str(args.state_dir / 'platform-status.json'),

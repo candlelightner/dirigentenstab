@@ -48,6 +48,8 @@ mkdir -p .work && git show v0.1.43:dirigentenstab/maintenance.py > .work/mainten
 .venv/bin/python -I .work/maintenance.py update 0.1.43
 ```
 
+These commands never upgrade CloudStack. Plan its upgrades with the upstream release notes and do not enable unattended ones; see [versions](INSTALLATION.md#versions-and-upstream-support).
+
 ### Going back later
 
 To leave a release that has already been used, set `IMAGE` in `.env` to the previous release and restore the backup made before the update; this sets aside everything written since. Then run `git reset --keep v<previous>` and, if installed, refresh the GPU helper with `sudo .venv/bin/python scripts/install_gpu_helper.py --auto`. A release that does not know the database's schema refuses to open it (releases up to 0.1.42 do not check). An installed [backup schedule](BACKUP.md) keeps running on a release that does not have this command.

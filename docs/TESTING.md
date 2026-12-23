@@ -36,6 +36,10 @@ The CloudStack transport, model and remote MCP tool discovery are fixtures in th
 
 `.github/workflows/browser.yaml` runs inside the prebuilt test runner container with Chromium and Firefox pre-installed, as two parallel jobs (`BROWSER_SHARD=1/2` and `2/2`, together the whole collection) that each use `pytest-xdist` (`-n 4`, matching the 4 vCPUs of the GitHub runner) and a per-test `pytest-timeout` (`--timeout=120`, default signal method; a hung test fails with a traceback instead of stalling the job). Each test starts its own server on a random port in its own temporary directory, so tests are isolation-safe. On a memory-constrained machine run `-n 2` (never more) and, if needed, split the suite with `BROWSER_SHARD=1/2` (and `2/2`) — `tests/conftest.py` assigns browser tests to shards by collection index, and an unset variable runs everything. Each job uploads its desktop/mobile screenshots and the fixture's server log as its own artifact (`playwright-browser-results-1` and `-2`). A final job named `chromium`, the check to require, succeeds only if both halves did. Pull requests that only change Markdown files, `docs/**` or `LICENSE` skip the browser tests but the jobs still succeed so required checks pass. A new push to a pull request cancels that PR's older `ci.yaml` and `browser.yaml` runs; runs on `main` are never cancelled. A development environment without the optional Playwright package reports browser tests as skipped; the dedicated browser CI job must run them.
 
+### Images of the README
+
+`python scripts/readme_images.py` retakes all images in `docs/screenshots` in about a minute (`python scripts/readme_images.py gpus` only one). It starts the same fixture with a made-up story, which stands at the top of the script, and never touches a real installation. Two runs give practically the same images.
+
 ### Known flaky tests
 
 Browser failures that pass on rerun almost always come from a test acting while the page is still settling, not from the product. The shared helpers exist for this; use them instead of raw clicks and one-shot reads.
