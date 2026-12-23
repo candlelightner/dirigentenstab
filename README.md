@@ -41,7 +41,7 @@ Select an image to enlarge it.
 
 ## Quick start
 
-**You already have CloudStack 4.23 or later.** You need a Linux host with Docker and Python 3.12 or later, and the API key of a root administrator:
+**You already have CloudStack 4.23 or later.** You need a Linux host with git, [Docker Engine with the Compose plugin](https://docs.docker.com/engine/install/) and Python 3.12 or later with `venv`, and the API key of a root administrator:
 
 ```sh
 git clone https://github.com/candlelightner/dirigentenstab.git
@@ -52,7 +52,7 @@ sudo ./setup.sh --install --existing
 sudo docker compose up -d
 ```
 
-Then open `https://localhost:3000` and sign in with your CloudStack administrator account. A short guide leads from the first model to the first VM. The [installation guide](docs/INSTALLATION.md#with-your-cloudstack) explains every step.
+Then open `https://localhost:3000` and sign in with your CloudStack administrator account. If the host is a remote server, first run `ssh -L 3000:127.0.0.1:3000 <server>` on your computer and leave it open. A short guide leads from the first model to the first VM. The [installation guide](docs/INSTALLATION.md#with-your-cloudstack) explains every step.
 
 **You have an empty server.** The [full installation](docs/INSTALLATION.md#full-installation-on-an-empty-server) also sets up CloudStack and KVM on Ubuntu Server 24.04.
 
