@@ -45,9 +45,12 @@ def test_native_public_detail_is_bounded_and_kept_out_of_logs(caplog):
 
 @pytest.mark.parametrize('message,expected', [
     ('CloudStack error 533: Unable to create a deployment for VM[User|x]', 'disablethreshold'),
-    ('CloudStack asynchronous operation failed (533): Unable to create a deployment for VM[User|x]; job ID 391', 'disablethreshold'),
-    ('CloudStack error 535: Maximum number of resources of type \'cpu\' for account x has been exceeded', 'resource type cpu'),
-    ('CloudStack error 431: Unable to execute API command deployvirtualmachine due to invalid value. Invalid parameter zoneid', 'invalid parameter zoneid'),
+    pytest.param('CloudStack asynchronous operation failed (533): Unable to create a deployment for VM[User|x]; job ID 391',
+                 'disablethreshold', id='asynchronous-533'),
+    pytest.param('CloudStack error 535: Maximum number of resources of type \'cpu\' for account x has been exceeded',
+                 'resource type cpu', id='error-535'),
+    pytest.param('CloudStack error 431: Unable to execute API command deployvirtualmachine due to invalid value. Invalid parameter zoneid',
+                 'invalid parameter zoneid', id='error-431'),
     ('CloudStack error 432: The API [foo] does not exist or is not available for the account', 'search_api'),
     ('CloudStack asynchronous operation failed (530): VM is not in a state to stop', 'current state'),
 ])

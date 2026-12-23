@@ -192,9 +192,10 @@ def test_invalid_files_are_refused_with_a_clear_sentence(change, message):
 
 
 @pytest.mark.parametrize('data,message', [
-    (b'\xff\xfe', 'readable JSON'), (b'[' * 100000, 'readable JSON'), (b'{"format": NaN}', 'readable JSON'),
+    pytest.param(b'\xff\xfe', 'readable JSON', id='not-utf8'),
+    pytest.param(b'[' * 100000, 'readable JSON', id='nested-too-deep'), (b'{"format": NaN}', 'readable JSON'),
     (b'{"format": "x", "format": "dirigentenstab-agent-setup"}', 'readable JSON'), (b'[]', 'not a Dirigentenstab'),
-    (b' ' * (1024 * 1024 + 1), 'larger than 1024 KiB')])
+    pytest.param(b' ' * (1024 * 1024 + 1), 'larger than 1024 KiB', id='too-large')])
 def test_unreadable_files_are_refused(data, message):
     with pytest.raises(ValueError, match=message):
         agent_setup.parse(data)

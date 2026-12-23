@@ -82,6 +82,14 @@ def no_provider_retries(monkeypatch):
 
 
 @pytest.fixture
+def no_model_list(monkeypatch):
+    """The provider's host does not exist: do not wait for a real name lookup, which can take seconds."""
+    async def catalogue(*args, **kwargs):
+        raise httpx.ConnectError('no such host')
+    monkeypatch.setattr(runtime, 'provider_catalogue', catalogue)
+
+
+@pytest.fixture
 def service(tmp_path):
     key = tmp_path / 'master'
     key.write_bytes(Fernet.generate_key())
@@ -1887,7 +1895,7 @@ async def test_queued_messages_inject_at_tool_boundary_and_persist(service, monk
     assert [text for kind, text in shown if kind == 'human'] == ['Check A', 'Also check B', 'And C']
 
 
-async def test_queue_is_sent_after_completion_kept_on_stop_and_send_now_interrupts(service, monkeypatch):
+async def test_queue_is_sent_after_completion_kept_on_stop_and_send_now_interrupts(service, no_model_list, monkeypatch):
     import asyncio
 
     manager = runtime.Runtime(service)
@@ -1939,6 +1947,95 @@ async def test_queue_is_sent_after_completion_kept_on_stop_and_send_now_interrup
         manager.dequeue(human, urgent['id'])
     release.set()
     await asyncio.gather(*manager.active.values(), return_exceptions=True)
+
+
+@pytest.mark.parametrize('how,reason', [('stop', 'stopped'), ('send_now', 'new_message'),
+                                        ('configuration', 'configuration'), ('shutdown', 'restart')])
+async def test_interruption_while_a_step_finishes_is_not_a_failure(service, no_model_list, monkeypatch, how, reason):
+    """A step that ends in the moment of the cancellation meets a closed stream inside the agent library."""
+    from pydantic_graph.graph_builder import _GraphIterator
+
+    manager = runtime.Runtime(service)
+    human, prompts, ready, original = {'userid': 'human'}, [], asyncio.Event(), _GraphIterator._run_task
+
+    async def run_step(self, step):
+        result = await original(self, step)
+        if not ready.is_set():
+            ready.set()
+            while not task.cancelling():  # noqa: ASYNC110 - the step must end within one turn of the event loop
+                await asyncio.sleep(0)
+        return result
+
+    async def model(messages, info):
+        prompts.append([p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart)])
+        yield 'ok'
+
+    monkeypatch.setattr(_GraphIterator, '_run_task', run_step)
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                          ('c', 'parent', 'human', 'T', 1, service.store.seal([])))
+    operation_id = (await manager.submit(human, 'parent', 'c', 'First'))['operation_id']
+    task = manager.active[operation_id]
+    await asyncio.wait_for(ready.wait(), 5)
+    if how == 'stop':
+        assert (await manager.stop(human, operation_id))['status'] == 'interrupted'
+    elif how == 'send_now':
+        await manager.enqueue(human, 'parent', 'c', 'Urgent')
+        sent = await manager.send_now(human, 'parent', 'c', manager.queue('c')[0]['id'])
+    elif how == 'configuration':
+        await manager.pause_agents(['parent'])
+    else:
+        task.cancel()
+        await asyncio.wait({task})
+    row = service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
+    state = service.store.open(row['checkpoint'])
+    assert task.cancelled() and row['status'] == 'interrupted' and row['category'] is None
+    assert state['reason'] == reason and state['resumable'] and state['error'] is None
+    # What was interrupted by the hub goes on by itself, and a message sent now arrives exactly once.
+    if how == 'send_now':
+        await asyncio.wait_for(manager.active[sent['operation_id']], 5)
+        assert prompts == [['First', 'Urgent']] and manager.queue('c') == []
+    elif how != 'stop':
+        if how == 'configuration':
+            await manager.resume_agents(['parent'])
+        else:
+            manager = runtime.Runtime(service)
+            await manager.start()
+        await asyncio.wait_for(manager.active[operation_id], 5)
+        assert prompts == [['First']]
+
+
+@pytest.mark.parametrize('code', [503, 400])
+async def test_cancellation_while_a_model_error_surfaces_starts_no_retry(service, no_model_list, monkeypatch, code):
+    """The library may report the error in place of the cancellation. A repeatable error must not start another
+    attempt then, and a final one still counts as a failure."""
+    manager, calls, failed_late = runtime.Runtime(service), [], 0
+
+    async def cancel_after(turns):
+        for _ in range(turns):
+            await asyncio.sleep(0)
+        task.cancel()
+
+    async def model(messages, info):
+        calls.append(asyncio.create_task(cancel_after(len(calls))))
+        raise ModelHTTPError(code, 'm', 'no')
+        yield
+
+    monkeypatch.setattr(runtime, 'RETRY_BASE', 60)
+    monkeypatch.setattr(runtime, 'RETRY_WINDOW', 600)
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    for turns in range(20):  # every moment between the error and the end of the library's cleanup
+        cid = f'c{turns}'
+        service.store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages) VALUES(?,?,?,?,?,?)',
+                              (cid, 'parent', 'human', 'T', 1, service.store.seal([])))
+        operation_id = (await manager.submit({'userid': 'human'}, 'parent', cid, 'First'))['operation_id']
+        task = manager.active[operation_id]
+        done, _ = await asyncio.wait({task}, timeout=5)
+        assert done and len(calls) == turns + 1, f'cancellation ignored after {turns} turns'
+        status = service.store.one('SELECT status FROM chat_runs WHERE id=?', (operation_id,))['status']
+        assert status == 'interrupted' or code == 400
+        failed_late += status == 'failed' and task.cancelling() > 0
+    assert failed_late or code == 503
 
 
 async def test_injected_queue_items_are_hidden_and_send_now_failure_keeps_queue_order(service, monkeypatch):

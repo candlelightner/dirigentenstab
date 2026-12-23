@@ -155,7 +155,8 @@ async def test_invalid_endpoints_are_rejected(environment, url):
     assert environment.store.all('SELECT * FROM mcp_servers') == []
 
 
-@pytest.mark.parametrize('token', ['short', 'secret\r\nHeader: value', 'nonascii-ä-token', 'x' * 4097, 123])
+@pytest.mark.parametrize('token', ['short', 'secret\r\nHeader: value', 'nonascii-ä-token',
+                                  pytest.param('x' * 4097, id='4097-characters'), 123])
 async def test_invalid_bearer_credentials_are_rejected(environment, token):
     with pytest.raises(ValueError):
         await environment.mcp.save_server(environment.root, 'Invalid', 'https://example.com/mcp', token)

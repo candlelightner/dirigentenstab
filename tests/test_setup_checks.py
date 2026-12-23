@@ -176,7 +176,7 @@ def test_unusable_address_is_not_called_busy(machine):
 
 @pytest.mark.parametrize(('missing', 'expected'), [
     ('docker version --format {{.Server.Version}}', 'does not answer'), ('docker compose version', 'Compose plugin'),
-    (f'{sys.executable} -c import ensurepip', 'python3-venv')])
+    pytest.param(f'{sys.executable} -c import ensurepip', 'python3-venv', id='python3-venv')])
 def test_incomplete_docker_or_python(machine, missing, expected):
     machine.missing = {missing}
     [problem] = machine.problems()
