@@ -3,7 +3,7 @@
 #   docker tag ghcr.io/candlelightner/dirigentenstab-shell:latest dirigentenstab-shell:latest
 # or build your own:
 #   docker build -t dirigentenstab-shell:latest docker/agent-shell
-FROM ubuntu:24.04
+FROM ubuntu:24.10
 # A UTF-8 locale: without one readline and curses programs mangle typed and pasted non-ASCII text.
 ENV DEBIAN_FRONTEND=noninteractive DISABLE_AUTOUPDATER=1 LANG=C.UTF-8
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git sudo less vim-tiny openssh-client procps \
