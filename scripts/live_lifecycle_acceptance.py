@@ -11,6 +11,7 @@ from pathlib import Path
 from playwright.async_api import async_playwright
 
 from admin import service
+from dirigentenstab.limits import APP_ROOT_AGENT
 
 
 async def perform(options):
@@ -21,7 +22,7 @@ async def perform(options):
     if receipt_file.exists() and not options.resume:
         raise ValueError('A lifecycle receipt exists. Use --resume; do not start another deployment.')
     app = service()
-    main = app.store.one('SELECT a.* FROM agents a JOIN provisioning p ON p.id=a.id WHERE p.parent_id IS NULL')
+    main = app.store.one('SELECT * FROM agents WHERE id=?', (APP_ROOT_AGENT,))
     cloud = await app.cloud_client(main)
     actual = (await cloud.raw('listVirtualMachines', {'listall': True})).get('virtualmachine', [])
     state = json.loads(receipt_file.read_text()) if receipt_file.exists() else {

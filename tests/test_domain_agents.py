@@ -1,5 +1,6 @@
 """Agents outside the Main Agent's domain and below domains without an agent, against a CloudStack with native scopes."""
 import asyncio
+import importlib
 import json
 import sqlite3
 from pathlib import Path
@@ -531,3 +532,27 @@ def test_migration_keeps_the_journal_and_everything_else(tmp_path):
         store.execute(insert, ('x', 'nobody', 'Other', 0))
     store.execute(insert, ('x', 'team', 'Started', 1))
     store.execute(insert, ('y', 'team', 'Started', 1))
+
+
+# 5. The live acceptance scripts
+
+@pytest.mark.parametrize('script', ['live_web_acceptance', 'live_lifecycle_acceptance'])
+async def test_acceptance_scripts_use_the_main_agent_and_no_other_without_a_parent(env, script, tmp_path, monkeypatch):
+    module = importlib.import_module(script)
+    monkeypatch.setattr(module.os, 'umask', lambda mask: None)
+    env.add(GLOBAL_ADMIN_AGENT, 'root')
+    env.add('eng-agent', 'eng')
+    for table in ('agents', 'provisioning'):  # listed last
+        env.store.execute(f'UPDATE {table} SET rowid=100 WHERE id=?', (APP_ROOT_AGENT,))
+    used = []
+
+    async def cloud_client(agent):
+        used.append(agent['id'])
+        raise RuntimeError('far enough')
+    env.service.cloud_client = cloud_client
+    monkeypatch.setattr(module, 'service', lambda: env.service)
+    login = tmp_path / 'login.json'
+    login.write_text('{}')
+    with pytest.raises(RuntimeError, match='far enough'):
+        await module.perform(SimpleNamespace(output=tmp_path / 'out', login_file=login, resume=False))
+    assert used == [APP_ROOT_AGENT]
