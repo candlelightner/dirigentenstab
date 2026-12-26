@@ -999,6 +999,35 @@ async def test_owner_disconnect_detaches_and_execution_never_reuses_human_sessio
     assert all('_session' not in identity for identity in identities[1:])
 
 
+async def test_a_message_authorizes_its_agent_once_and_keeps_every_refusal(service, monkeypatch):
+    async def model(messages, info):
+        yield 'Hello'
+    monkeypatch.setattr(runtime, 'build_model', lambda *args: FunctionModel(stream_function=model))
+    manager, human, asked = runtime.Runtime(service), {'userid': 'human'}, []
+    ids = {agent: (await manager.chat(human, agent, None, 'Hello'))['conversation_id'] for agent in ('parent', 'child')}
+    service.store.execute("INSERT INTO conversations(id,agent_id,human_id,title,created,messages) "
+                          "SELECT 'hidden','other',human_id,title,created,messages FROM conversations WHERE id=?", (ids['parent'],))
+    authorize = service.authorize
+
+    async def counted(identity, agent_id, **kwargs):
+        asked.append(agent_id)
+        return await authorize(identity, agent_id, **kwargs)
+    monkeypatch.setattr(service, 'authorize', counted)
+
+    async def accept(agent, conversation, identity=human):
+        asked.clear()
+        return await manager._accept(identity, agent, conversation, 'Hi', ())
+    assert (await accept('parent', ids['parent']))[1]['agent_id'] == 'parent' and asked == ['parent']
+    assert (await accept('parent', None))[1] is None and asked == ['parent']
+    for agent, conversation, message, checks in (
+            ('other', ids['parent'], 'not authorized', ['other']), ('parent', 'unknown', 'not accessible', ['parent']),
+            ('parent', ids['child'], 'different agent', ['parent', 'child']),
+            ('parent', 'hidden', 'not authorized', ['parent', 'other'])):
+        with pytest.raises(PermissionError, match=message):
+            await accept(agent, conversation)
+        assert asked == checks
+
+
 async def test_new_message_and_stop_only_interrupt_the_same_conversation(service, monkeypatch):
     import asyncio
 
