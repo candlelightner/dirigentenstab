@@ -74,10 +74,11 @@ jobs:
 
       - name: Verify image offline before publishing
         if: steps.existing.outputs.build == 'true'
+        # The workflows can pin a new image only after this run has published it; ci.yaml checks the pins.
         run: |
           docker run --rm --network none --shm-size=1g -v "$PWD:/work" -w /work \
             "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}" \
-            bash -c "python scripts/test_runner.py prepare --no-check-workflows && ruff check . && python scripts/test_runner.py run unit-smoke -- pytest -q -m 'not browser and not live' tests/test_setup.py tests/test_web.py"
+            bash -c "python scripts/test_runner.py prepare --no-check-workflows && ruff check . && python scripts/test_runner.py run unit-smoke -- pytest -q -m 'not browser and not live' --deselect tests/test_setup.py::test_test_runner_workflow_validation tests/test_setup.py tests/test_web.py"
 
       - id: push
         if: steps.existing.outputs.build == 'true'
