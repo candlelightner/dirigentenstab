@@ -386,16 +386,25 @@ def setup_admin_dialogs(ctx):
                                         new_value_mode='add-unique').classes('w-full').mark('secret-name')
                 secret_value = ui.input('Value (never shown again)', password=True, password_toggle_button=True).classes('w-full').mark('secret-value')
 
+                def show_secret_names(chosen):
+                    names = service.secret_names()
+                    # A new name typed during an action stays: a value that is not in the list would be dropped.
+                    secret_name.set_options(names + [chosen] if chosen and chosen not in names else names, value=chosen)
+
                 async def set_secret():
-                    service.save_secret(await actor(), secret_name.value or '', secret_value.value or '')
-                    secret_value.set_value('')
-                    secret_name.set_options(service.secret_names(), value=secret_name.value)
+                    name, value = secret_name.value or '', secret_value.value or ''
+                    service.save_secret(await actor(), name, value)
+                    if secret_value.value == value:  # else typed since: not saved yet
+                        secret_value.set_value('')
+                    show_secret_names(secret_name.value)
                     ui.notify('Secret saved.', type='positive')
 
                 async def delete_secret():
-                    service.delete_secret(await actor(), secret_name.value or '')
-                    secret_name.set_options(service.secret_names(), value=None)
-                    secret_value.set_value('')
+                    name, value = secret_name.value or '', secret_value.value
+                    service.delete_secret(await actor(), name)
+                    show_secret_names(None if secret_name.value == name else secret_name.value)
+                    if secret_value.value == value:
+                        secret_value.set_value('')
                     ui.notify('Secret deleted.', type='positive')
                 with ui.row().classes('w-full gap-2'):
                     ui.button('Set secret', on_click=lambda: protect(set_secret)).props('outline').mark('set-secret')
