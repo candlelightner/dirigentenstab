@@ -55,26 +55,35 @@ class Store:
         migrations = sorted((Path(__file__).parent / 'migrations').glob('*.sql'))
         latest = int(migrations[-1].stem)
         with self.connect() as conn:
-            version = conn.execute('PRAGMA user_version').fetchone()[0]
-            if version > latest:
-                raise RuntimeError(
-                    f'Database schema version {version} is newer than this Dirigentenstab release knows ({latest}). '
-                    'Run the newer release again, or stop the app and restore the copy made before the upgrade; '
-                    'see docs/RECOVERY.md.')
-            # Version 0 is a fresh database: nothing to preserve.
-            if 0 < version < latest:
-                try:
-                    backup_database(self.path)
-                except (OSError, sqlite3.Error) as exc:
-                    raise RuntimeError(f'Could not copy the database before migrating it ({exc}); nothing was '
-                                       'changed. Free disk space or fix permissions, then start again.') from exc
+            conn.autocommit = True  # otherwise executescript commits first and gives up the lock
+            if self._version(conn, latest) < latest:
+                # One process checks, copies and migrates; another waits here and then finds nothing left to do.
+                conn.execute('BEGIN IMMEDIATE')
+                version = self._version(conn, latest)
+                # Version 0 is a fresh database: nothing to preserve.
+                if 0 < version < latest:
+                    try:
+                        backup_database(self.path)
+                    except (OSError, sqlite3.Error) as exc:
+                        raise RuntimeError(f'Could not copy the database before migrating it ({exc}); nothing was '
+                                           'changed. Free disk space or fix permissions, then start again.') from exc
+                for migration in migrations:
+                    if int(migration.stem) > version:
+                        conn.executescript(migration.read_text())
+                conn.execute(f'PRAGMA user_version={latest}')
+                conn.execute('COMMIT')
             conn.execute('PRAGMA journal_mode=WAL')
-            for migration in migrations:
-                number = int(migration.stem)
-                if number > version:
-                    conn.executescript('BEGIN IMMEDIATE;\n' + migration.read_text()
-                                       + f'\nPRAGMA user_version={number};\nCOMMIT;')
         os.chmod(self.path, 0o600)
+
+    @staticmethod
+    def _version(conn, latest):
+        version = conn.execute('PRAGMA user_version').fetchone()[0]
+        if version > latest:
+            raise RuntimeError(
+                f'Database schema version {version} is newer than this Dirigentenstab release knows ({latest}). '
+                'Run the newer release again, or stop the app and restore the copy made before the upgrade; '
+                'see docs/RECOVERY.md.')
+        return version
 
     @contextmanager
     def connect(self):

@@ -4,6 +4,8 @@ import ipaddress
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from unittest.mock import create_autospec
 
 from cryptography import x509
@@ -120,6 +122,56 @@ def test_failed_copy_migrates_nothing(database, monkeypatch):
     assert conn.execute('PRAGMA user_version').fetchone()[0] == LATEST - 1
     conn.close()
     assert not copies(path)
+
+
+OPEN_TOGETHER = """
+import sys, time
+from dirigentenstab import store
+copy = store.backup_database
+store.backup_database = lambda path: (time.sleep(0.5), copy(path))[1]  # the others arrive meanwhile
+print('ready', flush=True)
+sys.stdin.readline()
+store.Store(sys.argv[1], sys.argv[2])
+"""
+
+
+@pytest.mark.parametrize('version', [0, 9])
+def test_processes_starting_together_migrate_once(database, version):
+    path, key = database
+    if version:
+        with sqlite3.connect(path) as conn:
+            for file in sorted((ROOT / 'dirigentenstab/migrations').glob('*.sql'))[:version]:
+                conn.executescript(file.read_text())
+        conn.close()
+        set_version(path, version)
+    processes = [subprocess.Popen([sys.executable, '-c', OPEN_TOGETHER, str(path), key], cwd=ROOT, text=True,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(4)]
+    for process in processes:
+        assert process.stdout.readline() == 'ready\n'
+    for process in processes:
+        process.stdin.write('go\n')
+        process.stdin.flush()
+    results = [process.communicate(timeout=60)[1] for process in processes]
+    assert [process.returncode for process in processes] == [0] * 4, results
+    assert Store(str(path), key).one('PRAGMA user_version')['user_version'] == LATEST
+    assert [copy.name.rsplit('-v', 1)[1] for copy in copies(path)] == ([str(version)] if version else [])
+
+
+def test_a_failed_migration_changes_nothing_and_the_next_start_repeats_it(database, monkeypatch):
+    path, key = database
+    Store(str(path), key)
+    set_version(path, LATEST - 2)  # two are pending: the first works, the second does not
+    read_text = Path.read_text
+    texts = {f'{LATEST - 1:03}.sql': 'CREATE TABLE added(id);', f'{LATEST:03}.sql': 'CREATE TABLE broken(;'}
+    monkeypatch.setattr(Path, 'read_text', lambda self, *a, **k: texts.get(self.name) or read_text(self, *a, **k))
+    with pytest.raises(sqlite3.OperationalError):
+        Store(str(path), key)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == LATEST - 2
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='added'").fetchone()
+    conn.close()
+    texts[f'{LATEST:03}.sql'] = 'CREATE TABLE repaired(id);'
+    assert Store(str(path), key).one("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('added','repaired')")['n'] == 2
 
 
 def test_newer_database_is_refused_unchanged(database):
