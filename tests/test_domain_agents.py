@@ -367,6 +367,19 @@ async def test_add_agent_outside_uses_defaults_and_not_global_admins_settings(en
     assert await env.chain(created['id']) == [GLOBAL_ADMIN_AGENT, child['id'], created['id']]
 
 
+@pytest.mark.parametrize('allowed', ['b-second', None])
+async def test_add_agent_without_a_parent_starts_with_a_provider_its_ancestors_allow(env, allowed):
+    enabled = json.dumps([allowed] if allowed else [])
+    env.add(GLOBAL_ADMIN_AGENT, 'root', enabled_providers=enabled)
+    env.store.execute('UPDATE agents SET enabled_providers=? WHERE id=?', (enabled, APP_ROOT_AGENT))
+    outside = await env.service.add_domain_agent(OWNER, 'eng', 'Engineering')
+    human = {'userid': 'admin', 'type': 2, '_session': 's', 'domain': 'plain'}  # does not see the Main Agent
+    inside = await env.service.add_domain_agent(human, 'sub', 'Sub')
+    for child in (outside, inside):
+        row = await env.service.agent(child['id'])
+        assert (row['provider_id'], row['model']) == (allowed, 'b-second-model' if allowed else '')
+
+
 @pytest.mark.parametrize('global_admin', ['missing', 'revoked'])
 async def test_add_agent_outside_is_refused_before_any_change_without_global_admin(env, global_admin):
     if global_admin == 'revoked':

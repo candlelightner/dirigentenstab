@@ -409,7 +409,9 @@ class Service:
             ancestors = await self.agent_chain({'id': None, 'domain_id': domain_id})
             if not op:
                 parent = ancestors[-1] if ancestors[-1]['id'] != GLOBAL_ADMIN_AGENT and ancestors[-1]['domain_id'] in domains else None
-                provider = parent or self.store.one('SELECT id,default_model FROM providers ORDER BY id LIMIT 1')
+                allowed = set.intersection(*(self.selected_providers(member) for member in ancestors))
+                provider = next((row for row in self.store.all('SELECT id,default_model FROM providers ORDER BY id')
+                                 if row['id'] in allowed), None)
                 op_id = uuid.uuid4().hex
                 self.store.execute('INSERT INTO provisioning(id,parent_id,name,domain_id,provider_id,model,instructions,updated,'
                                    'existing_domain) VALUES(?,?,?,?,?,?,?,?,1)',

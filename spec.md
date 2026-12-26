@@ -66,8 +66,9 @@ account or registration system; roles come solely from CloudStack.
   human's own CloudStack session, as Global Admin provisioning does; the nearest
   ancestor domain's agent that the human can see is the parent whose provider,
   model, instructions and allowances it inherits. Global Admin's settings are not
-  copied this way: directly below it, the new agent starts with the defaults. Agents in
-  different domains may have the same name. The action is disabled with a tooltip
+  copied this way: directly below it, the new agent starts with the defaults and the
+  first provider that all its ancestors allow, or none. Agents in different domains may
+  have the same name. The action is disabled with a tooltip
   unless the human's native API catalogue offers `createAccount` and
   `registerUserKeys`; CloudStack still decides each call.
 - An agent's ancestors are the agents of its CloudStack ancestor domains, read from
