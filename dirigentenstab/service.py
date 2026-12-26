@@ -24,7 +24,7 @@ from .diagnostics import OperationError
 from .hierarchy import validate_child
 from . import shell_image
 from .shell_tunnel import SHELL_TUNNEL_PORT, ShellTunnel
-from .limits import (APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, RUN_SLOTS, VM_POLICY_COMMANDS, check_host_memory, check_vm_policy,
+from .limits import (APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, RUN_SLOTS, VM_POLICY_COMMANDS, ancestor_domains, check_host_memory, check_vm_policy,
                      gpu_count, run_slots)
 from .auth import NATIVE_POLL_SECONDS
 from .gpu import (FLAGS, GPU_COMMANDS, GPU_CONTEXT, effective_policy, helper_call, is_passthrough, overview, policy_gain,
@@ -371,7 +371,8 @@ class Service:
         """Provision an admin agent inside an existing, agent-less visible domain with the human's own session.
 
         Like Global Admin, the human's native authority creates the account; CloudStack refuses what that human
-        may not do. The nearest ancestor agent, if any, is the parent whose settings the new agent inherits.
+        may not do. The nearest ancestor agent this human can see is the parent whose settings the new agent inherits,
+        except Global Admin, whose settings are not copied although it stays an ancestor.
         """
         if identity['type'] not in {1, 2} or identity.get('_agent_id'):
             raise PermissionError('A human CloudStack administrator account is required')
@@ -380,14 +381,6 @@ class Service:
         domains = {d['id']: d for d in (await self.human_call(identity, 'listDomains', {'listall': 'true'})).get('domain', [])}
         if domain_id not in domains:
             raise PermissionError('Domain unavailable')
-        if self.store.one('SELECT id FROM agents WHERE domain_id=?', (domain_id,)):
-            raise ValueError('This domain already has an agent')
-        parent, ancestor, seen = None, domains[domain_id].get('parentdomainid'), set()
-        while ancestor in domains and ancestor not in seen and not parent:
-            seen.add(ancestor)
-            parent = self.store.one('SELECT * FROM agents WHERE domain_id=? AND enabled=1 AND id<>?',
-                                    (ancestor, GLOBAL_ADMIN_AGENT))
-            ancestor = domains[ancestor].get('parentdomainid')
         service = self
 
         class HumanCloud:
@@ -395,11 +388,16 @@ class Service:
                 return await service.human_call(identity, command, params)
         async with self._provision_lock:
             op = self.store.one("SELECT * FROM provisioning WHERE domain_id=? AND phase<>'complete'", (domain_id,))
+            if not op and self.store.one('SELECT id FROM agents WHERE domain_id=?', (domain_id,)):
+                raise ValueError('This domain already has an agent')
+            # Refuses here, before anything is created, where the new agent's ancestors could not be verified.
+            ancestors = await self.agent_chain({'id': None, 'domain_id': domain_id})
             if not op:
+                parent = ancestors[-1] if ancestors[-1]['id'] != GLOBAL_ADMIN_AGENT and ancestors[-1]['domain_id'] in domains else None
                 provider = parent or self.store.one('SELECT id,default_model FROM providers ORDER BY id LIMIT 1')
                 op_id = uuid.uuid4().hex
-                self.store.execute('INSERT INTO provisioning(id,parent_id,name,domain_id,provider_id,model,instructions,updated) '
-                                   'VALUES(?,?,?,?,?,?,?,?)',
+                self.store.execute('INSERT INTO provisioning(id,parent_id,name,domain_id,provider_id,model,instructions,updated,'
+                                   'existing_domain) VALUES(?,?,?,?,?,?,?,?,1)',
                                    (op_id, parent['id'] if parent else None, name, domain_id,
                                     (parent['provider_id'] if parent else provider['id'] if provider else None),
                                     (parent['model'] if parent else provider['default_model'] if provider else ''),
@@ -1420,26 +1418,22 @@ class Service:
             else:
                 native = await self.human_call(identity, 'listDomains', {'listall': 'true'})
                 domains = {domain['id']: domain for domain in native.get('domain', [])}
-            agents = self.store.all('SELECT id,name,domain_id FROM agents WHERE enabled=1')
-            managed = {agent['domain_id']: agent for agent in agents}
+            agents = self.store.all('SELECT id,name,domain_id,enabled FROM agents')
+            revoked = {agent['domain_id'] for agent in agents if not agent['enabled']}
+            ends = {agent['id']: agent['domain_id'] for agent in agents
+                    if agent['id'] in {row['creator_agent_id'], APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT}}
+            source = ends[row['creator_agent_id']]
+
+            async def read(domain_id):
+                return domains.get(domain_id)
             for target in agents:
-                domain_id, seen, previous_level = target['domain_id'], set(), None
-                while domain_id in domains and domain_id not in seen:
-                    domain = domains[domain_id]
-                    level = domain.get('level')
-                    member = managed.get(domain_id)
-                    if (not member or type(level) is not int or level < 0
-                            or previous_level is not None and level != previous_level - 1):
-                        break
-                    if member['id'] == row['creator_agent_id']:
-                        if domain_id != target['domain_id']:
-                            shareable.append({'id': target['id'], 'name': target['name']})
-                        break
-                    if member['id'] in {APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT}:
-                        break
-                    seen.add(domain_id)
-                    previous_level = level
-                    domain_id = domain.get('parentdomainid')
+                try:
+                    path = [domain['id'] for domain in await ancestor_domains(
+                        read, target['domain_id'], lambda domain: domain['id'] in ends.values())]
+                except PermissionError:
+                    continue
+                if path[-1] == source != target['domain_id'] and not revoked & set(path):
+                    shareable.append({'id': target['id'], 'name': target['name']})
         return metadata | {'text': self.store.open(row['text']), 'shareable_agents': shareable}
 
     async def skill_usage(self, identity, skill_id):
@@ -2818,7 +2812,7 @@ class Service:
                 if '*' not in allowed and not set(tools) <= allowed:
                     raise PermissionError('MCP selections cannot widen parent access')
         async with self._provision_lock:
-            op = self.store.one('SELECT * FROM provisioning WHERE parent_id=? AND name=?', (agent_id, name))
+            op = self.store.one('SELECT * FROM provisioning WHERE parent_id=? AND name=? AND existing_domain=0', (agent_id, name))
             if not op:
                 op_id = uuid.uuid4().hex
                 self.store.execute('INSERT INTO provisioning(id,parent_id,name,model,instructions,updated,provider_id) '

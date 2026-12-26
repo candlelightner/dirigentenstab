@@ -22,6 +22,8 @@ Setup creates two agents: the Main Agent, a CloudStack domain administrator, and
 
 Global Admin appears above the existing tree and initially copies Main Agent's model/thinking/compaction settings while enabling all central provider, MCP server/tool and owner SSH access. Save individual settings to narrow these defaults; running provisioning again preserves them. Native APIs, including `createServiceOffering` and `updateServiceOffering` with `domainid=public`, run with the selected agent's own identity. Host GPU policies remain enforced.
 
+Select a domain without an agent (**Show all domains** lists every one) and **Add agent here** to give it one. Outside the Main Agent's domain this needs Global Admin, whose allowances then limit the new agent; its prompt and model are not copied.
+
 ## Models
 
 Configure a provider in the web UI, set an optional **Request timeout (seconds)** (10–1800 s, default 60 s for slow local inference), run **Test tool calling**, and assign its model to an agent. OpenAI-compatible Chat Completions, OpenAI Responses and Claude's own API (Anthropic Messages, with prompt caching) are supported; presets for OpenAI, Claude, OpenRouter, Ollama and llama.cpp fill in protocol and address. After the first sign-in, a short guide leads from the first provider to the first message and VM. If the test fails, it names the cause and quotes the provider's message. Local inference is a separate service; see the [tested llama.cpp example](LOCAL_INFERENCE.md) and [troubleshooting](TROUBLESHOOTING.md). No commercial API is required.

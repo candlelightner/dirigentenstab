@@ -111,48 +111,67 @@ def _one(response, key, object_id):
     return next((value for value in response.get(key, []) if value.get('id') == object_id), None)
 
 
-def ancestry_reader_id(service, agent):
-    root_id = APP_ROOT_AGENT
-    if agent['id'] == GLOBAL_ADMIN_AGENT:
-        root_id = GLOBAL_ADMIN_AGENT
-    elif hasattr(service, 'store'):
-        member = agent['id']
-        seen = set()
-        while member not in seen:
-            seen.add(member)
-            op = service.store.one('SELECT parent_id FROM provisioning WHERE id=?', (member,))
-            if not op or not op['parent_id']:
-                break
-            member = op['parent_id']
-            if member in {APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT}:
-                root_id = member
-                break
-    return root_id
+async def ancestor_domains(read, domain_id, last):
+    """A domain and its ancestors, up to the first for which `last(domain)` holds, as CloudStack links them now.
 
-
-async def _domain_chain(service, domain_id, agent):
-    root = await service.agent(ancestry_reader_id(service, agent))
-    reader = await service.cloud_client(root)
+    `read(domain_id)` returns one domain or None. Any level that cannot be verified refuses the whole walk.
+    """
     chain, seen = [], set()
     while domain_id:
         if domain_id in seen or len(seen) >= 64:
             raise PermissionError('Cannot verify CloudStack ancestor domains')
         seen.add(domain_id)
-        domain = _one(await reader.raw('listDomains', {'id': domain_id, 'listall': True}), 'domain', domain_id)
+        domain = await read(domain_id)
         if not domain:
-            raise PermissionError('Cannot verify every ancestor GPU quota')
-        try:
-            level = int(domain['level'])
-        except (KeyError, ValueError, TypeError):
-            raise PermissionError('CloudStack domain depth is unavailable') from None
-        if chain and level != int(chain[-1]['level']) - 1:
+            break
+        if type(domain.get('level')) is not int or domain['level'] < 0:
+            raise PermissionError('CloudStack ancestor domain depth is unavailable')
+        if chain and domain['level'] != chain[-1]['level'] - 1:
             raise PermissionError('CloudStack ancestor domain levels are inconsistent')
         chain.append(domain)
-        # Native ROOT is always unlimited and rejects updateResourceLimit. App /Agents is level one.
-        if level in {0, 1}:
+        if last(domain):
             return chain
         domain_id = domain.get('parentdomainid')
-    raise PermissionError('Cannot verify every ancestor GPU quota')
+    raise PermissionError('Cannot verify every ancestor domain')
+
+
+async def verified_ancestors(service, agent, domain_id, read, last):
+    """`ancestor_domains` with an identity that may see them; `read(cloud, domain_id)` asks as that identity.
+
+    The Main Agent reads what CloudStack shows it, its own subtree. Everything else is read by Global Admin.
+    This only verifies ancestry; execution uses the acting agent's keys.
+    """
+    main = service.store.one('SELECT * FROM agents WHERE id=?', (APP_ROOT_AGENT,)) if agent['id'] != GLOBAL_ADMIN_AGENT else None
+    cloud = first = None
+    if main and main['enabled']:
+        cloud = await service.cloud_client(main)
+        try:
+            first = await read(cloud, domain_id)
+        except CloudError as exc:
+            if not exc.rejected:  # an outage does not say where the domain is
+                raise
+    if not first:
+        try:
+            cloud = await service.cloud_client(await service.agent(GLOBAL_ADMIN_AGENT))
+        except PermissionError:
+            raise PermissionError('Cannot verify every ancestor: this domain is outside the Main Agent\'s domain, which needs '
+                                  'Global Admin, and Global Admin is not set up or was revoked. The owner sets it up with '
+                                  '"sudo .venv/bin/python scripts/admin.py provision-global-admin"') from None
+
+    async def ask(identifier):
+        return first if first and identifier == domain_id else await read(cloud, identifier)
+    chain = await ancestor_domains(ask, domain_id, last)
+    # Global Admin never stands in for a Main Agent that was revoked or lost its access.
+    if main and not first and any(domain['id'] == main['domain_id'] for domain in chain):
+        raise PermissionError('Cannot verify every ancestor: the Main Agent cannot read its own domain')
+    return chain
+
+
+async def _domain_chain(service, domain_id, agent):
+    async def read(cloud, identifier):  # never a remembered answer: it carries the quota in use
+        return _one(await cloud.raw('listDomains', {'id': identifier, 'listall': True}), 'domain', identifier)
+    # Native ROOT is always unlimited and rejects updateResourceLimit. App /Agents is level one.
+    return await verified_ancestors(service, agent, domain_id, read, lambda domain: domain['level'] in {0, 1})
 
 
 async def check_vm_policy(service, agent, params, *, command='deployVirtualMachine'):
