@@ -438,6 +438,7 @@ async def test_an_interrupted_subgroup_continues_beside_a_domain_agent_of_the_sa
     env.zone.lose_answer_of = command
     with pytest.raises(CloudError, match='lost'):
         await env.service.create_subgroup(APP_ROOT_AGENT, 'Helper')
+    assert 'same parent and name' in env.store.one('SELECT error FROM provisioning WHERE error IS NOT NULL')['error']
     created = await env.service.create_subgroup(APP_ROOT_AGENT, 'Helper')
     assert created['domain_id'] != 'plain'
     assert (len(env.zone.domains), len(env.zone.accounts)) == (before[0] + 1, before[1] + 1)
@@ -448,6 +449,7 @@ async def test_an_interrupted_domain_agent_continues_in_its_own_domain(env, comm
     env.zone.lose_answer_of = command
     with pytest.raises(CloudError, match='lost'):
         await env.service.add_domain_agent(OWNER, 'plain', 'Helper')
+    assert 'on the same domain' in env.store.one("SELECT error FROM provisioning WHERE name='Helper'")['error']
     other = await env.service.add_domain_agent(OWNER, 'plain2', 'Helper')
     again = await env.service.add_domain_agent(OWNER, 'plain', 'Helper')
     assert (again['domain_id'], other['domain_id']) == ('plain', 'plain2')

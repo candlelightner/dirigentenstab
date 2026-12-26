@@ -2975,7 +2975,9 @@ class Service:
                 self.store.execute('DELETE FROM provisioning WHERE id=?', (op_id,))
                 raise
             self.store.execute('UPDATE provisioning SET error=?,updated=? WHERE id=?',
-                               ('Provisioning interrupted; retry using the same parent and name', time.time(), op_id))
+                               ('Provisioning interrupted; retry ' + (
+                                   'with "Add agent here" on the same domain' if op['existing_domain'] else
+                                   'using the same parent and name'), time.time(), op_id))
             self.store.audit(op['parent_id'] or 'bootstrap', 'create-subgroup', op_id, 'incomplete')
             raise
         finally:
