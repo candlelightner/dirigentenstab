@@ -4291,6 +4291,10 @@ async def test_browser_first_run_leads_from_the_first_provider_to_the_first_vm(b
             for preset, protocol, address in (
                     ('Ollama', 'OpenAI-compatible Chat Completions', 'http://ollama:11434/v1'),
                     ('OpenAI', 'OpenAI Responses', 'https://api.openai.com/v1'),
+                    *((name, 'OpenAI-compatible Chat Completions', address) for name, address in (
+                        ('DeepInfra', 'https://api.deepinfra.com/v1/openai'), ('DeepSeek', 'https://api.deepseek.com'),
+                        ('Groq', 'https://api.groq.com/openai/v1'), ('NanoGPT', 'https://api.nano-gpt.com/api/v1'),
+                        ('Together AI', 'https://api.together.ai/v1'), ('xAI', 'https://api.grok.com/v1'))),
                     ('Claude', 'Anthropic Messages (Claude)', 'https://api.anthropic.com/v1')):
                 await dialog.get_by_label('Preset (fills in protocol and address)', exact=True).click()
                 await page.get_by_role('option', name=preset, exact=True).click()

@@ -195,6 +195,12 @@ async def test_catalogue_carries_same_headers_with_ephemeral_scope(service, wire
     assert len(set(probe)) == 1 and probe[0] not in {'one', first.headers['x-session']}
 
 
+async def test_model_list_may_be_a_bare_array(service, wire):
+    wire(lambda request: httpx.Response(200, json=[{'id': 'm'}, {'name': 'no id'}]))
+    await save(service, None)
+    assert await runtime.provider_models(row(service), service.store) == ['m']
+
+
 async def test_custom_headers_never_follow_a_redirect_to_another_origin(service, wire):
     seen = []
 

@@ -345,6 +345,8 @@ async def provider_catalogue(provider, store, conversation_id=None):
                 if len(body) > 1024 * 1024:
                     raise ValueError('Model catalogue exceeds the size limit')
     catalogue = json.loads(body)
+    if isinstance(catalogue, list):  # Together AI answers with the bare list
+        catalogue = {'data': catalogue}
     if not isinstance(catalogue, dict) or not isinstance(catalogue.get('data'), list):
         raise ValueError('Provider returned an invalid model catalogue; enter a model ID manually')
     return [claude.catalogue_entry(item) if native else item for item in catalogue['data'][:1000]
