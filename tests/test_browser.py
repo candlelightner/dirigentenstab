@@ -2630,6 +2630,229 @@ async def test_browser_mcp_form_takes_no_input_until_the_chosen_server_is_loaded
         await browser.close()
 
 
+async def hold_next_action(state, click):
+    """Delay the permission check of the next user action until release_held(), and wait until it is held."""
+    (state / 'hold-identity').touch()
+    await click()
+    for _ in range(200):
+        if (state / 'held-identity').exists():
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError('no action was held')
+
+
+def release_held(state):
+    (state / 'held-identity').unlink()
+
+
+async def test_browser_agent_configuration_cannot_be_saved_until_the_chosen_provider_is_loaded(browser_app):
+    from dirigentenstab.limits import APP_ROOT_AGENT
+    from dirigentenstab.store import Store
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    address = store.one("SELECT base_url FROM providers WHERE id='fixture'")['base_url']
+    for provider, models in (('gamma', address), ('beta', address.replace('/v1', '/unauthorized'))):
+        store.execute("INSERT INTO providers(id,name,base_url,api_key,protocol,default_model) VALUES(?,?,?,?,'chat',?)",
+                      (provider, provider.title(), models, store.seal(''), provider + '-model'))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        await login(page, url)
+        await open_configuration(page)
+        dialog = page.get_by_role('dialog')
+        provider, model = (dialog.get_by_label(text, exact=True) for text in ('Model provider', 'Model ID'))
+        save = dialog.get_by_role('button', name='Save', exact=True)
+        await playwright.expect(save).to_be_enabled()
+
+        async def choose(name):
+            await provider.click()
+            await page.get_by_role('option', name=name, exact=True).click()
+
+        await hold_next_action(state, lambda: choose('Gamma'))
+        await save.dispatch_event('click')  # as a click that was already on its way
+        await page.get_by_text('The models of the chosen provider are still loading', exact=False).wait_for()
+        await playwright.expect(model).not_to_be_editable()
+        await playwright.expect(save).to_have_js_property('inert', True)
+        release_held(state)
+        await playwright.expect(model).to_have_value('gamma-model')
+        await playwright.expect(model).to_be_editable()
+        await playwright.expect(save).to_be_enabled()
+        await choose('Beta')  # its model list is refused: the model of the previous provider must not stay
+        await playwright.expect(model).to_have_value('beta-model')
+        await playwright.expect(save).to_be_enabled()
+        await save.click()
+        await dialog.wait_for(state='hidden')
+        assert dict(store.one('SELECT provider_id,model FROM agents WHERE id=?', (APP_ROOT_AGENT,))) == {
+            'provider_id': 'beta', 'model': 'beta-model'}
+        await browser.close()
+
+
+async def test_browser_agent_configuration_saves_what_it_held_when_save_was_clicked(browser_app):
+    from dirigentenstab.limits import APP_ROOT_AGENT
+    from dirigentenstab.store import Store
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    address = store.one("SELECT base_url FROM providers WHERE id='fixture'")['base_url']
+    store.execute("INSERT INTO providers(id,name,base_url,api_key,protocol,default_model) VALUES('gamma','Gamma',?,?,'chat','gamma-model')",
+                  (address, store.seal('')))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        await login(page, url)
+        await open_configuration(page)
+        dialog = page.get_by_role('dialog')
+        save = dialog.get_by_role('button', name='Save', exact=True)
+        await playwright.expect(save).to_be_enabled()
+        await hold_next_action(state, save.click)
+        await dialog.get_by_label('Model provider', exact=True).click()
+        await page.get_by_role('option', name='Gamma', exact=True).click()
+        await playwright.expect(dialog.get_by_label('Model ID', exact=True)).to_have_value('gamma-model')
+        release_held(state)
+        await dialog.wait_for(state='hidden')
+        assert dict(store.one('SELECT provider_id,model FROM agents WHERE id=?', (APP_ROOT_AGENT,))) == {
+            'provider_id': 'fixture', 'model': 'fixture-model'}
+        await browser.close()
+
+
+async def test_browser_mcp_form_keeps_what_is_typed_while_server_settings_are_saved(browser_app):
+    from dirigentenstab.store import Store
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    store.execute('INSERT INTO mcp_servers(id,name,url,token) VALUES(?,?,?,?)',
+                  ('alpha', 'Alpha', 'https://alpha.example/mcp', store.seal('alpha-token')))
+
+    def saved():
+        row = store.one("SELECT * FROM mcp_servers WHERE id='alpha'")
+        return row['name'], row['url'], store.open(row['token'])
+
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        await login(page, url)
+        await open_configuration(page)
+        await open_tab(page, 'Tools')
+        await page.get_by_role('button', name='MCP tools', exact=True).click()
+        name, address, token = (page.get_by_label(text, exact=True) for text in (
+            'Server name', 'HTTPS Streamable HTTP endpoint', 'API key / bearer token (blank keeps existing)'))
+        save = page.get_by_role('button', name='Save server settings', exact=True)
+        await page.get_by_text('2 tools available.', exact=False).wait_for()
+        await name.fill('Alpha saved')
+        await hold_next_action(state, save.click)
+        await name.fill('Alpha typed later')
+        await address.fill('https://later.example/mcp')
+        await token.fill('typed-later')
+        # Once this question is open, the server has taken the click and so what was typed before it.
+        await page.get_by_role('button', name='Delete server', exact=True).click()
+        question = page.get_by_role('dialog').filter(has_text='Delete MCP server Alpha')
+        await question.get_by_role('button', name='Cancel', exact=True).click()
+        await question.wait_for(state='hidden')
+        release_held(state)
+        await page.get_by_text('Server saved.', exact=False).wait_for()
+        assert saved() == ('Alpha saved', 'https://alpha.example/mcp', 'alpha-token')
+        await playwright.expect(name).to_have_value('Alpha typed later')
+        await playwright.expect(address).to_have_value('https://later.example/mcp')
+        await playwright.expect(token).to_have_value('typed-later')
+        await save.click()
+        await playwright.expect(token).to_have_value('')
+        assert saved() == ('Alpha typed later', 'https://later.example/mcp', 'typed-later')
+        await browser.close()
+
+
+async def test_browser_secret_actions_use_what_the_form_held_when_clicked(browser_app):
+    from dirigentenstab.store import Store
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+
+    def saved():
+        return {row['name']: store.open(row['value']) for row in store.all('SELECT * FROM secrets')}
+
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        await login(page, url)
+        await open_platform_settings(page)
+        await open_tab(page, 'Secrets')
+        name, value = (page.get_by_label(text, exact=True) for text in ('Secret name', 'Value (never shown again)'))
+
+        async def type_secret(secret, text):
+            await name.fill(secret)
+            await name.press('Enter')
+            await value.fill(text)
+            await page.wait_for_timeout(500)  # nothing shows that the server has it; it is sent at once
+
+        await type_secret('FIRST', 'first-secret-value')
+        await hold_next_action(state, page.get_by_role('button', name='Set secret', exact=True).click)
+        await type_secret('SECOND', 'second-secret-value')
+        release_held(state)
+        await page.get_by_text('Secret saved.').wait_for()
+        assert saved() == {'FIRST': 'first-secret-value'}
+        await playwright.expect(name).to_have_value('SECOND')
+        await playwright.expect(value).to_have_value('second-secret-value')
+        await page.get_by_role('button', name='Set secret', exact=True).click()
+        await playwright.expect(value).to_have_value('')
+        assert saved() == {'FIRST': 'first-secret-value', 'SECOND': 'second-secret-value'}
+
+        await name.click()
+        await page.get_by_role('option', name='FIRST', exact=True).click()
+        await hold_next_action(state, page.get_by_role('button', name='Delete secret', exact=True).click)
+        await name.click()
+        await page.get_by_role('option', name='SECOND', exact=True).click()
+        await value.fill('typed-during-delete')
+        await page.wait_for_timeout(500)
+        release_held(state)
+        await page.get_by_text('Secret deleted.').wait_for()
+        assert saved() == {'SECOND': 'second-secret-value'}
+        await playwright.expect(name).to_have_value('SECOND')
+        await playwright.expect(value).to_have_value('typed-during-delete')
+        await browser.close()
+
+
+async def test_browser_subgroup_form_takes_no_input_until_the_setup_file_is_loaded(browser_app):
+    from dirigentenstab.store import Store
+
+    url, state = browser_app
+    store = Store(str(state / 'browser.db'), str(state / 'master'))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True, viewport={'width': 1440, 'height': 900})
+        await login(page, url)
+        await select_agent(page, 'Research Admin')
+        await page.get_by_role('button', name='Agent details', exact=True).click()
+        await click_settled(page.locator('.agent-details').get_by_role('button', name='Create subgroup', exact=True))
+        dialog = page.get_by_role('dialog')
+        name, model, prompt = (dialog.get_by_label(text, exact=True) for text in (
+            'Name', 'Model ID (blank inherits parent)', 'System prompt (blank inherits parent)'))
+        choose, create = (dialog.get_by_role('button', name=text, exact=True) for text in ('Import from file', 'Create subgroup'))
+        await choose.wait_for()
+        await name.fill('Typed name')
+
+        async def upload():
+            async with page.expect_file_chooser() as chooser:
+                await choose.click()
+            await (await chooser.value).set_files(files=[{'name': 'setup.json', 'mimeType': 'application/json',
+                'buffer': json.dumps({'format': 'dirigentenstab-agent-setup', 'version': 1, 'name': 'Imported Agent',
+                                      'prompt': 'Imported prompt'}).encode()}])
+
+        await hold_next_action(state, upload)
+        for field in (name, model, prompt):
+            await playwright.expect(field).not_to_be_editable()
+        for button in (choose, create):
+            await playwright.expect(button).to_have_js_property('inert', True)
+        await create.dispatch_event('click')  # as a click that was already on its way
+        await page.get_by_text('The setup file is still loading', exact=False).wait_for()
+        release_held(state)
+        await playwright.expect(name).to_have_value('Imported Agent')
+        await playwright.expect(prompt).to_have_value('Imported prompt')
+        await playwright.expect(name).to_be_editable()
+        await playwright.expect(create).to_have_js_property('inert', False)
+        assert not store.one("SELECT 1 FROM provisioning WHERE name IN ('Typed name','Imported Agent')")
+        await browser.close()
+
+
 async def test_browser_agent_mcp_export_key_is_shown_once_with_snippets_and_revocable(browser_app):
     url, state = browser_app
     async with playwright.async_playwright() as p:

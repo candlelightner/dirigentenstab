@@ -611,6 +611,7 @@ def setup_agent_dialogs(ctx):
                     raise ValueError('The chosen server is not loaded. Wait a moment or choose it again.')
                 values = ((name.value or '').strip(), (url.value or '').strip(),
                           '' if clear_token.value else token.value or None, bool(enabled.value))
+                shown = [(field, field.value) for field in (name, url, token, clear_token, enabled, agent_enabled)]
                 remember()
                 generation += 1
                 save_generation = generation
@@ -642,7 +643,10 @@ def setup_agent_dialogs(ctx):
                 if generation != save_generation or selected.value != previous:
                     return
                 selected.set_options({'': 'New server', **{key: row['name'] for key, row in servers.items()}}, value=server_id)
+                typed = [(field, field.value) for field, value in shown if field.value != value]  # since the click: not saved
                 load()
+                for field, value in typed:
+                    field.set_value(value)
                 feedback.set_text('Server saved. Select tools to enable access for this agent.')
                 if server_id == previous:
                     await discover()
@@ -869,38 +873,44 @@ def setup_agent_dialogs(ctx):
             ui.timer(0.01, lambda: protect(load_compaction_models), once=True)
 
             previous_provider = [provider.value]
+            model_provider = None  # whose model the form holds; None while the models load
 
             async def load_models():
-                nonlocal suppress_model_change
+                nonlocal suppress_model_change, model_provider
                 selected_provider = provider.value
+                model_provider = None
+                lock_fields((model, save_button), True)
                 model.props('loading')
                 model_status.set_text('Loading models…')
+                choices, failure = [], None
                 try:
                     choices = await runtime.models(await actor(), selected_provider) if selected_provider else []
-                    if dialog.is_deleted or provider.value != selected_provider:
-                        return
-                    # A model equal to the previous provider's default is not a custom choice: follow the provider.
-                    selected_model = model.value
-                    if not selected_model or selected_model == default_models.get(previous_provider[0]):
-                        selected_model = default_models.get(selected_provider) or None
-                    previous_provider[0] = selected_provider
-                    suppress_model_change = True
-                    try:
-                        model.set_options(list(dict.fromkeys(([selected_model] if selected_model else []) + choices)),
-                                          value=selected_model)
-                    finally:
-                        suppress_model_change = False
+                except Exception as exc:
+                    failure = exc
+                if dialog.is_deleted or provider.value != selected_provider:
+                    return
+                # A model equal to the previous provider's default is not a custom choice: follow the provider.
+                selected_model = model.value
+                if not selected_model or selected_model == default_models.get(previous_provider[0]):
+                    selected_model = default_models.get(selected_provider) or None
+                previous_provider[0] = selected_provider
+                suppress_model_change = True
+                try:
+                    model.set_options(list(dict.fromkeys(([selected_model] if selected_model else []) + choices)),
+                                      value=selected_model)
+                finally:
+                    suppress_model_change = False
+                if failure:
+                    error = diagnose(failure, agent_id=agent['id'], tool='discover_models')
+                    unsupported = isinstance(failure, httpx.HTTPStatusError) and failure.response.status_code in {404, 405, 501}
+                    model_status.set_text(('This provider does not support model discovery.' if unsupported else str(error))
+                                          + ' Enter a custom Model ID and press Enter.')
+                else:
                     model_status.set_text(f'{len(choices)} models available. Custom IDs can be entered.' if choices
                                           else 'No models discovered. Enter a custom Model ID and press Enter.')
-                except Exception as exc:
-                    if not dialog.is_deleted and provider.value == selected_provider:
-                        error = diagnose(exc, agent_id=agent['id'], tool='discover_models')
-                        unsupported = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {404, 405, 501}
-                        model_status.set_text(('This provider does not support model discovery.' if unsupported else str(error))
-                                              + ' Enter a custom Model ID and press Enter.')
-                finally:
-                    if not dialog.is_deleted and provider.value == selected_provider:
-                        model.props(remove='loading')
+                model_provider = selected_provider
+                model.props(remove='loading')
+                lock_fields((model, save_button), False)
 
             async def provider_changed():
                 selected_provider = provider.value
@@ -920,6 +930,8 @@ def setup_agent_dialogs(ctx):
                 ui.label('Custom instructions for this agent, applied on its next model call.').classes('text-sm text-stone-600')
 
             async def save():
+                if model_provider != provider.value:
+                    raise ValueError('The models of the chosen provider are still loading. Wait a moment.')
                 save_button.disable()
                 try:
                     options = access()
@@ -945,6 +957,8 @@ def setup_agent_dialogs(ctx):
                                    compaction_model=(compaction_model.value or '').strip() if compaction_provider.value else '',
                                    auto_compact_percent=int(auto_percent.value) if automatic.value else None,
                                    context_window=int(window_override.value) if window_override.value is not None else None)
+                    chosen = (provider.value, (model.value or '').strip(), instructions.value or '')
+                    level = thinking.value
                     if gpu and gpu['loading']:
                         tabs.set_value('GPU')
                         raise ValueError('GPU settings are still loading')
@@ -964,10 +978,9 @@ def setup_agent_dialogs(ctx):
                         with _on_tab(tabs, 'Advanced'):
                             shell_save(save_actor)
                     try:
-                        await service.update_agent(save_actor, agent['id'], provider.value, (model.value or '').strip(),
-                                                   instructions.value or '', thinking=thinking.value, **options)
+                        await service.update_agent(save_actor, agent['id'], *chosen, thinking=level, **options)
                     except (ValueError, PermissionError) as exc:
-                        tabs.set_value(_error_tab(str(exc), instructions.value or ''))
+                        tabs.set_value(_error_tab(str(exc), chosen[2]))
                         raise
                     await ctx.refresh()
                     selected_conversation = state['conversation']
@@ -1114,6 +1127,14 @@ def setup_agent_dialogs(ctx):
         with ui.dialog() as dialog, ui.card().classes('w-full max-w-xl gap-4'):
             ui.label('Create subgroup under ' + parent['name']).classes('text-xl font-semibold')
             imported = {}
+            imports = [0, 0]  # setup files chosen, and dealt with; a chosen one will still fill the form
+
+            def loading():
+                return imports[0] > imports[1]
+
+            def count_import(step):
+                imports[step] += 1
+                lock_fields((import_button, name, model, instructions, import_box, create_button), loading())
 
             async def load_file(event):
                 try:
@@ -1121,25 +1142,28 @@ def setup_agent_dialogs(ctx):
                         raise ValueError(too_large)
                     setup = agent_setup.parse(await event.file.read())
                     found = await agent_setup.review(service, runtime, await actor(), parent['id'], setup)
+                    if dialog.is_deleted or not create_button.enabled:
+                        return
+                    name.set_value(found['name'])
+                    model.set_value(found['model'])
+                    instructions.set_value(found['prompt'])
+                    imported.update(found)
+                    import_box.clear()
+                    with import_box:
+                        imported['collect'] = imported_fields(found)
                 finally:
                     if not dialog.is_deleted:
                         upload.reset()
-                if dialog.is_deleted or not create_button.enabled:
-                    return
-                name.set_value(found['name'])
-                model.set_value(found['model'])
-                instructions.set_value(found['prompt'])
-                imported.update(found)
-                import_box.clear()
-                with import_box:
-                    imported['collect'] = imported_fields(found)
+                        count_import(1)
 
             too_large = f'The agent setup file is larger than {agent_setup.MAX_BYTES // 1024} KiB'
             upload = ui.upload(auto_upload=True, max_file_size=agent_setup.MAX_BYTES,
                                on_upload=lambda event: protect(lambda: load_file(event)),
                                on_rejected=lambda: ui.notify(too_large, type='negative')).props('accept=".json"').classes('hidden')
-            upload.on('failed', lambda: ui.notify('Upload failed', type='negative'))
-            ui.button('Import from file', icon='upload_file').props('outline').on(
+            # Not on_begin_upload: the server calls it only after its permission check of the upload request.
+            upload.on('added', lambda: count_import(0), args=[])
+            upload.on('failed', lambda: (count_import(1), ui.notify('Upload failed', type='negative')))
+            import_button = ui.button('Import from file', icon='upload_file').props('outline').on(
                 'click', js_handler=f'() => getElement({upload.id}).$refs.qRef.pickFiles()')
             name = ui.input('Name').props('autofocus maxlength=64').classes('w-full')
             model = ui.input('Model ID (blank inherits parent)').classes('w-full')
@@ -1167,6 +1191,8 @@ def setup_agent_dialogs(ctx):
             async def create():
                 if not create_button.enabled:
                     return
+                if loading():
+                    raise ValueError('The setup file is still loading. Wait a moment.')
                 create_button.disable()
                 result_label.set_text('Provisioning CloudStack identity…')
                 try:
