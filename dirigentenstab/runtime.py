@@ -326,6 +326,22 @@ def build_model(provider, model_id, store, conversation_id=None):
                        settings=settings)
 
 
+@asynccontextmanager
+async def open_model(*args):
+    """A model for one use: its connections close afterwards instead of when the garbage collector finds them."""
+    model = build_model(*args)
+    try:
+        yield model
+    finally:
+        await close_models([model])
+
+
+async def close_models(models):
+    while models:
+        if client := getattr(models.pop(), 'client', None):  # the SDK's client; models of tests have none
+            await client.close()
+
+
 async def provider_catalogue(provider, store, conversation_id=None):
     headers = provider_headers(provider, store, conversation_id)
     key = store.open(provider['api_key'])
@@ -372,7 +388,7 @@ async def test_provider(provider, model_id, store):
     called = False
     timeout = provider_timeout(provider)
     try:
-        agent = Agent(build_model(provider, model_id, store, scope), retries=0, model_settings={'timeout': timeout})
+        agent = Agent(retries=0, model_settings={'timeout': timeout})
 
         @agent.tool_plain
         def probe(value: str) -> str:
@@ -381,8 +397,8 @@ async def test_provider(provider, model_id, store):
             called = secrets.compare_digest(value, nonce)
             return 'pong' if called else 'incorrect nonce'
 
-        async with asyncio.timeout(timeout):
-            await agent.run(f'Call probe with value {nonce}, then report its result.',
+        async with open_model(provider, model_id, store, scope) as model, asyncio.timeout(timeout):
+            await agent.run(f'Call probe with value {nonce}, then report its result.', model=model,
                             usage_limits=UsageLimits(request_limit=3, tool_calls_limit=2))
         result.update(reachable=True, authenticated=True, model_available=True, tool_calling=called)
         result['error'] = None if called else 'The model answered but did not call the test tool. Choose a model with tool calling.'
@@ -783,11 +799,13 @@ class Runtime:
             (identity['userid'], agent_id))
 
     async def _owned(self, identity, conversation_id):
-        row = self.service.store.one('SELECT agent_id FROM conversations WHERE id=? AND human_id=?',
+        """What decides about the conversation, with the checks of restore() but without decrypting its history."""
+        row = self.service.store.one('SELECT agent_id,imported,mcp_key_id FROM conversations WHERE id=? AND human_id=?',
                                      (conversation_id, identity['userid']))
         if not row:
             raise PermissionError('Conversation is not accessible')
         await self.service.authorize(identity, row['agent_id'])
+        return row
 
     async def rename_conversation(self, identity, conversation_id, title):
         await self._owned(identity, conversation_id)
@@ -902,7 +920,6 @@ class Runtime:
         record = await self.service.authorize(exec_identity, conversation['agent_id'])
         summary_provider, summary_id, same_model = await self._summary_model_spec(exec_identity, record)
         summary_timeout = provider_timeout(summary_provider)
-        summary_model = build_model(summary_provider, summary_id, self.service.store, conversation_id)
         limits = await self.context_limits(
             exec_identity, record['provider_id'], record.get('model') or '', record.get('context_window'),
             record.get('max_output_tokens'))
@@ -951,11 +968,12 @@ class Runtime:
             messages, covered, summary, cut, unresolved_items = prepare(fresh)
             snapshot_hash = _prefix_hash(messages[:cut])
 
-        summary_text = await summarize_compaction_slice(
-            summary_model, previous_summary=summary, messages=messages, covered=covered,
-            candidate=cut, unresolved_items=unresolved_items, max_tokens=output_limit,
-            summary_timeout=summary_timeout, redact_fn=self.service.redact,
-        )
+        async with open_model(summary_provider, summary_id, self.service.store, conversation_id) as summary_model:
+            summary_text = await summarize_compaction_slice(
+                summary_model, previous_summary=summary, messages=messages, covered=covered,
+                candidate=cut, unresolved_items=unresolved_items, max_tokens=output_limit,
+                summary_timeout=summary_timeout, redact_fn=self.service.redact,
+            )
 
         async with lock:
             fresh = self.service.store.one('SELECT * FROM conversations WHERE id=? AND human_id=?',
@@ -978,7 +996,7 @@ class Runtime:
 
     async def delete_conversation(self, identity, conversation_id):
         """Permanently delete one of the caller's idle conversations and everything stored only for it."""
-        await self.restore(identity, conversation_id)
+        await self._owned(identity, conversation_id)
         async with self.locks.setdefault(conversation_id, asyncio.Lock()):
             if reason := deletion_block(self.service.store, conversation_id):
                 raise ValueError(reason)
@@ -1073,7 +1091,7 @@ class Runtime:
         run = self.service.store.one('SELECT * FROM chat_runs WHERE id=?', (operation_id,))
         if not run:
             raise PermissionError('Operation is not accessible')
-        conversation = await self.restore(identity, run['conversation_id'])
+        conversation = await self._owned(identity, run['conversation_id'])
         async with self.locks.setdefault(run['conversation_id'], asyncio.Lock()):
             latest = self.service.store.one('SELECT id FROM chat_runs WHERE conversation_id=? ORDER BY created DESC LIMIT 1',
                                             (run['conversation_id'],))
@@ -1203,6 +1221,8 @@ class Runtime:
             model_settings.update(claude.CACHE_SETTINGS)
         configured = record.get('max_output_tokens')
         raw_model = build_model(provider, model_id, self.service.store, conversation_id)
+        opened = budget.setdefault('models', [])  # _execute closes them
+        opened.append(raw_model)
         model = budget['hub_state'] = HubStateModel(raw_model)
         has_stored = bool(conversation_id and self.service.store.one(
             'SELECT 1 FROM conversation_compactions WHERE conversation_id=?', (conversation_id,)))
@@ -1224,8 +1244,10 @@ class Runtime:
             if record.get('auto_compact_percent') is not None:
                 summary_provider, summary_id, same_model = await self._summary_model_spec(identity, record)
                 summary_timeout = provider_timeout(summary_provider)
-                summary_model = (raw_model if same_model else
-                                 build_model(summary_provider, summary_id, self.service.store, conversation_id))
+                summary_model = raw_model
+                if not same_model:
+                    summary_model = build_model(summary_provider, summary_id, self.service.store, conversation_id)
+                    opened.append(summary_model)
 
             async def context_event(event):
                 state = budget.get('state')
@@ -1715,12 +1737,12 @@ class Runtime:
                 else:
                     summary_source = _view(messages, covered, redacted_comp) if redacted_comp else messages
                     summary_provider, summary_id, _ = await self._summary_model_spec(identity, record, require_primary=False)
-                    summary_model = build_model(summary_provider, summary_id, self.service.store, target_id)
-                    summary = await summarize_conversation(
-                        summary_model, summary_source,
-                        summary_timeout=provider_timeout(summary_provider),
-                        redact_fn=self.service.redact,
-                    )
+                    async with open_model(summary_provider, summary_id, self.service.store, target_id) as summary_model:
+                        summary = await summarize_conversation(
+                            summary_model, summary_source,
+                            summary_timeout=provider_timeout(summary_provider),
+                            redact_fn=self.service.redact,
+                        )
                 self.service.store.execute(
                     'INSERT INTO conversation_context_cache(conversation_id,fingerprint,summary,updated) VALUES(?,?,?,?) '
                     'ON CONFLICT(conversation_id) DO UPDATE SET fingerprint=excluded.fingerprint,'
@@ -1798,10 +1820,10 @@ class Runtime:
         if not isinstance(prompt, str) or len(prompt) > MAX_MESSAGE or not (prompt.strip() or images):
             raise ValueError(f'Message must contain 1–{MAX_MESSAGE} characters')
         await self.service.authorize(identity, agent_id)
-        conversation = await self.restore(identity, conversation_id) if conversation_id else None
+        conversation = await self._owned(identity, conversation_id) if conversation_id else None
         if conversation and conversation['agent_id'] != agent_id:
             raise PermissionError('Conversation belongs to a different agent')
-        if conversation and conversation['mcp']:
+        if conversation and conversation['mcp_key_id']:
             raise PermissionError('MCP conversations are read-only logs of external tool calls')
         return images, conversation
 
@@ -1992,11 +2014,10 @@ class Runtime:
             from .service import DEFAULT_SUMMARY_PROMPT
             instructions = settings.get('prompt') or DEFAULT_SUMMARY_PROMPT
             timeout = provider_timeout(provider)
-            model = build_model(provider, model_id, self.service.store, conversation_id)
-            agent = Agent(model, retries=0,
-                          model_settings={'max_tokens': claude.answer_tokens(model, 120), 'timeout': timeout},
-                          instructions=instructions)
-            async with asyncio.timeout(timeout):
+            async with open_model(provider, model_id, self.service.store, conversation_id) as model, asyncio.timeout(timeout):
+                agent = Agent(model, retries=0,
+                              model_settings={'max_tokens': claude.answer_tokens(model, 120), 'timeout': timeout},
+                              instructions=instructions)
                 try:
                     async with agent.run_stream(prompt, usage_limits=UsageLimits(request_limit=1, tool_calls_limit=0)) as result:
                         raw_output = await result.get_output()
@@ -2063,7 +2084,8 @@ class Runtime:
             history = drop_unfinished_reply(history)
         messages, captured = history, []
         events_log = self.service.store.open(run['events'])
-        budget = {'usage': RunUsage(), 'state': state, 'operation_id': operation_id, 'events': events_log, 'injected': []}
+        budget = {'usage': RunUsage(), 'state': state, 'operation_id': operation_id, 'events': events_log, 'injected': [],
+                  'models': []}
         started, targets, call_started = {}, {}, {}
         run_began = time.monotonic()
         accounted_requests = accounted_tools = 0
@@ -2186,6 +2208,7 @@ class Runtime:
             result = None
             while result is None:
                 delay = None
+                await close_models(budget['models'])  # of the attempt before
                 await take_slot()
                 await self._gate(agent_id).wait()
                 agent = await self._agent(identity, agent_id, budget, emit, conversation_id=conversation_id)
@@ -2269,6 +2292,7 @@ class Runtime:
                 self.config_changed.discard(operation_id)
                 self.checkpoint_locks.pop(operation_id, None)
                 CURRENT_RUN.reset(context_token)
+                self._spawn(close_models(budget['models']))  # not awaited: nothing may hold up or cut off this cleanup
                 if status == 'completed':
                     self._spawn(self.submit_queued(conversation_id))
                 self._spawn(self.deliver_escalation_decisions())

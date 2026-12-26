@@ -3156,6 +3156,32 @@ async def test_browser_desktop_notification_fires_on_run_completion_while_hidden
         await page.wait_for_timeout(2500)
         assert await page.evaluate('window.__notes.length') == 1
 
+
+async def test_browser_hidden_tab_skips_run_progress_and_catches_up_when_visible(browser_app):
+    url, _ = browser_app
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        context = await browser.new_context(ignore_https_errors=True)
+        await context.add_init_script('''Object.defineProperty(document, 'hidden', {get: () => !!window.__hidden});
+            window.__hide = value => { window.__hidden = value; document.dispatchEvent(new Event('visibilitychange')); };
+            window.__beats = () => (document.querySelector('.messages')?.innerText.match(/Heartbeat \\d+/g) || []).length;''')
+        page = await context.new_page()
+        await login(page, url)
+        await select_agent(page, 'Research Admin')
+        await page.get_by_label('Message', exact=True).fill('heartbeat fixture')
+        await page.get_by_role('button', name='Send', exact=True).click()
+        await page.wait_for_function('window.__beats() >= 2')
+        await page.evaluate('window.__hide(true)')
+        await page.wait_for_timeout(2500)  # the poll under way and the first one of the hidden tab
+        seen = []
+        for _ in range(5):
+            seen.append(await page.evaluate('window.__beats()'))
+            await page.wait_for_timeout(1000)
+        assert len(set(seen)) <= 2  # one more redraw at most, where 30 seconds are over
+        await page.evaluate('window.__hide(false)')
+        await page.wait_for_function(f'window.__beats() >= {seen[-1] + 3}', timeout=5000)
+
+
 @pytest.mark.parametrize('size', [{'width': 1440, 'height': 900}, {'width': 390, 'height': 844}])
 async def test_browser_push_switch_and_tapped_notification(browser_app, size):
     """The push service is a stub in the page and the fixture never sends; the service worker is the real one."""

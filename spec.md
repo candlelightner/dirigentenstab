@@ -326,7 +326,10 @@ account or registration system; roles come solely from CloudStack.
   pauses, or when the pending escalation count grows. It reuses the 1 s activity
   poll; each event notifies once, also across tabs. Clicking it focuses the tab
   and opens that conversation or the escalation dialog. While push notifications
-  are on for the device, it leaves escalations to them.
+  are on for the device, it leaves escalations to them. While the tab is hidden the
+  poll redraws the progress of a running conversation only every 30 seconds; its
+  end, notifications and marks do not wait, and a visible tab is current again at
+  its next poll.
 - Push notifications: a root administrator can switch on "Push notifications on
   this device" in Settings, per browser, and off again there; permission is
   requested only by that click. When an agent files an escalation request, each

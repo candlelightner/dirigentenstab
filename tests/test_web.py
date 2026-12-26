@@ -1,5 +1,6 @@
 import asyncio
 import re
+import time
 from contextlib import asynccontextmanager
 
 import pytest
@@ -1063,6 +1064,106 @@ async def test_polling_updates_text_and_tool_status_without_replacing_history(mo
         assert '"request"' in shown and '"result"' in shown and 'listVirtualMachines' in shown
         await poll.callback()
         assert not text.is_deleted and not card.is_deleted
+
+
+async def test_polling_asks_only_when_something_changed_and_a_hidden_tab_skips_progress(monkeypatch):
+    from types import SimpleNamespace
+
+    identity = {'userid': 'owner', 'username': 'owner', 'domainid': 'domain', 'type': 2, 'csrf': 'csrf'}
+    agent = {'id': 'agent', 'name': 'Research', 'domain_id': 'domain', 'account_id': 'account', 'is_main': True}
+    shown = {'id': 'shown', 'agent_id': 'agent', 'title': 'Shown', 'operation_id': 'run', 'status': 'running', 'updated': 3000}
+    other = {'id': 'other', 'agent_id': 'agent', 'title': 'Other', 'operation_id': 'run2', 'status': 'running', 'updated': 3000}
+    titles, asked, scripts, denied = [{'id': 'shown', 'title': 'Shown', 'pinned': 0}], [], [], []
+
+    class Service(AgentCapabilities):
+        class store(AgentCapabilities.store):
+            @staticmethod
+            def all(sql, *args):
+                return [dict(row) for row in titles] if sql.startswith('SELECT id,title,pinned') else []
+
+        async def hierarchy(self, current):
+            return {'domains': [{'id': 'domain', 'name': 'Research'}], 'agents': [agent]}
+
+        async def authorize(self, current, agent_id):
+            return agent
+
+        async def providers(self, current):
+            return []
+
+    class Runtime:
+        queue = staticmethod(lambda conversation_id: [])
+        queued = set()
+
+        async def conversations(self, current, agent_id):
+            asked.append('list')
+            if denied:
+                raise PermissionError('Agent outside your CloudStack domain')
+            return [{**row, 'activity': row['updated'], 'pinned': 0} for row in (shown, other)]
+
+        async def restore(self, current, conversation_id):
+            asked.append('history')
+            return {'id': conversation_id, 'agent_id': 'agent', 'messages': [],
+                    'runs': [{'id': 'run', 'status': shown['status'], 'events': []}]}
+
+    async def current(token, renew=True):
+        return identity
+
+    monkeypatch.setattr(web_chat, 'conversation_activity', lambda *args: [dict(shown), dict(other)])
+    async with user_simulation() as user:
+        build_ui(Service(), SimpleNamespace(identity=current), Runtime())
+        await user.open('/')
+        poll = next(element for element in user.client.elements.values()
+                    if isinstance(element, ui.timer) and element.callback.__name__ == 'poll_activity')
+        poll.deactivate()
+        next(iter(user.find(kind=ui.select, content='Conversation').elements)).set_value('shown')
+        await user.should_see('Thinking')
+        run_javascript = ui.run_javascript
+        monkeypatch.setattr(ui, 'run_javascript', lambda code, **options: scripts.append(code) or run_javascript(code, **options))
+
+        async def polled(times=1):
+            asked.clear()
+            scripts.clear()
+            with user.client:
+                for _ in range(times):
+                    await poll.callback()
+            return list(asked)
+
+        def hide(value):
+            listener = next(item for item in user.client.layout._event_listeners.values() if item.type == 'tab_hidden')
+            user.client.layout._handle_event({'listener_id': listener.id, 'args': value})
+        await polled()
+        assert await polled(5) == []
+        shown['updated'] += 1  # progress of the run on screen: its history, not the list
+        assert await polled(5) == ['history']
+        titles[0]['pinned'] = 1  # from another browser
+        assert await polled(5) == ['list']
+        clock = time.monotonic
+        monkeypatch.setattr(web_chat.time, 'monotonic', lambda: clock() + web_chat.LIST_SECONDS)  # relative times go on
+        assert await polled(5) == ['list']
+
+        hide(True)
+        await polled()
+        for _ in range(5):
+            shown['updated'] += 1
+            assert await polled() == []
+        shown['updated'] += web_chat.LIST_SECONDS
+        assert await polled() == ['history']
+        other['status'] = 'completed'  # marks and notifications do not wait
+        assert await polled() == ['list'] and any('run:run2:completed' in code for code in scripts)
+        shown['updated'] += 1
+        hide(False)
+        assert await polled() == ['history']  # the first poll after the tab is visible again
+        hide(True)
+        await polled()
+        shown['status'] = 'completed'
+        assert await polled() == ['history', 'list'] and any('run:run:completed' in code for code in scripts)
+
+        # Without permission nothing new is shown or notified, and every poll tries again.
+        denied.append(True)
+        other.update(status='failed')
+        assert await polled(3) == ['list'] * 3 and not scripts
+        denied.clear()
+        assert await polled() == ['list'] and any('run:run2:failed' in code for code in scripts)
 
 
 def test_history_displays_only_labeled_offering_system_notifications():

@@ -235,3 +235,90 @@ async def test_a_domain_missing_from_the_tree_is_asked_for_directly(env):
     env.domains['leaf'] = leaf
     assert (await env.service.visible_domain(cloud, 'leaf'))['level'] == 3
     assert await env.service.visible_domain(cloud, 'unknown') is None
+
+
+def add_skills(env, *creators, **columns):
+    for creator in creators:
+        number = env.store.one('SELECT COUNT(*) AS n FROM skills WHERE builtin=0')['n']
+        env.store.execute('INSERT INTO skills(id,creator_agent_id,name,description,text,created,updated) VALUES(?,?,?,?,?,1,1)',
+                          (f's{number:02}', creator, f's{number:02}', 'd', env.store.seal('t')))
+        for column, value in columns.items():
+            env.store.execute(f'UPDATE skills SET {column}=? WHERE id=?', (value, f's{number:02}'))
+
+
+async def test_a_skill_list_checks_each_creator_once(env):
+    asked = []
+
+    async def human_call(identity, command, params=None):
+        asked.append((command, params.get('id')))
+        return {'domain': [d for d in env.domains.values() if d['id'] == params['id']]}
+    env.service.human_call = human_call
+    add_skills(env, *['leaf', 'middle'] * 5)
+    assert sum(not s['builtin'] for s in await env.service.list_skills(HUMAN)) == 10
+    assert sorted(asked) == [('listDomains', 'leaf'), ('listDomains', 'main'), ('listDomains', 'middle')]  # main: built-in ones
+
+    # Outside a run, as in the MCP export, an agent asks for its chains once per creator too.
+    before = len(env.calls)
+    await env.service.list_skills({'_agent_id': 'leaf'})
+    single = len(env.calls) - before
+    add_skills(env, *['leaf', 'middle'] * 5)
+    await env.service.list_skills({'_agent_id': 'leaf'})
+    assert len(env.calls) - before == 2 * single
+
+
+async def test_a_skill_list_never_reuses_a_check_of_an_earlier_call_or_person(env):
+    visible = {'human': {'leaf', 'middle'}, 'other': {'middle'}}
+
+    async def human_call(identity, command, params=None):
+        if identity['userid'] == 'broken':
+            raise CloudError('down')
+        return {'domain': [{'id': params['id']}] if params['id'] in visible[identity['userid']] else []}
+    env.service.human_call = human_call
+    add_skills(env, 'leaf', 'middle', 'leaf')
+    add_skills(env, 'leaf', global_revision=1)
+
+    async def names(userid):
+        return [(s['name'], s['can_edit']) for s in await env.service.list_skills(HUMAN | {'userid': userid}) if not s['builtin']]
+    everything = [('s00', True), ('s01', True), ('s02', True), ('s03', True)]
+    assert await names('human') == everything
+    assert await names('other') == [('s01', True), ('s03', False)]
+    with pytest.raises(CloudError):
+        await names('broken')
+    assert await names('human') == everything
+    visible['human'].discard('leaf')  # taken away in CloudStack: gone from the next list
+    assert await names('human') == [('s01', True), ('s03', False)]
+    env.store.execute("UPDATE agents SET enabled=0 WHERE id='middle'")
+    assert await names('human') == [('s03', False)]
+
+
+async def test_signed_in_people_share_connections_but_never_cookies(env, monkeypatch):
+    seen, clients, create = [], [], httpx.AsyncClient
+
+    def handle(request):
+        seen.append((request.url.path, request.headers.get('cookie')))
+        name = request.headers['cookie'].split('=')[1]
+        return httpx.Response(302 if b'listHosts' in request.content else 200, json={'response': {'for': name}}, headers=[
+            ('location', '/elsewhere'), ('set-cookie', f'JSESSIONID={name}-renewed; Path=/'), ('set-cookie', f'extra={name}; Path=/')])
+
+    def client(**options):
+        clients.append(create(transport=httpx.MockTransport(handle), **options))
+        return clients[-1]
+    monkeypatch.setattr(service_module.httpx, 'AsyncClient', client)
+    env.service.settings.cloudstack_url = 'http://cloud/client/api'
+    for name in ('anna', 'bert'):
+        env.store.execute('INSERT INTO sessions(token_hash,csrf,identity,expires) VALUES(?,?,?,?)',
+                          (name, 'c', env.store.seal({'sessionkey': 'k-' + name, 'cookies': {'JSESSIONID': name}}), time.time() + 60))
+
+    async def call(name, command='listDomains'):
+        return (await Service.human_call(env.service, HUMAN | {'_session': name}, command))['for']
+    assert [await call(name) for name in ('anna', 'bert', 'anna')] == ['anna', 'bert', 'anna']
+    assert await asyncio.gather(*(call(name) for name in ('anna', 'bert') * 5)) == ['anna', 'bert'] * 5
+    await call('anna', 'listHosts')  # a redirect is an answer, not a second request
+    assert seen == [('/client/api', 'JSESSIONID=' + name) for name in ('anna', 'bert', 'anna', *('anna', 'bert') * 5, 'anna')]
+    assert len(clients) == 1 and not clients[0].cookies
+    await env.service.close()
+    assert clients[0].is_closed
+    assert await call('bert') == 'bert' and len(clients) == 2  # a late call at shutdown gets a new one
+    await env.service.close()
+    await env.service.close()
+    assert clients[1].is_closed

@@ -471,6 +471,7 @@ def main():
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         service.close_all_terminal_sessions()
+        await service.close()
     app.on_shutdown(shutdown)
     tls = {}
     if os.getenv('APP_TLS_CERT') or os.getenv('APP_TLS_KEY'):

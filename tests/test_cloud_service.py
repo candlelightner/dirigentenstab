@@ -1363,7 +1363,7 @@ async def test_subgroup_copies_model_compaction_provider_and_mcp_selections(stor
     assert store.one('SELECT tools FROM mcp_assignments WHERE agent_id=?', (child['id'],))['tools'] == '["search"]'
 
 
-async def test_owner_ssh_configuration_accepts_public_keys_only_and_vm_overview_is_informational(store):
+async def test_owner_ssh_configuration_accepts_public_keys_only_and_vm_overview_is_informational(store, monkeypatch):
     import asyncssh
     add_parent(store)
     service = Service(store, SimpleNamespace(max_output=65536, cloudstack_ui_url='https://cloud.invalid/client'))
@@ -1384,15 +1384,20 @@ async def test_owner_ssh_configuration_accepts_public_keys_only_and_vm_overview_
         async def raw(self, command, params):
             calls.append((command, params))
             return {'virtualmachine': [{'id': 'vm', 'name': 'Managed', 'state': 'Running',
-                                        'nic': [{'isdefault': True, 'ipaddress': '10.50.0.2'}]}]}
+                                        'nic': [{'isdefault': True, 'ipaddress': '10.50.0.2'}]},
+                                       {'id': 'unmanaged-1'}, {'id': 'unmanaged-2'}]}
     async def client(agent):
         assert agent['id'] == 'parent'
         return Native()
     service.authorize, service.cloud_client = authorize, client
     store.execute('INSERT INTO vm_access(vm_id,owner_agent,username,private_key) VALUES(?,?,?,?)',
                   ('vm', 'parent', 'dirigent', store.seal('private')))
+    queries, read = [], store.all
+    monkeypatch.setattr(store, 'all', lambda sql, *args: queries.append(sql) or read(sql, *args))
     machines = await service.vm_overview(owner, 'parent')
+    assert sum('vm_access' in sql for sql in queries) == 1  # not one per VM
     assert machines[0]['username'] == 'dirigent' and machines[0]['address'] == '10.50.0.2'
+    assert [(vm['username'], vm['port']) for vm in machines[1:]] == [(None, 22)] * 2
     assert machines[0]['cloudstack_url'] == 'https://cloud.invalid/client/#/vm/vm'
     assert calls == [('listVirtualMachines', {'listall': True})]
     assert 'private' not in str(machines)

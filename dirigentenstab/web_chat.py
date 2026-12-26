@@ -257,6 +257,9 @@ def conversation_activity(store, human_id, agent_ids):
         (human_id, *agent_ids))
 
 
+LIST_SECONDS = 30  # an unchanged conversation list is read again this often, for its relative times
+
+
 def relative_date(timestamp):
     age = max(0, time.time() - timestamp)
     return ago(age, zero='now') if age < 30 * 86400 else time.strftime('%d %b %Y', time.localtime(timestamp))
@@ -1089,6 +1092,9 @@ def setup_chat(ctx):
     ctx.redraw = redraw
 
     notified = {'runs': None, 'pending': None, 'unread': None}
+    listed = {'token': None, 'at': 0}
+    ui.add_body_html("<script>document.addEventListener('visibilitychange', () => emitEvent('tab_hidden', document.hidden));</script>")
+    ui.on('tab_hidden', lambda event: state.update(hidden=event.args is True))
 
     async def poll_activity():
         if client.is_deleted or not state['agent'] or state['submitting']:
@@ -1099,10 +1105,21 @@ def setup_chat(ctx):
             await ctx.refresh_escalations(current)
             rows = conversation_activity(service.store, current['userid'], list(agents))
             selected = next((row for row in rows if row['id'] == conversation_id), None)
+            # Asking CloudStack for the list again is only worth it when it would show something else, or for its
+            # relative times. Everything new still passes that permission check before it is shown or notified.
+            titles = service.store.all('SELECT id,title,pinned FROM conversations WHERE human_id=? AND agent_id=? ORDER BY id',
+                                       (current['userid'], agent_id))
+            token = (agent_id, titles, sorted((row['id'], row['operation_id'], row['status'], activity_marker(row, runtime.queued))
+                                              for row in rows))
+            outdated = token != listed['token'] or time.monotonic() - listed['at'] >= LIST_SECONDS
             if selected:
+                # Nobody sees the progress of a run in a hidden tab: redraw it rarely there. Its end, and the tab
+                # becoming visible again, still count at once.
+                unseen = state.get('hidden') and selected['status'] == 'running'
                 decisions = tuple((row['id'], row['status'], row['updated']) for row in ctx.escalation_rows
                                   if row['conversation_id'] == conversation_id)
-                activity_token = (selected['operation_id'], selected['status'], selected['updated'], decisions,
+                activity_token = (selected['operation_id'], selected['status'],
+                                  selected['updated'] // LIST_SECONDS if unseen else selected['updated'], decisions,
                                   selected['operation_id'] in runtime.queued,
                                   tuple(item['id'] for item in runtime.queue(conversation_id)))
                 if activity_token != state['activity_token']:
@@ -1110,11 +1127,13 @@ def setup_chat(ctx):
                     if state['agent'] == agent_id and state['conversation'] == conversation_id:
                         await ctx.render_history(restored)
                         state['activity_token'] = activity_token
-            elif conversation_id and conversation_id not in {row['id'] for row in await runtime.conversations(
+            elif outdated and conversation_id and conversation_id not in {row['id'] for row in await runtime.conversations(
                     current, agent_id, **reading())} and state['conversation'] == conversation_id:
                 await leave_deleted(renew=False)  # deleted from another browser session
                 return
-            await histories(renew=False)
+            if outdated:
+                await histories(renew=False)
+                listed.update(token=token, at=time.monotonic())
             markers = [(row['agent_id'], activity_marker(row)) for row in rows if row['id'] != conversation_id]
             attention = {agent: 'blocked' if (agent, 'blocked') in markers else 'unread'
                          for agent, marker in markers if marker in ('blocked', 'unread')}
