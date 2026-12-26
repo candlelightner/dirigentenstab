@@ -12,7 +12,7 @@ dependencies = [
   "nicegui>=3.19,<4",
   "pydantic-ai-slim[anthropic,openai]>=1,<2",
   "mcp>=1,<2",
-  "cryptography>=46,<49",
+  "cryptography>=50,<52",
   "asyncssh>=2.21,<3",
   "httpx>=0.28,<1",
   "python-dotenv>=1,<2",
@@ -20,7 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "pytest-timeout>=2.4,<3", "pytest-xdist>=3.8,<4", "ruff>=0.14,<1"]
-browser = ["playwright==1.64.1"]
+browser = ["playwright==1.66.1"]
 
 [project.scripts]
 dirigentenstab = "dirigentenstab.maintenance:main"

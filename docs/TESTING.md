@@ -56,7 +56,7 @@ CI workflows (`.github/workflows/ci.yaml` and `.github/workflows/browser.yaml`) 
 
 ```yaml
 container:
-  image: ghcr.io/candlelightner/dirigentenstab:test-runner-py3.12-pw1.64.1-b0a5bdddcdd61c10@sha256:95953864cefd4a5ad09c3988470954a052b5e7eef6ae87e4ee1730210a2aef56
+  image: ghcr.io/candlelightner/dirigentenstab:test-runner-py3.12-pw1.66.1-a1ffe8e0f239d974@sha256:c397442b4a4814b4a26f78c7b293f80672d5791f248c8474aea53bf1330ae14a
 ```
 
 - **Image composition**: `Dockerfile.test-runner` bakes Python 3.12, CloudMonkey 6.6.0, locked dependencies, and Playwright Chromium and Firefox browser binaries (`/ms-playwright`) into `/opt/venv`.
@@ -66,7 +66,14 @@ container:
 
 ### Updating locked dependencies
 
-`requirements.lock` (application image and native setup) and `requirements-test.lock` (test tools, never in the production image) pin every package with the hashes of its release files. To change a pin, edit the version and replace its `--hash` lines with the `sha256` digests listed at `https://pypi.org/pypi/<name>/<version>/json`; `pip install --require-hashes` rejects a missing dependency or digest. Dependabot does not update these two files. A push to a `fix/**` or `implementation/**` branch publishes the new runner image; then update the pins in both workflows.
+`requirements.lock` (application image and native setup) and `requirements-test.lock` (test tools, never in the production image) pin every package with the hashes of its release files. To change a pin, edit the version and replace its `--hash` lines with the `sha256` digests listed at `https://pypi.org/pypi/<name>/<version>/json`; `pip install --require-hashes` rejects a missing dependency or digest. PyPI also lists the known vulnerabilities of a version there, under `vulnerabilities`.
+
+Dependabot proposes only GitHub Actions and new builds of the application's base image in `Dockerfile`. Every input of the runner image (`pyproject.toml`, both lock files, `Dockerfile.test-runner`, `scripts/test_runner.py`) is changed by hand, because CI accepts such a change only with a newly published image, and a Dependabot branch may not publish one:
+
+1. Change the inputs on a `fix/**` or `implementation/**` branch and push it. `test-runner.yaml` publishes the new runner image and records `Pinned image: <tag>@<digest>` in the run's summary.
+2. Put that tag and digest into `ci.yaml`, `browser.yaml` and the example above, and push again.
+
+Dependabot security updates, if they are enabled in the repository settings, still open pull requests for the packages named in `pyproject.toml`. Such a pull request cannot pass CI: make the change as described here and close it. Dependabot does not read the lock files, so check their packages against the advisories when you update them.
 
 ### CI performance comparison
 

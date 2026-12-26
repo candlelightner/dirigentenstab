@@ -1,8 +1,6 @@
-# Note: Dependabot reads pip requirement files only as *.txt/*.in, so requirements*.lock is refreshed by hand
-# (see docs/TESTING.md). Changes to Python or Docker inputs also need a new test-runner image and digest pins.
-# One grouped version update pull request per ecosystem. pip and docker propose minor and patch releases only; major
-# versions are chosen by hand. Grouping, limits and update-types apply to version updates: security updates still
-# cover every version and open their own pull requests.
+# Dependabot proposes only what can pass CI on its own. The CI runner image is built from pyproject.toml, requirements*.lock
+# and Dockerfile.test-runner, and every change to them needs a newly published image and new digest pins, which a
+# Dependabot branch has no permission to publish. These are updated by hand: docs/TESTING.md, "Updating locked dependencies".
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -13,27 +11,22 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+  # Zero turns off version updates only. Security updates still open pull requests, if they are enabled in the
+  # repository settings; use such a pull request as the notice and make the change by hand. They cover the ranges in
+  # pyproject.toml: Dependabot reads requirement files only as *.txt or *.in, not requirements*.lock.
   - package-ecosystem: pip
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 2
-    groups:
-      pip:
-        patterns: ["*"]
-        update-types: [minor, patch]
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
+    open-pull-requests-limit: 0
+  # New builds of the application's base image. A new Python version (3.12 to 3.13 is a "minor" one) is chosen by hand.
+  # docker/agent-shell needs no entry: its base is the moving tag of an Ubuntu LTS release.
   - package-ecosystem: docker
-    directories: [/, /docker/agent-shell]
+    directory: /
+    exclude-paths: [Dockerfile.test-runner]
     schedule:
       interval: weekly
     open-pull-requests-limit: 2
-    groups:
-      docker:
-        patterns: ["*"]
-        update-types: [minor, patch]
     ignore:
       - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]

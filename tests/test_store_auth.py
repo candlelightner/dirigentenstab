@@ -1,3 +1,4 @@
+import base64
 import time
 from types import SimpleNamespace
 
@@ -28,6 +29,14 @@ def test_migrations_resume_and_encrypted_records_reject_tampering(store):
     assert reopened.one('PRAGMA user_version')['user_version'] == 35
     assert reopened.one("SELECT name FROM sqlite_master WHERE name='credential_rotations'")
     assert reopened.one("SELECT name FROM sqlite_master WHERE type='index' AND name='audit_actor_created'")
+
+
+def test_records_sealed_by_an_older_cryptography_still_open(tmp_path):
+    key = tmp_path / 'master'
+    key.write_bytes(base64.urlsafe_b64encode(b'k' * 32))
+    sealed_by_48 = ('gAAAAABrMDEbAaWTGzH0f77Tj8zLXHBNfXM_BTKOdku68sVHHkshvCv8zUdd7PbHtDwoKk'
+                    'Krhi5ZiMa-VNWy7I-sXpkNYGHVnnfiPsdAERg0gn_XmP_3BiY=')
+    assert Store(str(tmp_path / 'application.db'), str(key)).open(sealed_by_48) == {'apikey': 'ä'}
 
 
 def test_permission_column_migration_preserves_agent_keys_and_owned_conversation(store):
