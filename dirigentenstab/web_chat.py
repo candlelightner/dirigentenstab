@@ -700,10 +700,13 @@ def setup_chat(ctx):
         if not client.is_deleted and state['conversation'] == conversation_id:
             await ctx.render_history(restored)
 
+    listed = {'token': None, 'at': 0}  # what the last poll compared its list with
+
     async def histories(renew=True):
         current = await actor(renew=renew)
         if state['agent']:
             rows = await runtime.conversations(current, state['agent'], **reading())
+            listed['token'] = None  # this may be a state that no poll has seen: the next one compares anew
             options = {row['id']: (MARKERS[key][0] + ' ' if (key := activity_marker(row, runtime.queued)) else '') + row['title']
                        + (' · Pinned' if row['pinned'] else '') + ' · ' + relative_date(row['activity']) for row in rows}
             state['pinned'] = {row['id'] for row in rows if row['pinned']}
@@ -1092,7 +1095,6 @@ def setup_chat(ctx):
     ctx.redraw = redraw
 
     notified = {'runs': None, 'pending': None, 'unread': None}
-    listed = {'token': None, 'at': 0}
     ui.add_body_html("<script>document.addEventListener('visibilitychange', () => emitEvent('tab_hidden', document.hidden));</script>")
     ui.on('tab_hidden', lambda event: state.update(hidden=event.args is True))
 
@@ -1105,13 +1107,6 @@ def setup_chat(ctx):
             await ctx.refresh_escalations(current)
             rows = conversation_activity(service.store, current['userid'], list(agents))
             selected = next((row for row in rows if row['id'] == conversation_id), None)
-            # Asking CloudStack for the list again is only worth it when it would show something else, or for its
-            # relative times. Everything new still passes that permission check before it is shown or notified.
-            titles = service.store.all('SELECT id,title,pinned FROM conversations WHERE human_id=? AND agent_id=? ORDER BY id',
-                                       (current['userid'], agent_id))
-            token = (agent_id, titles, sorted((row['id'], row['operation_id'], row['status'], activity_marker(row, runtime.queued))
-                                              for row in rows))
-            outdated = token != listed['token'] or time.monotonic() - listed['at'] >= LIST_SECONDS
             if selected:
                 # Nobody sees the progress of a run in a hidden tab: redraw it rarely there. Its end, and the tab
                 # becoming visible again, still count at once.
@@ -1127,7 +1122,15 @@ def setup_chat(ctx):
                     if state['agent'] == agent_id and state['conversation'] == conversation_id:
                         await ctx.render_history(restored)
                         state['activity_token'] = activity_token
-            elif outdated and conversation_id and conversation_id not in {row['id'] for row in await runtime.conversations(
+                        selected['seen'] = time.time()  # drawing it marked it so
+            # Asking CloudStack for the list again is only worth it when it would show something else, or for its
+            # relative times. Everything new still passes that permission check before it is shown or notified.
+            titles = service.store.all('SELECT id,title,pinned FROM conversations WHERE human_id=? AND agent_id=? ORDER BY id',
+                                       (current['userid'], agent_id))
+            token = (agent_id, titles, sorted((row['id'], row['operation_id'], row['status'], activity_marker(row, runtime.queued))
+                                              for row in rows))
+            outdated = token != listed['token'] or time.monotonic() - listed['at'] >= LIST_SECONDS
+            if outdated and not selected and conversation_id and conversation_id not in {row['id'] for row in await runtime.conversations(
                     current, agent_id, **reading())} and state['conversation'] == conversation_id:
                 await leave_deleted(renew=False)  # deleted from another browser session
                 return

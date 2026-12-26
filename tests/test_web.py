@@ -1100,6 +1100,9 @@ async def test_polling_asks_only_when_something_changed_and_a_hidden_tab_skips_p
                 raise PermissionError('Agent outside your CloudStack domain')
             return [{**row, 'activity': row['updated'], 'pinned': 0} for row in (shown, other)]
 
+        async def pin_conversation(self, current, conversation_id, pinned):
+            pass
+
         async def restore(self, current, conversation_id):
             asked.append('history')
             return {'id': conversation_id, 'agent_id': 'agent', 'messages': [],
@@ -1137,6 +1140,14 @@ async def test_polling_asks_only_when_something_changed_and_a_hidden_tab_skips_p
         assert await polled(5) == ['history']
         titles[0]['pinned'] = 1  # from another browser
         assert await polled(5) == ['list']
+        asked.clear()
+        # An action lists too. What it showed can be over before the next poll, which would then notice no change.
+        user.find('pin_conversation').click()
+        for _ in range(500):
+            if asked:
+                break
+            await asyncio.sleep(0.01)
+        assert asked == ['list'] and await polled(5) == ['list']
         clock = time.monotonic
         monkeypatch.setattr(web_chat.time, 'monotonic', lambda: clock() + web_chat.LIST_SECONDS)  # relative times go on
         assert await polled(5) == ['list']
