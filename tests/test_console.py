@@ -61,6 +61,13 @@ def mock_http(monkeypatch, handler):
                         lambda **kwargs: original(**kwargs, transport=httpx.MockTransport(handler)))
 
 
+def leave(ws):
+    """Close like a browser and wait for the proxy's own close, its last step. TestClient cancels the handler right after
+    the disconnect; if that hits the handler's own cleanup, TestClient raises CancelledError."""
+    ws.close()
+    assert ws.receive()['type'] == 'websocket.close'
+
+
 def test_native_authorization_and_local_transport_rewrite(setup):
     proxy, _, path, calls = setup
     assert calls == [({'userid': 'same-human', '_session': 'one'}, 'vm-1')]
@@ -317,6 +324,7 @@ def test_console_session_end_is_logged_without_ticket(setup, monkeypatch, caplog
                                      subprotocols=['binary']) as ws:
             ws.send_bytes(b'12345')
             assert ws.receive_bytes() == b'12345'
+            leave(ws)
         assert closed.wait(timeout=2)
         # Leaving TestClient cancels the proxy handler: wait for its log line (and its cleanup) while it still runs.
         for _ in range(100):
@@ -346,10 +354,7 @@ def test_unexpected_console_end_is_logged_as_warning(setup, caplog):
         with client.websocket_connect('/vm-console/' + ticket + '/ws', headers={'origin': 'https://app.example:3001'},
                                      subprotocols=['binary']) as ws:
             ws.send_bytes(b'x')
-            for _ in range(100):
-                if any('session ended' in r.message for r in caplog.records):
-                    break
-                time.sleep(0.02)
+            assert ws.receive()['type'] == 'websocket.close'  # follows the log line
         server.shutdown()
     ended = [r for r in caplog.records if 'session ended' in r.message]
     assert [(r.levelname, 'upstream-closed' in r.getMessage()) for r in ended] == [('WARNING', True)]
@@ -404,6 +409,7 @@ def test_websocket_ticket_is_single_use_while_assets_remain_readable(setup, monk
                                      subprotocols=['binary']) as ws:
             ws.send_bytes(b'hi')
             assert ws.receive_bytes() == b'hi'
+            leave(ws)
         assert closed.wait(timeout=2)
         assert client.get(path.split('vnc.html')[0] + 'app/ui.js').status_code == 200
         with pytest.raises(WebSocketDisconnect) as exc, client.websocket_connect(
