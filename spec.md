@@ -495,7 +495,9 @@ Each of those is refused for a domain administrator and for every agent identity
   conversations. The human who owns them can still open, search and export them,
   read-only (no sending, retry, rename, pin, compaction or deletion), through the
   sidebar toggle **Revoked** and message search, under the same CloudStack domain
-  check as before. Nothing restores the agent or its credentials.
+  check as before. Nothing restores the agent or its credentials. That includes
+  Global Admin: `provision-global-admin` refuses once it was revoked, and agents
+  outside the Main Agent's domain stay blocked.
 - Per-agent configuration selects from the central catalog and enables or
   disables access. Parent agents cannot grant external-service access they do
   not themselves have.

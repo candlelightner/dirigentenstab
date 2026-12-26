@@ -3004,6 +3004,9 @@ class Service:
                 async def raw(self, command, params=None):
                     return await service.human_call(identity, command, params)
             cloud = HumanCloud()
+        # Fresh keys alone would not be enough: enabling it would also revive its MCP export keys and grants.
+        if self.store.one('SELECT 1 FROM agents WHERE id=? AND enabled=0', (GLOBAL_ADMIN_AGENT,)):
+            raise PermissionError('Global Admin was revoked, which is final: it cannot be set up again')
         await require_key_pairs(cloud.raw)
         if root is None:
             root = next((d for d in (await cloud.raw('listDomains', {'listall': True})).get('domain', [])

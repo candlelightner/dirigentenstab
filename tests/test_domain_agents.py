@@ -371,11 +371,24 @@ async def test_add_agent_outside_uses_defaults_and_not_global_admins_settings(en
 async def test_add_agent_outside_is_refused_before_any_change_without_global_admin(env, global_admin):
     if global_admin == 'revoked':
         env.add(GLOBAL_ADMIN_AGENT, 'root', enabled=0)
-    with pytest.raises(PermissionError, match='provision-global-admin'):
+    with pytest.raises(PermissionError) as refusal:
         await env.service.add_domain_agent(OWNER, 'eng', 'Engineering')
+    # The command cannot bring back a revoked Global Admin, so it is named only where it helps.
+    assert ('provision-global-admin' in str(refusal.value)) == (global_admin == 'missing')
+    assert ('revoked, which is final' in str(refusal.value)) == (global_admin == 'revoked')
     assert env.zone.changes() == []
     assert not env.store.one("SELECT 1 FROM provisioning WHERE name='Engineering'")
     await env.service.add_domain_agent(OWNER, 'sub', 'Inside')  # does not need it
+
+
+@pytest.mark.parametrize('phase', ['complete', 'cleaning-credentials'])
+async def test_a_revoked_global_admin_is_not_set_up_again_and_the_refusal_says_so(env, phase):
+    env.add(GLOBAL_ADMIN_AGENT, 'root', enabled=0)
+    env.store.execute('UPDATE provisioning SET phase=? WHERE id=?', (phase, GLOBAL_ADMIN_AGENT))
+    with pytest.raises(PermissionError, match='Global Admin was revoked, which is final'):
+        await env.service.provision_global_admin(OWNER)
+    assert env.zone.calls == []
+    assert not env.store.one('SELECT enabled FROM agents WHERE id=?', (GLOBAL_ADMIN_AGENT,))['enabled']
 
 
 async def test_add_agent_below_a_revoked_agent_is_refused_before_any_change(env):
