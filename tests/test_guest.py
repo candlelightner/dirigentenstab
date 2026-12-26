@@ -50,6 +50,13 @@ def guest(tmp_path):
     return Guest(Service())
 
 
+def save_access(guest, record):
+    """Saves a prepared identity for the VM 'vm', as a deployment does."""
+    guest.service.store.execute(
+        'INSERT INTO vm_access(vm_id,owner_agent,username,private_key,host_key,port) VALUES(?,?,?,?,?,?)',
+        ('vm', 'agent', record['username'], record['private_key'], record['host_key'], record['port']))
+
+
 async def test_managed_config_unique_nonroot_credentials_and_hostkey_pin(guest):
     config, record = await guest.prepare_vm_config('agent')
     second_config, second = await guest.prepare_vm_config('agent')
@@ -60,7 +67,7 @@ async def test_managed_config_unique_nonroot_credentials_and_hostkey_pin(guest):
     assert record['private_key'] != second['private_key']
     assert record['host_key'] != second['host_key'] and config != second_config
     assert record['private_key'].startswith(b'gAAAA')
-    guest.persist_vm_access('agent', 'vm', record)
+    save_access(guest, record)
     address, found = await guest._target('agent', 'vm')
     assert address == '10.50.0.2' and found['host_key'] == record['host_key']
     with pytest.raises(PermissionError, match='not accessible'):
@@ -82,7 +89,8 @@ async def test_backend_workspace_setup_only_initializes_the_new_guest_data_disk(
 
 
 async def test_missing_hostkey_fails_closed_and_paths_never_escape_workspace(guest, tmp_path):
-    await guest.prepare_vm_access('agent', 'vm')
+    _, record = await guest.prepare_vm_config('agent')
+    save_access(guest, {**record, 'host_key': None})
     with pytest.raises(ValueError, match='trusted host key'):
         await guest.run_vm_command('agent', 'vm', 'id')
     for path in ('/etc/passwd', '../private', 'a/b', '..', 'a\\b'):
@@ -252,7 +260,7 @@ async def test_new_guest_enrollment_adds_central_owner_public_key_without_privat
 
 async def test_ancestor_guest_access_uses_the_acting_native_identity_and_existing_host_pin(guest):
     _, record = await guest.prepare_vm_config('agent')
-    guest.persist_vm_access('agent', 'vm', record)
+    save_access(guest, record)
     actors = []
     async def execute(agent_id, command, params):
         actors.append(agent_id)
