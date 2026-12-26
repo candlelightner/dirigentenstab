@@ -154,9 +154,12 @@ async def verified_ancestors(service, agent, domain_id, read, last):
         try:
             cloud = await service.cloud_client(await service.agent(GLOBAL_ADMIN_AGENT))
         except PermissionError:
+            revoked = service.store.one('SELECT 1 FROM agents WHERE id=?', (GLOBAL_ADMIN_AGENT,))
             raise PermissionError('Cannot verify every ancestor: this domain is outside the Main Agent\'s domain, which needs '
-                                  'Global Admin, and Global Admin is not set up or was revoked. The owner sets it up with '
-                                  '"sudo .venv/bin/python scripts/admin.py provision-global-admin"') from None
+                                  'Global Admin, and Global Admin ' + (
+                                      'was revoked, which is final: it cannot be set up again' if revoked else
+                                      'is not set up. The owner sets it up with '
+                                      '"sudo .venv/bin/python scripts/admin.py provision-global-admin"')) from None
 
     async def ask(identifier):
         return first if first and identifier == domain_id else await read(cloud, identifier)

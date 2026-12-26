@@ -1,5 +1,6 @@
 """Agents outside the Main Agent's domain and below domains without an agent, against a CloudStack with native scopes."""
 import asyncio
+import importlib
 import json
 import sqlite3
 from pathlib import Path
@@ -314,6 +315,33 @@ async def test_skills_reach_agents_below_a_domain_without_one_but_never_past_a_r
     assert await shareable(GLOBAL_ADMIN_AGENT) == {'eng-agent'}
 
 
+async def test_a_deleted_domain_hides_only_its_own_agents_skills(env, monkeypatch):
+    env.add(GLOBAL_ADMIN_AGENT, 'root')
+    env.add('plain-agent', 'plain', APP_ROOT_AGENT)
+    env.add('sub-agent', 'sub', 'plain-agent')
+    for skill, creator, shared in (('kept', 'plain-agent', None), ('hidden', 'sub-agent', None), ('global', 'sub-agent', 1)):
+        env.store.execute('INSERT INTO skills(id,creator_agent_id,name,description,text,created,updated,global_revision) '
+                          "VALUES(?,?,?,'d',?,1,1,?)", (skill, creator, skill, env.store.seal('text'), shared))
+    readers = (OWNER, {'_agent_id': APP_ROOT_AGENT, 'userid': 'owner', 'type': 2},
+               {'_agent_id': 'plain-agent', 'userid': 'owner', 'type': 2})
+
+    async def names(reader):
+        env.service.forget_domains()
+        return {skill['name'] for skill in await env.service.list_skills(reader) if not skill['builtin']}
+    for reader in readers:
+        assert await names(reader) == {'kept', 'hidden', 'global'}
+    del env.zone.domains['sub']
+    for reader in readers:
+        assert await names(reader) == {'kept', 'global'}
+
+    async def down(*args):
+        raise CloudError('CloudStack could not be reached')
+    monkeypatch.setattr(env.zone, 'call', down)
+    for reader in readers:
+        with pytest.raises(CloudError, match='could not be reached'):
+            await names(reader)
+
+
 async def test_gpu_quotas_outside_are_read_by_global_admin(env):
     env.add(GLOBAL_ADMIN_AGENT, 'root')
     env.add('bench-agent', 'bench')
@@ -340,15 +368,41 @@ async def test_add_agent_outside_uses_defaults_and_not_global_admins_settings(en
     assert await env.chain(created['id']) == [GLOBAL_ADMIN_AGENT, child['id'], created['id']]
 
 
+@pytest.mark.parametrize('allowed', ['b-second', None])
+async def test_add_agent_without_a_parent_starts_with_a_provider_its_ancestors_allow(env, allowed):
+    enabled = json.dumps([allowed] if allowed else [])
+    env.add(GLOBAL_ADMIN_AGENT, 'root', enabled_providers=enabled)
+    env.store.execute('UPDATE agents SET enabled_providers=? WHERE id=?', (enabled, APP_ROOT_AGENT))
+    outside = await env.service.add_domain_agent(OWNER, 'eng', 'Engineering')
+    human = {'userid': 'admin', 'type': 2, '_session': 's', 'domain': 'plain'}  # does not see the Main Agent
+    inside = await env.service.add_domain_agent(human, 'sub', 'Sub')
+    for child in (outside, inside):
+        row = await env.service.agent(child['id'])
+        assert (row['provider_id'], row['model']) == (allowed, 'b-second-model' if allowed else '')
+
+
 @pytest.mark.parametrize('global_admin', ['missing', 'revoked'])
 async def test_add_agent_outside_is_refused_before_any_change_without_global_admin(env, global_admin):
     if global_admin == 'revoked':
         env.add(GLOBAL_ADMIN_AGENT, 'root', enabled=0)
-    with pytest.raises(PermissionError, match='provision-global-admin'):
+    with pytest.raises(PermissionError) as refusal:
         await env.service.add_domain_agent(OWNER, 'eng', 'Engineering')
+    # The command cannot bring back a revoked Global Admin, so it is named only where it helps.
+    assert ('provision-global-admin' in str(refusal.value)) == (global_admin == 'missing')
+    assert ('revoked, which is final' in str(refusal.value)) == (global_admin == 'revoked')
     assert env.zone.changes() == []
     assert not env.store.one("SELECT 1 FROM provisioning WHERE name='Engineering'")
     await env.service.add_domain_agent(OWNER, 'sub', 'Inside')  # does not need it
+
+
+@pytest.mark.parametrize('phase', ['complete', 'cleaning-credentials'])
+async def test_a_revoked_global_admin_is_not_set_up_again_and_the_refusal_says_so(env, phase):
+    env.add(GLOBAL_ADMIN_AGENT, 'root', enabled=0)
+    env.store.execute('UPDATE provisioning SET phase=? WHERE id=?', (phase, GLOBAL_ADMIN_AGENT))
+    with pytest.raises(PermissionError, match='Global Admin was revoked, which is final'):
+        await env.service.provision_global_admin(OWNER)
+    assert env.zone.calls == []
+    assert not env.store.one('SELECT enabled FROM agents WHERE id=?', (GLOBAL_ADMIN_AGENT,))['enabled']
 
 
 async def test_add_agent_below_a_revoked_agent_is_refused_before_any_change(env):
@@ -384,6 +438,7 @@ async def test_an_interrupted_subgroup_continues_beside_a_domain_agent_of_the_sa
     env.zone.lose_answer_of = command
     with pytest.raises(CloudError, match='lost'):
         await env.service.create_subgroup(APP_ROOT_AGENT, 'Helper')
+    assert 'same parent and name' in env.store.one('SELECT error FROM provisioning WHERE error IS NOT NULL')['error']
     created = await env.service.create_subgroup(APP_ROOT_AGENT, 'Helper')
     assert created['domain_id'] != 'plain'
     assert (len(env.zone.domains), len(env.zone.accounts)) == (before[0] + 1, before[1] + 1)
@@ -394,6 +449,7 @@ async def test_an_interrupted_domain_agent_continues_in_its_own_domain(env, comm
     env.zone.lose_answer_of = command
     with pytest.raises(CloudError, match='lost'):
         await env.service.add_domain_agent(OWNER, 'plain', 'Helper')
+    assert 'on the same domain' in env.store.one("SELECT error FROM provisioning WHERE name='Helper'")['error']
     other = await env.service.add_domain_agent(OWNER, 'plain2', 'Helper')
     again = await env.service.add_domain_agent(OWNER, 'plain', 'Helper')
     assert (again['domain_id'], other['domain_id']) == ('plain', 'plain2')
@@ -478,3 +534,27 @@ def test_migration_keeps_the_journal_and_everything_else(tmp_path):
         store.execute(insert, ('x', 'nobody', 'Other', 0))
     store.execute(insert, ('x', 'team', 'Started', 1))
     store.execute(insert, ('y', 'team', 'Started', 1))
+
+
+# 5. The live acceptance scripts
+
+@pytest.mark.parametrize('script', ['live_web_acceptance', 'live_lifecycle_acceptance'])
+async def test_acceptance_scripts_use_the_main_agent_and_no_other_without_a_parent(env, script, tmp_path, monkeypatch):
+    module = importlib.import_module(script)
+    monkeypatch.setattr(module.os, 'umask', lambda mask: None)
+    env.add(GLOBAL_ADMIN_AGENT, 'root')
+    env.add('eng-agent', 'eng')
+    for table in ('agents', 'provisioning'):  # listed last
+        env.store.execute(f'UPDATE {table} SET rowid=100 WHERE id=?', (APP_ROOT_AGENT,))
+    used = []
+
+    async def cloud_client(agent):
+        used.append(agent['id'])
+        raise RuntimeError('far enough')
+    env.service.cloud_client = cloud_client
+    monkeypatch.setattr(module, 'service', lambda: env.service)
+    login = tmp_path / 'login.json'
+    login.write_text('{}')
+    with pytest.raises(RuntimeError, match='far enough'):
+        await module.perform(SimpleNamespace(output=tmp_path / 'out', login_file=login, resume=False))
+    assert used == [APP_ROOT_AGENT]

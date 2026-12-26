@@ -4,6 +4,7 @@ import collections
 from datetime import datetime, timezone
 import json
 import sqlite3
+import threading
 import time
 from types import SimpleNamespace
 
@@ -147,6 +148,56 @@ async def test_a_lost_or_unclear_answer_is_uncertain_and_never_sent_again(clouds
         await cloud.raw('deployVirtualMachine', {'name': 'vm'})
     assert not error.value.rejected
     assert [request.values['command'] for request in cloudstack.requests] == ['listZones', 'deployVirtualMachine']
+
+
+async def test_connections_close_at_shutdown_and_after_a_key_change_but_never_under_a_request(store, cloudstack):
+    add_parent(store)
+    native = ProvisioningCloud()
+    service = rotation_service(store, native)
+    del service.client, service.cloud_client  # the real clients, with real connections
+    service.settings = cloudstack.settings
+
+    async def client():
+        """The agent's client after one request, and what it has open."""
+        cloud = await service.cloud_client(store.one("SELECT * FROM agents WHERE id='parent'"))
+        await cloud.raw('listZones')
+        return cloud, cloud._http
+
+    def use(pair):
+        cloudstack.credentials.update({key: pair[key] for key in ('apikey', 'secretkey')})
+
+    async def validated(call, agent, credentials):
+        return credentials
+    service._validate_credentials = validated
+    use(store.open(store.one('SELECT credentials FROM agents')['credentials']))
+    old, http = await client()
+
+    started, finish = threading.Event(), threading.Event()
+
+    def slow(values):
+        started.set()
+        finish.wait(10)
+        return 200, {'deployvirtualmachineresponse': {'id': 'vm'}}
+    cloudstack.answer = slow
+    request = asyncio.create_task(old.raw('deployVirtualMachine'))
+    await asyncio.to_thread(started.wait, 10)
+    await service.close()
+    assert not http.is_closed
+    finish.set()
+    assert await request == {'id': 'vm'}
+
+    cloudstack.answer = lambda values: (200, {'listzonesresponse': {}})
+    await service.rotate_credentials({'userid': 'human'}, 'parent')
+    assert http.is_closed
+    use(store.open(store.one('SELECT credentials FROM agents')['credentials']))
+    replaced, http = await client()
+    assert replaced is not old
+    await service.revoke_agent({'userid': 'human'}, 'parent')
+    assert http.is_closed
+    _, http = await client()  # a late call opens a new one, which the shutdown closes
+    await service.close()
+    await service.close()
+    assert http.is_closed
 
 
 async def test_unreachable_cloudstack_is_an_uncertain_error():

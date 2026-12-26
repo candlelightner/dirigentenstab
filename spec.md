@@ -66,8 +66,9 @@ account or registration system; roles come solely from CloudStack.
   human's own CloudStack session, as Global Admin provisioning does; the nearest
   ancestor domain's agent that the human can see is the parent whose provider,
   model, instructions and allowances it inherits. Global Admin's settings are not
-  copied this way: directly below it, the new agent starts with the defaults. Agents in
-  different domains may have the same name. The action is disabled with a tooltip
+  copied this way: directly below it, the new agent starts with the defaults and the
+  first provider that all its ancestors allow, or none. Agents in different domains may
+  have the same name. The action is disabled with a tooltip
   unless the human's native API catalogue offers `createAccount` and
   `registerUserKeys`; CloudStack still decides each call.
 - An agent's ancestors are the agents of its CloudStack ancestor domains, read from
@@ -496,7 +497,9 @@ Each of those is refused for a domain administrator and for every agent identity
   conversations. The human who owns them can still open, search and export them,
   read-only (no sending, retry, rename, pin, compaction or deletion), through the
   sidebar toggle **Revoked** and message search, under the same CloudStack domain
-  check as before. Nothing restores the agent or its credentials.
+  check as before. Nothing restores the agent or its credentials. That includes
+  Global Admin: `provision-global-admin` refuses once it was revoked, and agents
+  outside the Main Agent's domain stay blocked.
 - Per-agent configuration selects from the central catalog and enables or
   disables access. Parent agents cannot grant external-service access they do
   not themselves have.

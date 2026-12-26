@@ -197,9 +197,13 @@ class Service:
     def redact(self, value):
         return redact(value, tuple(self._secrets))
 
+    @staticmethod
+    def _client_key(credentials):
+        return hashlib.sha256(json.dumps(credentials, sort_keys=True).encode()).hexdigest()
+
     def client(self, credentials):
         self._remember(credentials)
-        cache_key = hashlib.sha256(json.dumps(credentials, sort_keys=True).encode()).hexdigest()
+        cache_key = self._client_key(credentials)
         if cache_key not in self._clients:
             self._clients[cache_key] = Cloud(self.settings, credentials)
         return self._clients[cache_key]
@@ -265,6 +269,13 @@ class Service:
         client, self._human_http = self._human_http, None
         if client:
             await client.aclose()
+        await self._close_clients(list(self._clients))
+
+    async def _close_clients(self, keys):
+        """Close what these key pairs have open. The clients stay known, so what a late call opens is closed at shutdown."""
+        for key in keys:
+            if key in self._clients:
+                await self._clients[key].close()
 
     async def human_call(self, identity, command, params=None):
         session = self.store.one('SELECT identity FROM sessions WHERE token_hash=? AND expires>?',
@@ -409,7 +420,9 @@ class Service:
             ancestors = await self.agent_chain({'id': None, 'domain_id': domain_id})
             if not op:
                 parent = ancestors[-1] if ancestors[-1]['id'] != GLOBAL_ADMIN_AGENT and ancestors[-1]['domain_id'] in domains else None
-                provider = parent or self.store.one('SELECT id,default_model FROM providers ORDER BY id LIMIT 1')
+                allowed = set.intersection(*(self.selected_providers(member) for member in ancestors))
+                provider = next((row for row in self.store.all('SELECT id,default_model FROM providers ORDER BY id')
+                                 if row['id'] in allowed), None)
                 op_id = uuid.uuid4().hex
                 self.store.execute('INSERT INTO provisioning(id,parent_id,name,domain_id,provider_id,model,instructions,updated,'
                                    'existing_domain) VALUES(?,?,?,?,?,?,?,?,1)',
@@ -1408,6 +1421,10 @@ class Service:
                 return True
             except PermissionError:
                 return None
+            except CloudError as exc:
+                if not exc.rejected:  # an outage says nothing about access
+                    raise
+                return None  # for example, the creator's domain was deleted in CloudStack
 
         # Each check is made once per call, however many skills one agent created. Nothing outlives the call.
         editable, ancestors, result = {}, None, []
@@ -2969,7 +2986,9 @@ class Service:
                 self.store.execute('DELETE FROM provisioning WHERE id=?', (op_id,))
                 raise
             self.store.execute('UPDATE provisioning SET error=?,updated=? WHERE id=?',
-                               ('Provisioning interrupted; retry using the same parent and name', time.time(), op_id))
+                               ('Provisioning interrupted; retry ' + (
+                                   'with "Add agent here" on the same domain' if op['existing_domain'] else
+                                   'using the same parent and name'), time.time(), op_id))
             self.store.audit(op['parent_id'] or 'bootstrap', 'create-subgroup', op_id, 'incomplete')
             raise
         finally:
@@ -3000,6 +3019,9 @@ class Service:
                 async def raw(self, command, params=None):
                     return await service.human_call(identity, command, params)
             cloud = HumanCloud()
+        # Fresh keys alone would not be enough: enabling it would also revive its MCP export keys and grants.
+        if self.store.one('SELECT 1 FROM agents WHERE id=? AND enabled=0', (GLOBAL_ADMIN_AGENT,)):
+            raise PermissionError('Global Admin was revoked, which is final: it cannot be set up again')
         await require_key_pairs(cloud.raw)
         if root is None:
             root = next((d for d in (await cloud.raw('listDomains', {'listall': True})).get('domain', [])
@@ -3082,6 +3104,7 @@ class Service:
                 conn.execute('DELETE FROM credential_rotations WHERE agent_id=?', (agent_id,))
                 conn.execute('DELETE FROM legacy_agent_credentials WHERE agent_id=?', (agent_id,))
             self.store.audit(identity['userid'], 'adopt-native-key' if native_key_id else 'rotate-credentials', agent_id)
+            await self._close_clients([self._client_key(old) for old in previous if old['id'] != pair['id']])
 
     async def revoke_agent(self, identity, agent_id):
         agent = await self.authorize(identity, agent_id, include_disabled=True)
@@ -3099,3 +3122,4 @@ class Service:
             conn.execute('DELETE FROM credential_rotations WHERE agent_id=?', (agent_id,))
             conn.execute('DELETE FROM legacy_agent_credentials WHERE agent_id=?', (agent_id,))
         self.store.audit(identity['userid'], 'revoke-agent', agent_id)
+        await self._close_clients([self._client_key(self.store.open(agent['credentials']))])

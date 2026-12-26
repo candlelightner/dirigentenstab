@@ -12,6 +12,7 @@ from playwright.async_api import async_playwright
 
 from admin import service
 from dirigentenstab.cloud import CloudError
+from dirigentenstab.limits import APP_ROOT_AGENT
 
 
 async def perform(options):
@@ -20,7 +21,7 @@ async def perform(options):
     options.output.chmod(0o700)
     login = json.loads(options.login_file.read_text())
     app = service()
-    main = app.store.one('SELECT a.* FROM agents a JOIN provisioning p ON p.id=a.id WHERE p.parent_id IS NULL')
+    main = app.store.one('SELECT * FROM agents WHERE id=?', (APP_ROOT_AGENT,))
     cloud = await app.cloud_client(main)
     domains_before = (await cloud.raw('listDomains', {'listall': True})).get('domain', [])
     vms_before = {v['id'] for v in (await cloud.raw('listVirtualMachines', {'listall': True})).get('virtualmachine', [])}

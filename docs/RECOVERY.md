@@ -65,7 +65,7 @@ To leave a release that has already been used, set `IMAGE` in `.env` to the prev
 
 ### Updating by hand
 
-Migrations run transactionally from numbered SQL files. Before applying one to an existing database, the application itself also copies it through SQLite's backup interface to `dirigentenstab.db.backup-<UTC time>-v<old schema version>` next to the database (mode 0600). If the copy fails, for example because the disk is full, nothing is migrated and the application does not start. The newest copy per schema version is kept, for at most three versions. These copies are encrypted with the same master key and live in the same volume: they are a way back from an upgrade, not a replacement for independent backups.
+Migrations run from numbered SQL files. The version check, the copy described here and all pending migrations are one step under the database's write lock: a failed migration leaves the database as it was, and of two processes that start together only one migrates. Before migrating an existing database, the application itself copies it through SQLite's backup interface to `dirigentenstab.db.backup-<UTC time>-v<old schema version>` next to the database (mode 0600). If the copy fails, for example because the disk is full, nothing is migrated and the application does not start. The newest copy per schema version is kept, for at most three versions. These copies are encrypted with the same master key and live in the same volume: they are a way back from an upgrade, not a replacement for independent backups.
 
 1. Check that no GPU operation is unfinished, back up `.env`, the database and the secrets, and note the current `IMAGE`.
 2. `git pull --ff-only`, `docker pull` the release image, set only `IMAGE`, then `docker compose up -d app`.

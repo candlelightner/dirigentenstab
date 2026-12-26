@@ -800,13 +800,15 @@ class Runtime:
             "WHERE c.human_id=? AND c.agent_id=? ORDER BY c.pinned DESC,activity DESC",
             (identity['userid'], agent_id))
 
-    async def _owned(self, identity, conversation_id):
-        """What decides about the conversation, with the checks of restore() but without decrypting its history."""
+    async def _owned(self, identity, conversation_id, *, authorized=None):
+        """What decides about the conversation, with the checks of restore() but without decrypting its history.
+        `authorized` is the agent the caller has just authorized itself."""
         row = self.service.store.one('SELECT agent_id,imported,mcp_key_id FROM conversations WHERE id=? AND human_id=?',
                                      (conversation_id, identity['userid']))
         if not row:
             raise PermissionError('Conversation is not accessible')
-        await self.service.authorize(identity, row['agent_id'])
+        if row['agent_id'] != authorized:
+            await self.service.authorize(identity, row['agent_id'])
         return row
 
     async def rename_conversation(self, identity, conversation_id, title):
@@ -1822,7 +1824,7 @@ class Runtime:
         if not isinstance(prompt, str) or len(prompt) > MAX_MESSAGE or not (prompt.strip() or images):
             raise ValueError(f'Message must contain 1–{MAX_MESSAGE} characters')
         await self.service.authorize(identity, agent_id)
-        conversation = await self._owned(identity, conversation_id) if conversation_id else None
+        conversation = await self._owned(identity, conversation_id, authorized=agent_id) if conversation_id else None
         if conversation and conversation['agent_id'] != agent_id:
             raise PermissionError('Conversation belongs to a different agent')
         if conversation and conversation['mcp_key_id']:
