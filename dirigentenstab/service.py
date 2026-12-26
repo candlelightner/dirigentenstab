@@ -197,9 +197,13 @@ class Service:
     def redact(self, value):
         return redact(value, tuple(self._secrets))
 
+    @staticmethod
+    def _client_key(credentials):
+        return hashlib.sha256(json.dumps(credentials, sort_keys=True).encode()).hexdigest()
+
     def client(self, credentials):
         self._remember(credentials)
-        cache_key = hashlib.sha256(json.dumps(credentials, sort_keys=True).encode()).hexdigest()
+        cache_key = self._client_key(credentials)
         if cache_key not in self._clients:
             self._clients[cache_key] = Cloud(self.settings, credentials)
         return self._clients[cache_key]
@@ -265,6 +269,13 @@ class Service:
         client, self._human_http = self._human_http, None
         if client:
             await client.aclose()
+        await self._close_clients(list(self._clients))
+
+    async def _close_clients(self, keys):
+        """Close what these key pairs have open. The clients stay known, so what a late call opens is closed at shutdown."""
+        for key in keys:
+            if key in self._clients:
+                await self._clients[key].close()
 
     async def human_call(self, identity, command, params=None):
         session = self.store.one('SELECT identity FROM sessions WHERE token_hash=? AND expires>?',
@@ -3093,6 +3104,7 @@ class Service:
                 conn.execute('DELETE FROM credential_rotations WHERE agent_id=?', (agent_id,))
                 conn.execute('DELETE FROM legacy_agent_credentials WHERE agent_id=?', (agent_id,))
             self.store.audit(identity['userid'], 'adopt-native-key' if native_key_id else 'rotate-credentials', agent_id)
+            await self._close_clients([self._client_key(old) for old in previous if old['id'] != pair['id']])
 
     async def revoke_agent(self, identity, agent_id):
         agent = await self.authorize(identity, agent_id, include_disabled=True)
@@ -3110,3 +3122,4 @@ class Service:
             conn.execute('DELETE FROM credential_rotations WHERE agent_id=?', (agent_id,))
             conn.execute('DELETE FROM legacy_agent_credentials WHERE agent_id=?', (agent_id,))
         self.store.audit(identity['userid'], 'revoke-agent', agent_id)
+        await self._close_clients([self._client_key(self.store.open(agent['credentials']))])

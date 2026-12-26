@@ -161,9 +161,17 @@ class Cloud:
         self._metadata_time = 0
         self._limit = asyncio.Semaphore(4)
         self._http = None
+        self._busy = 0
 
     def _error_detail(self, detail, params):
         return error_detail(detail, params, self.credentials.values())
+
+    async def close(self):
+        """Close the idle connections; a later call opens new ones. A request under way is never cut off: its answer
+        would be lost, so then everything stays open."""
+        if self._http and not self._busy:
+            client, self._http = self._http, None
+            await client.aclose()
 
     async def _post(self, params, max_bytes):
         """The body of one signed POST. Nothing here repeats a request: a lost answer can hide an applied change."""
@@ -206,7 +214,11 @@ class Cloud:
         if not all(isinstance(self.credentials[name], str) for name in ('apikey', 'secretkey')):
             raise ValueError('Invalid credential record')
         async with self._limit:
-            data, success = await self._post(request, 16 * 1024 * 1024 if command == 'listApis' else 4 * 1024 * 1024)
+            self._busy += 1
+            try:
+                data, success = await self._post(request, 16 * 1024 * 1024 if command == 'listApis' else 4 * 1024 * 1024)
+            finally:
+                self._busy -= 1
         try:
             result = json.loads(data)
         except (ValueError, UnicodeError):
