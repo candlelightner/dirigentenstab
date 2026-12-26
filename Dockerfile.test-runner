@@ -4,8 +4,9 @@ LABEL org.opencontainers.image.source="https://github.com/candlelightner/dirigen
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.description="Prebuilt CI and browser test runner for Dirigentenstab"
 
+# libatomic1: the Node.js inside Playwright needs it before "playwright install --with-deps" can install anything.
 RUN apt-get update && apt-get upgrade -y --no-install-recommends \
-    && apt-get install -y --no-install-recommends bash ca-certificates curl git gnupg tar \
+    && apt-get install -y --no-install-recommends bash ca-certificates curl git gnupg libatomic1 tar \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl -fsSL https://github.com/apache/cloudstack-cloudmonkey/releases/download/6.6.0/cmk.linux.x86-64 -o /usr/local/bin/cmk \
