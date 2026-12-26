@@ -18,7 +18,6 @@ from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
-from nicegui import app, ui
 from websockets.sync.server import serve
 from pydantic_ai.messages import BinaryContent, ModelResponse, TextPart
 from pydantic_ai.exceptions import ModelHTTPError
@@ -34,6 +33,7 @@ from dirigentenstab.service import Service
 from dirigentenstab.settings import Settings
 from dirigentenstab.store import Store
 from dirigentenstab.web import build_ui
+from nicegui import app, ui  # after dirigentenstab, which decides on its JSON library
 
 ROOT_DOMAIN = '00000000-0000-0000-0000-000000000001'
 AGENT_DOMAIN = '00000000-0000-0000-0000-000000000002'
