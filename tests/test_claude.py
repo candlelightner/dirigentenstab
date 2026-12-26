@@ -1,8 +1,10 @@
 """Claude through its own API, against a local fake that records what is really sent (see scripts/fake_anthropic.py)."""
 
+import asyncio
 import base64
 import json
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -316,3 +318,56 @@ def test_migration_keeps_providers_and_everything_that_refers_to_them(tmp_path):
         store.execute("UPDATE providers SET protocol='other' WHERE id='a'")
     with pytest.raises(sqlite3.IntegrityError):
         store.execute("DELETE FROM providers WHERE id='b'")  # still referenced
+
+
+async def test_every_model_connection_closes_after_its_last_use(service, monkeypatch):
+    """Runs (also retried, stopped and failed ones), titles, compactions and the connection test leave nothing open."""
+    clients = []
+    build = runtime.build_model
+
+    def recorded(*args):
+        model = build(*args)
+        clients.append(model.client)
+        return model
+    monkeypatch.setattr(runtime, 'build_model', recorded)
+    monkeypatch.setattr(runtime, 'RETRY_BASE', 0.01)
+    monkeypatch.setattr(runtime, 'RETRY_WINDOW', 60)
+    service.summary_settings = lambda: {'provider_id': 'provider', 'model': 'claude-old', 'prompt': ''}
+    overloaded, asked = [[{'type': 'error', 'error': {'type': 'overloaded_error', 'message': 'Overloaded'}}]], asyncio.Event()
+
+    def reply(body):
+        if body['messages'][-1]['content'][-1].get('text') == 'Wait':
+            loop.call_soon_threadsafe(asked.set)
+            time.sleep(0.3)
+        if overloaded and body['model'] == 'claude-new':
+            return overloaded.pop()
+        return [text('Answer ' + 'x' * 3000)]
+
+    async def closed(count):
+        while manager.background_tasks:
+            await asyncio.gather(*manager.background_tasks)
+        assert len(clients) == count and all(client.is_closed() for client in clients)
+
+    loop = asyncio.get_running_loop()
+    with serve(reply) as fake:
+        use_claude(service, fake)
+        manager = runtime.Runtime(service)
+        conversation = (await manager.chat(HUMAN, 'parent', None, 'One'))['conversation_id']
+        await closed(3)  # two attempts and the title
+        await manager.chat(HUMAN, 'parent', conversation, 'Two')
+        await closed(4)
+        await manager.compact_now(HUMAN, conversation)
+        await closed(5)
+        use_claude(service, fake, auto_compact_percent=50, compaction_provider_id='provider', compaction_model='claude-old')
+        await manager.chat(HUMAN, 'parent', conversation, 'Three')
+        await closed(7)  # a summary model of its own
+        started = await manager.submit(HUMAN, 'parent', conversation, 'Wait')
+        await asyncio.wait_for(asked.wait(), 10)
+        await manager.stop(HUMAN, started['operation_id'])
+        await closed(9)
+        monkeypatch.setattr(service, 'context', None)  # fails before the model exists
+        with pytest.raises(ValueError):
+            await manager.chat(HUMAN, 'parent', conversation, 'Four')
+        await closed(9)
+        await runtime.test_provider(provider(service), 'claude-new', service.store)
+        await closed(10)

@@ -1,6 +1,7 @@
 import asyncio
 import base64
 from datetime import datetime
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 import hashlib
 import ipaddress
 import json
@@ -141,6 +142,7 @@ class Service:
     def __init__(self, store, settings):
         self.store, self.settings = store, settings
         self._clients = {}
+        self._human_http = None
         self._provision_lock = asyncio.Lock()
         self._deploy_locks = {}
         self._inflight_deploys = set()
@@ -249,6 +251,21 @@ class Service:
         """Call before the checks of a change and after a change; answers still under way are not reused either."""
         self._domain_reads = {}
 
+    def human_http(self):
+        """One client for the calls of all signed-in people. Every request names its own session's cookies; the
+        client itself never keeps a cookie, or CloudStack would take one person's request for another's."""
+        if self._human_http is None:
+            # Idle connections close well before CloudStack drops them (30 s), or a change could be sent into a dead one.
+            self._human_http = httpx.AsyncClient(
+                timeout=20, follow_redirects=False, cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
+                limits=httpx.Limits(keepalive_expiry=5))
+        return self._human_http
+
+    async def close(self):
+        client, self._human_http = self._human_http, None
+        if client:
+            await client.aclose()
+
     async def human_call(self, identity, command, params=None):
         session = self.store.one('SELECT identity FROM sessions WHERE token_hash=? AND expires>?',
                                  (identity['_session'], time.time()))
@@ -256,11 +273,9 @@ class Service:
             raise PermissionError('Session expired')
         private = self.store.open(session['identity'])
         try:
-            async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
-                response = await client.post(self.settings.cloudstack_url,
-                                             data={'command': command, 'response': 'json',
-                                                   'sessionkey': private['sessionkey'], **(params or {})},
-                                             cookies=private['cookies'])
+            response = await self.human_http().post(
+                self.settings.cloudstack_url, cookies=private['cookies'],
+                data={'command': command, 'response': 'json', 'sessionkey': private['sessionkey'], **(params or {})})
         finally:
             if not command.startswith(READ_COMMANDS):
                 self.forget_domains()
@@ -1382,23 +1397,32 @@ class Service:
             await self.agent(actor_id)
         elif identity.get('type') not in {1, 2}:
             raise PermissionError('A CloudStack administrator account is required')
-        result = []
-        for row in self.store.all('SELECT id,creator_agent_id,name,description,revision,global_revision,shared_agent_ids,builtin FROM skills ORDER BY name,created,id'):
-            global_shared = row['global_revision'] == row['revision']
+
+        async def may_edit(creator_id):
+            """Whether this caller may edit the creator's skills; None if the creator is out of reach."""
             try:
-                creator = await self.agent(row['creator_agent_id'])
+                creator = await self.agent(creator_id)
                 if actor_id:
-                    can_edit = actor_id in {a['id'] for a in await self.agent_chain(creator)}
-                else:
-                    await self.authorize(identity, creator['id'])
-                    can_edit = True
+                    return actor_id in {a['id'] for a in await self.agent_chain(creator)}
+                await self.authorize(identity, creator_id)
+                return True
             except PermissionError:
-                if not global_shared:
-                    continue
-                can_edit = False
+                return None
+
+        # Each check is made once per call, however many skills one agent created. Nothing outlives the call.
+        editable, ancestors, result = {}, None, []
+        for row in self.store.all('SELECT id,creator_agent_id,name,description,revision,global_revision,shared_agent_ids,builtin FROM skills ORDER BY name,created,id'):
+            global_shared, creator_id = row['global_revision'] == row['revision'], row['creator_agent_id']
+            if creator_id not in editable:
+                editable[creator_id] = await may_edit(creator_id)
+            if editable[creator_id] is None and not global_shared:
+                continue
+            can_edit = bool(editable[creator_id])
             selected = actor_id in json.loads(row['shared_agent_ids'])
             if selected and not can_edit and not global_shared:
-                selected = row['creator_agent_id'] in {a['id'] for a in (await self.agent_chain(await self.agent(actor_id)))[:-1]}
+                if ancestors is None:
+                    ancestors = {a['id'] for a in (await self.agent_chain(await self.agent(actor_id)))[:-1]}
+                selected = creator_id in ancestors
             if can_edit or global_shared or selected:
                 result.append(self._skill_metadata(row, can_edit))
         return result
@@ -1909,9 +1933,10 @@ class Service:
         agent = await self.authorize(identity, agent_id)
         result = await (await self.cloud_client(agent)).raw('listVirtualMachines', {'listall': True})
         base = self.dashboard_url(identity)
+        access = {row['vm_id']: row for row in self.store.all('SELECT vm_id,username,port FROM vm_access')}
         machines = []
         for vm in result.get('virtualmachine', []):
-            record = self.store.one('SELECT username,port FROM vm_access WHERE vm_id=?', (vm['id'],))
+            record = access.get(vm['id'])
             nics = vm.get('nic', [])
             nic = next((item for item in nics if item.get('isdefault')), nics[0] if nics else {})
             machines.append({key: vm.get(key) for key in ('id', 'name', 'displayname', 'state')} | {

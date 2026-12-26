@@ -151,3 +151,44 @@ async def test_revoked_agent_conversations_are_readable_by_their_owner_only(serv
     ('Select a model provider in this agent’s settings first', 'Model')])
 def test_open_settings_lands_on_the_tab_that_fixes_the_failure(message, tab):
     assert settings_tab(message) == tab
+
+
+async def test_ownership_checks_never_decrypt_a_history(service, monkeypatch):
+    store, manager = service.store, Runtime(service)
+    store.execute("INSERT INTO mcp_export_keys(id,agent_id,label,hash,created_by,created) VALUES('key','child','k','h','human',1)")
+    for name, human, imported, key in (('mine', 'human', 0, None), ('theirs', 'other', 0, None), ('old', 'human', 1, None),
+                                       ('log', 'human', 1, 'key')):
+        store.execute('INSERT INTO conversations(id,agent_id,human_id,title,created,messages,imported,mcp_key_id) '
+                      'VALUES(?,?,?,?,?,?,?,?)', (name, 'child', human, name, 1, b'unreadable history', imported, key))
+        store.execute('INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) VALUES(?,?,?,?,?,?,?)',
+                      ('run-' + name, name, 'interrupted', 'child', 1, 1, b'unreadable events'))
+    launched = []
+    monkeypatch.setattr(manager, '_launch', lambda run, on_event=None: launched.append(run['id']))
+
+    async def accept(name, agent_id='child'):
+        return (await manager._accept(OWNER, agent_id, name, 'hello', ()))[1]
+    assert not (await accept('mine'))['imported'] and (await accept('old'))['imported']
+    await manager.resume(OWNER, 'run-mine', wait=False)
+    assert launched == ['run-mine']
+    for refused, error, message in (
+            (lambda: accept('theirs'), PermissionError, 'not accessible'),
+            (lambda: accept('missing'), PermissionError, 'not accessible'),
+            (lambda: accept('log'), PermissionError, 'read-only logs'),
+            (lambda: accept('mine', APP_ROOT_AGENT), PermissionError, 'different agent'),
+            (lambda: manager.resume(OWNER, 'run-theirs'), PermissionError, 'not accessible'),
+            (lambda: manager.resume(OWNER, 'run-old'), ValueError, 'cannot be continued'),
+            (lambda: manager.resume(OWNER, 'run-log'), ValueError, 'cannot be continued'),
+            (lambda: manager.delete_conversation(OWNER, 'theirs'), PermissionError, 'not accessible')):
+        with pytest.raises(error, match=message):
+            await refused()
+    await manager.delete_conversation(OWNER, 'log')
+
+    everyone = service.domains
+    for service.domains in (['d0', 'd1'], everyone):  # the domain is out of reach, then the agent is revoked
+        for call in (lambda: accept('mine'), lambda: manager.resume(OWNER, 'run-mine'),
+                     lambda: manager.delete_conversation(OWNER, 'mine')):
+            with pytest.raises(PermissionError):
+                await call()
+        store.execute("UPDATE agents SET enabled=0 WHERE id='child'")
+    assert {row['id'] for row in store.all('SELECT id FROM conversations')} == {'mine', 'theirs', 'old'}
+    assert launched == ['run-mine']
