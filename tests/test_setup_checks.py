@@ -372,6 +372,19 @@ def test_a_linked_environment_keeps_its_owner(tmp_path, owners, root_environment
     assert {path.lstat().st_uid for path in inside} == {0}
 
 
+@pytest.mark.parametrize('folder', ['dirigentenstab', 'scripts'])
+def test_bytecode_folders_made_by_root_go_to_the_owner_of_the_checkout(tmp_path, owners, folder):
+    checkout = tmp_path / 'checkout'
+    cache, source = checkout / folder / '__pycache__', checkout / folder / 'module.py'
+    cache.mkdir(parents=True)
+    (cache / 'module.pyc').touch()
+    source.touch()
+    owners.give(cache, cache / 'module.pyc', source)
+    native.maintenance.own_environment(checkout)
+    assert {path.lstat().st_uid for path in (cache, cache / 'module.pyc')} == {os.getuid()}
+    assert source.lstat().st_uid == 0  # only the bytecode folder
+
+
 def test_a_checkout_ahead_of_its_release_needs_an_own_image(machine):
     """Between two releases, main can have migrations that the published image refuses."""
     (machine.root / 'dirigentenstab/migrations/002.sql').touch()
