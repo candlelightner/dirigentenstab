@@ -66,7 +66,14 @@ container:
 
 ### Updating locked dependencies
 
-`requirements.lock` (application image and native setup) and `requirements-test.lock` (test tools, never in the production image) pin every package with the hashes of its release files. To change a pin, edit the version and replace its `--hash` lines with the `sha256` digests listed at `https://pypi.org/pypi/<name>/<version>/json`; `pip install --require-hashes` rejects a missing dependency or digest. Dependabot does not update these two files. A push to a `fix/**` or `implementation/**` branch publishes the new runner image; then update the pins in both workflows.
+`requirements.lock` (application image and native setup) and `requirements-test.lock` (test tools, never in the production image) pin every package with the hashes of its release files. To change a pin, edit the version and replace its `--hash` lines with the `sha256` digests listed at `https://pypi.org/pypi/<name>/<version>/json`; `pip install --require-hashes` rejects a missing dependency or digest. PyPI also lists the known vulnerabilities of a version there, under `vulnerabilities`.
+
+Dependabot proposes only GitHub Actions and new builds of the application's base image in `Dockerfile`. Every input of the runner image (`pyproject.toml`, both lock files, `Dockerfile.test-runner`, `scripts/test_runner.py`) is changed by hand, because CI accepts such a change only with a newly published image, and a Dependabot branch may not publish one:
+
+1. Change the inputs on a `fix/**` or `implementation/**` branch and push it. `test-runner.yaml` publishes the new runner image and records `Pinned image: <tag>@<digest>` in the run's summary.
+2. Put that tag and digest into `ci.yaml`, `browser.yaml` and the example above, and push again.
+
+Dependabot security updates, if they are enabled in the repository settings, still open pull requests for the packages named in `pyproject.toml`. Such a pull request cannot pass CI: make the change as described here and close it. Dependabot does not read the lock files, so check their packages against the advisories when you update them.
 
 ### CI performance comparison
 

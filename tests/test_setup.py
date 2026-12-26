@@ -225,9 +225,10 @@ def test_test_runner_manifest_computation_and_invalidation(tmp_path):
 
     base = test_runner.compute_manifest(tmp_path)
     assert base['python_version'] == '3.12'
-    assert base['playwright_version'] == '1.64.1'
+    playwright = base['playwright_version']
+    assert re.fullmatch(r'\d+\.\d+\.\d+', playwright)
     assert base['image'] == 'ghcr.io/candlelightner/dirigentenstab'
-    assert base['tag'].startswith('test-runner-py3.12-pw1.64.1-')
+    assert base['tag'].startswith(f'test-runner-py3.12-pw{playwright}-')
 
     manifest_file = tmp_path / 'manifest.json'
     test_runner.write_manifest(tmp_path, manifest_file)
@@ -250,10 +251,10 @@ def test_test_runner_manifest_computation_and_invalidation(tmp_path):
         test_runner.validate(tmp_path, manifest_file, check_workflows=False)
 
     # Changing optional dependencies (playwright) DOES invalidate manifest
-    (tmp_path / 'pyproject.toml').write_text(pyproj.replace('playwright==1.64.1', 'playwright==1.65.0'))
+    (tmp_path / 'pyproject.toml').write_text(pyproj.replace(f'playwright=={playwright}', 'playwright==1.0.0'))
     pw_changed = test_runner.compute_manifest(tmp_path)
     assert pw_changed['manifest_sha256'] != base['manifest_sha256']
-    assert pw_changed['playwright_version'] == '1.65.0'
+    assert pw_changed['playwright_version'] == '1.0.0'
 
     # Violating requires-python raises ValueError
     (tmp_path / 'pyproject.toml').write_text(
@@ -394,7 +395,7 @@ def test_runner_publisher_reuses_only_existing_images(tmp_path, force, error, ex
     else:
         assert result.returncode == 0, result.stderr
         assert output.read_text().strip() == expected
-    for step in (r'uses: docker/setup-buildx-action@\w+ # v3', 'name: Build image for verification',
+    for step in (r'uses: docker/setup-buildx-action@[0-9a-f]{40} # v\S+', 'name: Build image for verification',
                  'name: Verify image offline before publishing', 'id: push', 'name: Record digest'):
         assert re.search(rf"      - {step}\n        if: steps.existing.outputs.build == 'true'", workflow)
 
