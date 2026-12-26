@@ -171,16 +171,13 @@ async def test_invalid_assignments_are_rejected(environment, tools):
         await e.mcp.assign(e.root, APP_ROOT_AGENT, server, tools)
 
 
-@pytest.mark.parametrize('damage', ['missing-domain', 'missing-agent', 'disabled-agent', 'cycle', 'wrong-level',
+@pytest.mark.parametrize('damage', ['missing-domain', 'disabled-agent', 'cycle', 'wrong-level',
                                    'outside-root'])
 async def test_unverifiable_ancestors_fail_closed(environment, damage):
     e = environment
     await configured(e)
     if damage == 'missing-domain':
         del e.domains['middle']
-    elif damage == 'missing-agent':
-        e.store.execute('DELETE FROM mcp_assignments WHERE agent_id=?', ('middle-agent',))
-        e.store.execute('DELETE FROM agents WHERE id=?', ('middle-agent',))
     elif damage == 'disabled-agent':
         e.store.execute('UPDATE agents SET enabled=0 WHERE id=?', ('middle-agent',))
     elif damage == 'cycle':
@@ -191,6 +188,14 @@ async def test_unverifiable_ancestors_fail_closed(environment, damage):
         e.domains['middle']['parentdomainid'] = 'other'
     with pytest.raises(PermissionError, match='ancestor'):
         await e.mcp.bindings(e.child, 'leaf-agent')
+
+
+async def test_a_domain_without_an_agent_sets_no_rule(environment):
+    e = environment
+    await configured(e)
+    e.store.execute('DELETE FROM mcp_assignments WHERE agent_id=?', ('middle-agent',))
+    e.store.execute('DELETE FROM agents WHERE id=?', ('middle-agent',))
+    assert (await e.mcp.bindings(e.child, 'leaf-agent'))[0]['tools'] == ['search']
 
 
 async def test_empty_registry_does_not_require_hierarchy_reader(environment):
@@ -238,7 +243,7 @@ def test_migration_preserves_existing_agents(environment):
     assert {row['agent_id'] for row in store.all('SELECT agent_id FROM legacy_agent_credentials')} == original.keys()
     assert all(row['credentials'] == old_provisioning for row in store.all('SELECT credentials FROM legacy_agent_credentials'))
     assert store.all('SELECT * FROM mcp_servers') == []
-    assert store.one('PRAGMA user_version')['user_version'] == 35
+    assert store.one('PRAGMA user_version')['user_version'] == 36
     assert all(row['owner_ssh_key_enabled'] == 1 for row in store.all('SELECT * FROM agents'))
 
 
@@ -621,7 +626,7 @@ async def test_global_chain_preserves_main_inheritance_and_other_native_branches
 
 
 @pytest.mark.parametrize('main_disabled', [False, True])
-async def test_global_child_does_not_probe_main_native_scope(environment, main_disabled):
+async def test_global_child_does_not_need_main_native_scope(environment, main_disabled):
     from dirigentenstab.cloud import CloudError
 
     e = environment
@@ -636,9 +641,12 @@ async def test_global_child_does_not_probe_main_native_scope(environment, main_d
     native_client = e.service.cloud_client
 
     async def client(agent):
+        native = await native_client(agent)
         if agent['id'] == APP_ROOT_AGENT:
-            raise CloudError('Permission denied outside Main domain')
-        return await native_client(agent)
+            async def refuse(command, params):
+                raise CloudError('CloudStack error 531: Permission denied outside Main domain', rejected=True)
+            native.raw = refuse
+        return native
 
     e.service.cloud_client = client
     assert [a['id'] for a in await e.service.agent_chain(await e.service.agent('other-agent'))] == [

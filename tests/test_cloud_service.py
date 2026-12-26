@@ -1750,7 +1750,10 @@ def _domain_agent_setup(store):
 
     async def human_call(identity, command, params=None):
         return await cloud.raw(command, params)
-    service.human_call = human_call
+
+    async def chain(agent):  # tests/test_domain_agents.py covers the real one
+        return [agent if agent['id'] else await service.agent('parent')]
+    service.human_call, service.agent_chain = human_call, chain
     return service, cloud, {'userid': 'owner', 'type': 2, '_session': 's'}
 
 

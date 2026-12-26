@@ -77,9 +77,7 @@ def environment():
             raise AssertionError(command)
 
     class Service:
-        async def agent(self, agent_id):
-            assert agent_id == APP_ROOT_AGENT
-            return {'id': agent_id, 'domain_id': 'agents'}
+        store = SimpleNamespace(one=lambda sql, args: {'id': APP_ROOT_AGENT, 'domain_id': 'agents', 'enabled': 1})
 
         async def cloud_client(self, agent):
             return Cloud(root=agent['id'] == APP_ROOT_AGENT)

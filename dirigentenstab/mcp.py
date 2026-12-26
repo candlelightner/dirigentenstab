@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from pydantic_ai.mcp import MCPServerStreamableHTTP
 
-from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, ancestry_reader_id
+from .limits import APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT, verified_ancestors
 from .settings import endpoint
 
 
@@ -33,29 +33,16 @@ class MCP:
     async def _chain(self, agent):
         if agent['id'] in {APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT}:
             return [agent]
-        root = await self.service.agent(ancestry_reader_id(self.service, agent))
-        # This reader verifies ancestry only; execution uses the acting agent's keys.
-        cloud = await self.service.cloud_client(root)
-        chain, seen, previous_level = [], set(), None
-        domain_id = agent['domain_id']
-        while domain_id and len(seen) < 64:
-            if domain_id in seen:
-                break
-            seen.add(domain_id)
-            domain = await self.service.visible_domain(cloud, domain_id)
-            if not domain or type(domain.get('level')) is not int or domain['level'] < 0:
-                break
-            if previous_level is not None and domain['level'] != previous_level - 1:
-                break
-            member = self.store.one('SELECT * FROM agents WHERE domain_id=? AND enabled=1', (domain_id,))
-            if not member:
-                break
-            chain.append(member)
-            if member['id'] in {APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT}:
-                return list(reversed(chain))
-            previous_level = domain['level']
-            domain_id = domain.get('parentdomainid')
-        raise PermissionError('Cannot verify every ancestor MCP assignment')
+        ends = {row['domain_id'] for row in self.store.all('SELECT domain_id FROM agents WHERE id IN (?,?)',
+                                                           (APP_ROOT_AGENT, GLOBAL_ADMIN_AGENT))}
+        domains = await verified_ancestors(self.service, agent, agent['domain_id'], self.service.visible_domain,
+                                           lambda domain: domain['id'] in ends)
+        # A domain that never had an agent sets no rule. Revoking keeps the row, so a revoked agent is never passed over.
+        chain = [member for domain in reversed(domains)
+                 if (member := self.store.one('SELECT * FROM agents WHERE domain_id=?', (domain['id'],)))]
+        if not all(member['enabled'] for member in chain):
+            raise PermissionError('Cannot verify every ancestor: an agent among them was revoked')
+        return chain
 
     def _tools(self, agent_id, server_id):
         row = self.store.one('SELECT tools FROM mcp_assignments WHERE agent_id=? AND server_id=?',

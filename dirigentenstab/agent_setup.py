@@ -372,7 +372,8 @@ async def create(service, identity, parent_id, name, model=None, instructions=No
         if not all(_same_skill(service, item, skill) for item in existing.get(skill['name'].strip().casefold(), [])):
             raise ValueError(f'A different skill named "{skill["name"]}" already exists here. Choose another name.')
     # create_subgroup answers a finished name with the existing agent; an import must never change that one.
-    if service.store.one("SELECT 1 FROM provisioning WHERE parent_id=? AND name=? AND phase='complete'", (parent_id, name)):
+    if service.store.one("SELECT 1 FROM provisioning WHERE parent_id=? AND name=? AND existing_domain=0 AND phase='complete'",
+                         (parent_id, name)):
         raise ValueError(f'"{name}" already exists under {parent["name"]}. Choose another name.')
     policy, selected = MCP(service), None
     if off := {server['id'] for server in servers if not server['enabled']}:

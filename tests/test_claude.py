@@ -297,14 +297,17 @@ def test_migration_keeps_providers_and_everything_that_refers_to_them(tmp_path):
 
     def dump(connection):
         tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
-        schema = connection.execute("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name<>'providers' ORDER BY name").fetchall()
-        return {name: connection.execute(f'SELECT * FROM {name}').fetchall() for name in tables}, schema
+        # A later migration changes provisioning itself; tests/test_domain_agents.py covers that.
+        schema = connection.execute("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name<>'providers' "
+                                    "AND tbl_name<>'provisioning' ORDER BY name").fetchall()
+        return {name: connection.execute(f'SELECT {"id,name,provider_id" if name == "provisioning" else "*"} FROM {name}').fetchall()
+                for name in tables}, schema
     before = dump(conn)
     conn.close()
     store = Store(str(path), str(key))
     conn = sqlite3.connect(path)
     assert dump(conn) == before  # rows and their order, indexes, triggers and the references in other tables
-    assert conn.execute('PRAGMA user_version').fetchone()[0] == 35
+    assert conn.execute('PRAGMA user_version').fetchone()[0] == 36
     assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
     assert conn.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
     conn.close()

@@ -41,16 +41,17 @@ def copies(path):
     return sorted(path.parent.glob(path.name + '.backup-*'))
 
 
-@pytest.mark.parametrize('command', admin.COMMANDS)
+@pytest.mark.parametrize('command', [*admin.COMMANDS, 'repair-provisioning in an existing domain'])
 def test_every_recovery_command_runs(command, database, tmp_path, monkeypatch):
+    command, existing_domain = command.split()[0], ' ' in command
     store = Store(str(database[0]), database[1])
     store.execute("INSERT INTO agents(id,name,domain_id,account_id,user_id,credentials) "
                   "VALUES('a1','Main','d1','acc','u1',?)", (store.seal({}),))
     store.execute("INSERT INTO legacy_agent_credentials(agent_id,credentials) VALUES('a1',?)", (store.seal({}),))
     store.execute("INSERT INTO vm_deployments(id,agent_id,name,params,phase,updated) "
                   "VALUES('op1','a1','vm',?,'failed',0)", (store.seal({}),))
-    store.execute("INSERT INTO provisioning(id,parent_id,name,model,instructions,updated) "
-                  "VALUES('op2','a1','child','','',0)")
+    store.execute("INSERT INTO provisioning(id,parent_id,name,model,instructions,updated,domain_id,existing_domain) "
+                  "VALUES('op2','a1','child','','',0,'d2',?)", (existing_domain,))
     app = create_autospec(Service, instance=True)
     app.store = store
     app.cloud_client.return_value.raw.return_value = {}
@@ -73,6 +74,8 @@ def test_every_recovery_command_runs(command, database, tmp_path, monkeypatch):
     monkeypatch.setattr('sys.argv', ['admin.py', command, identifier, '--login-file', str(login),
                                      '--confirmed-rejection', '--key-id', 'k', '--deployment-id', 'op1'])
     admin.main()
+    if command == 'repair-provisioning':
+        assert app.add_domain_agent.await_count == existing_domain and app.create_subgroup.await_count == (not existing_domain)
     if auth.login.await_count:
         auth.revoke.assert_awaited_once_with('token')
 

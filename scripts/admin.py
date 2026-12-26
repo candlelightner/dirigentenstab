@@ -109,10 +109,13 @@ async def perform(options, app, login=None):
             await Runtime.reconcile(app, identity, options.identifier, options.deployment_id)
         elif options.command == 'repair-provisioning':
             op = app.store.one("SELECT * FROM provisioning WHERE id=? AND phase<>'complete'", (options.identifier,))
-            if not op or not op['parent_id']:
+            if op and op['existing_domain']:
+                await app.add_domain_agent(identity, op['domain_id'], op['name'])
+            elif op and op['parent_id']:
+                await app.authorize(identity, op['parent_id'])
+                await app.create_subgroup(op['parent_id'], op['name'])
+            else:
                 raise SystemExit('Use setup.sh --install to resume bootstrap; no subordinate operation found.')
-            await app.authorize(identity, op['parent_id'])
-            await app.create_subgroup(op['parent_id'], op['name'])
         print('Administrative operation completed.')
     finally:
         await auth.revoke(token)
