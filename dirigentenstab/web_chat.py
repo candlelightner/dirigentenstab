@@ -70,7 +70,7 @@ def pause_reason(*sources):
                     return stripped
         if isinstance(source, dict) and source.get('reason'):
             if val := str(source['reason']).strip():
-                return val
+                return val.encode(errors='replace').decode()  # Markdown cannot render half of a surrogate pair
     return None
 
 
@@ -1456,6 +1456,7 @@ def setup_chat(ctx):
 
     async def send(retry_text=None):
         text = (retry_text if retry_text is not None else ctx.prompt.value or '').strip()
+        text = text.encode(errors='replace').decode()  # half of a surrogate pair can be neither saved nor sent
         images = [] if retry_text is not None else list(state['attachments'].get((state['agent'], state['conversation']), []))
         if state['submitting'] or not state['agent'] or state.get('readonly') or not (text or images):
             return

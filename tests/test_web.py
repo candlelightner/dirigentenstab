@@ -1671,10 +1671,9 @@ async def test_vm_mode_reload_skips_ssh_and_files_guards_disconnect_and_quotes(t
         await user.should_not_see('12 B ·')
         assert not ssh_calls
         assert not next(iter(user.find('files_up').elements)).enabled
-        import orjson
         dls = [el for el in user.find(kind=ui.button).elements if el.props.get('icon') == 'download']
         assert sorted(el.props['aria-label'] for el in dls) == ['Download bad"quote.txt', 'Download 🔥.png']
-        assert all(b'\\ud83d' not in orjson.dumps(el.props) for el in dls)
+        assert all('\ud83d' not in el.props['aria-label'] for el in dls)
         user.find('terminal_disconnect').click()
         await user.should_see('Disconnected')
         user.find('files_path').trigger('keydown.enter')
@@ -2307,3 +2306,28 @@ def test_a_reconnected_page_gets_the_current_state_in_place_of_the_updates_it_mi
     # Everything else keeps its order; the text typed meanwhile is put back last.
     assert [data.get('code', data.get('message')) for _, _, data in outbox.messages] == [
         'scroll()', 'later', 'window.dsDraft?.keep()']
+
+
+@pytest.mark.parametrize('entry', ['dirigentenstab.web', 'scripts.browser_fixture'])
+def test_the_application_runs_without_orjson(entry):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = (f'import importlib, os; os.environ["DIRIGENTENSTAB_BROWSER_FIXTURE"] = "1"; importlib.import_module("{entry}")\n'
+            'from nicegui import core, json\n'
+            'try:\n    import orjson\nexcept ImportError:\n    pass\nelse:\n    raise SystemExit("orjson was imported")\n'
+            'assert json.loads.__module__ == json.NiceGUIJSONResponse.__module__ == "nicegui.json.builtin_wrapper"\n'
+            'assert json.dumps.__module__ == "dirigentenstab.web" and core.sio.packet_class.json is json\n')
+    result = subprocess.run([sys.executable, '-c', code], cwd=Path(__file__).parents[1], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_half_a_surrogate_pair_can_be_sent_to_a_page():
+    from nicegui import core
+
+    from dirigentenstab.web_chat import pause_reason
+
+    packet = core.sio.packet_class(data=['update', {1: {'text': 'cut \ud83d off, whole 🔥'}}]).encode()
+    assert packet.encode().decode() == '2["update",{"1":{"text":"cut ? off, whole 🔥"}}]'
+    assert pause_reason('{"reason": "wait for `\\ud83d`"}') == 'wait for `?`'

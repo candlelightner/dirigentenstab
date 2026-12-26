@@ -14,6 +14,8 @@ from urllib.parse import parse_qsl
 
 import pytest
 
+import dirigentenstab  # noqa: F401 -- before any test imports nicegui: decides on its JSON library
+
 
 @pytest.fixture
 def owners(monkeypatch):

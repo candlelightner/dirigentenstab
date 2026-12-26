@@ -8,7 +8,9 @@ from pathlib import Path
 
 from fastapi import Request
 from fastapi.responses import HTMLResponse
+import nicegui.json
 from nicegui import app, ui
+from nicegui.json import builtin_wrapper
 from nicegui.outbox import Outbox, deleted
 
 from . import push
@@ -107,6 +109,15 @@ def resend_missed(outbox, next_message_id):
 
 resend_missed.__wrapped__ = replay_missed
 Outbox.try_rewind = resend_missed
+
+
+def page_json(value, **options):
+    """Half of a surrogate pair, which JSON from models, MCP servers and CloudStack may contain, cannot be sent as UTF-8:
+    the socket would close, and again after each reconnection. Show a question mark in its place."""
+    return builtin_wrapper.dumps(value, **options).encode(errors='replace').decode()
+
+
+nicegui.json.dumps = page_json  # for pages and socket messages
 
 
 def build_ui(service, auth, runtime=None):

@@ -4971,3 +4971,32 @@ async def test_browser_domain_reopens_at_once_over_a_slow_connection(browser_app
         await page.locator('.q-drawer .q-tree').get_by_text('Foreign Empty', exact=True).click()
         await dialog.get_by_label('Agent name', exact=True).wait_for()
         await browser.close()
+
+
+async def test_browser_half_a_surrogate_pair_breaks_neither_the_view_nor_a_message(browser_app):
+    url, state = browser_app
+    arguments = '{"command": "echo cut \\ud83d off"}'  # as a model may write it; the string cannot be sent as UTF-8
+    store = seed_conversation(state, 'surrogate', 'Cut character', [
+        {'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'Question'}]},
+        {'kind': 'response', 'parts': [{'part_kind': 'tool-call', 'tool_name': 'run_vm_command', 'tool_call_id': 'c1',
+                                        'args': arguments}]}])
+    store.execute('INSERT INTO chat_runs(id,conversation_id,status,agent_id,created,updated,events) VALUES(?,?,?,?,?,?,?)',
+                  ('surrogate-run', 'surrogate', 'completed', 'research', 1, 1, store.seal([
+                      {'type': 'tool_call', 'name': 'run_vm_command', 'call_id': 'c1', 'content': json.loads(arguments)}])))
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(ignore_https_errors=True)
+        await login(page, url)
+        await page.evaluate("window.socketFailures = []; window.socket.on('disconnect', reason => socketFailures.push(reason))")
+        await select_agent(page, 'Research Admin')
+        await open_saved(page, 'Cut character')
+        card = page.get_by_text('echo cut ? off')
+        await card.first.click()
+        await playwright.expect(card).to_have_count(2)  # the title and the opened content
+        message = page.get_by_label('Message', exact=True)
+        await message.evaluate("el => { el.value = 'typed \\ud83d here'; el.dispatchEvent(new Event('input', {bubbles: true})) }")
+        await page.get_by_role('button', name='Send', exact=True).click()
+        await page.locator('.messages').get_by_text('typed ? here', exact=True).wait_for()
+        await page.get_by_text('The research VM is running.', exact=False).wait_for()
+        assert await page.evaluate('window.socket.connected && socketFailures.length === 0')
+        await browser.close()
