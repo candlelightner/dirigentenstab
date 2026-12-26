@@ -314,6 +314,33 @@ async def test_skills_reach_agents_below_a_domain_without_one_but_never_past_a_r
     assert await shareable(GLOBAL_ADMIN_AGENT) == {'eng-agent'}
 
 
+async def test_a_deleted_domain_hides_only_its_own_agents_skills(env, monkeypatch):
+    env.add(GLOBAL_ADMIN_AGENT, 'root')
+    env.add('plain-agent', 'plain', APP_ROOT_AGENT)
+    env.add('sub-agent', 'sub', 'plain-agent')
+    for skill, creator, shared in (('kept', 'plain-agent', None), ('hidden', 'sub-agent', None), ('global', 'sub-agent', 1)):
+        env.store.execute('INSERT INTO skills(id,creator_agent_id,name,description,text,created,updated,global_revision) '
+                          "VALUES(?,?,?,'d',?,1,1,?)", (skill, creator, skill, env.store.seal('text'), shared))
+    readers = (OWNER, {'_agent_id': APP_ROOT_AGENT, 'userid': 'owner', 'type': 2},
+               {'_agent_id': 'plain-agent', 'userid': 'owner', 'type': 2})
+
+    async def names(reader):
+        env.service.forget_domains()
+        return {skill['name'] for skill in await env.service.list_skills(reader) if not skill['builtin']}
+    for reader in readers:
+        assert await names(reader) == {'kept', 'hidden', 'global'}
+    del env.zone.domains['sub']
+    for reader in readers:
+        assert await names(reader) == {'kept', 'global'}
+
+    async def down(*args):
+        raise CloudError('CloudStack could not be reached')
+    monkeypatch.setattr(env.zone, 'call', down)
+    for reader in readers:
+        with pytest.raises(CloudError, match='could not be reached'):
+            await names(reader)
+
+
 async def test_gpu_quotas_outside_are_read_by_global_admin(env):
     env.add(GLOBAL_ADMIN_AGENT, 'root')
     env.add('bench-agent', 'bench')

@@ -1408,6 +1408,10 @@ class Service:
                 return True
             except PermissionError:
                 return None
+            except CloudError as exc:
+                if not exc.rejected:  # an outage says nothing about access
+                    raise
+                return None  # for example, the creator's domain was deleted in CloudStack
 
         # Each check is made once per call, however many skills one agent created. Nothing outlives the call.
         editable, ancestors, result = {}, None, []
