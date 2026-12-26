@@ -4,8 +4,8 @@ A server with Dirigentenstab and CloudStack has two kinds of data, and a full re
 
 | What | Covered by |
 | --- | --- |
-| The app: conversations, agents, credentials, settings, master key, TLS files, transferred files | `dirigentenstab schedule` |
-| CloudStack's databases (`cloud`, `cloud_usage`) and settings (`/etc/cloudstack/management`, `/etc/cloudstack/agent`), if they are on this host | `dirigentenstab schedule`, in the same archive |
+| The app: conversations, agents, credentials, settings, master key, TLS files, transferred files | `.venv/bin/dirigentenstab schedule` |
+| CloudStack's databases (`cloud`, `cloud_usage`) and settings (`/etc/cloudstack/management`, `/etc/cloudstack/agent`), if they are on this host | `.venv/bin/dirigentenstab schedule`, in the same archive |
 | The disks of the VMs | CloudStack's own backups, into a second folder |
 | Copies away from this server | an upload tool of your choice, for both folders |
 
@@ -55,7 +55,7 @@ A run can start up to a minute after its time. One that was missed while the ser
 
 **The archive contains the master key and CloudStack's keys: whoever has it can read every stored credential and conversation.** Never upload it unencrypted.
 
-The run is a systemd service started by root. It executes a root-owned copy of the program in `/usr/local/libexec`, not the checkout; `dirigentenstab update` keeps that copy current.
+The run is a systemd service started by root. It executes a root-owned copy of the program in `/usr/local/libexec`, not the checkout; `.venv/bin/dirigentenstab update` keeps that copy current.
 
 Tested on 2026-12-23 in a virtual machine with Ubuntu 24.04 (systemd 255) and without a local CloudStack: runs started by the timer and by hand, deleting beyond `--keep`, a drive that was not mounted (with and without an entry in `/etc/fstab`), a run that waited longer than the interval, and `schedule off`.
 
@@ -194,8 +194,8 @@ Two pitfalls:
 
 ## 4. Checking that it works
 
-- `dirigentenstab schedule` shows the last good backup, its path, and why the last run failed. `journalctl -u dirigentenstab-backup` has the history.
-- When two runs in a row have brought no good backup, the [platform watchdog](RECOVERY.md#platform-watchdog) reports it, and platform administrators see it in the app's banner. The limit follows your schedule: about two days for a daily one, two weeks for a weekly one, never less than six hours. `dirigentenstab doctor` reports it too, and already a single failed run. On a host without the watchdog only `doctor` does.
+- `.venv/bin/dirigentenstab schedule` shows the last good backup, its path, and why the last run failed. `journalctl -u dirigentenstab-backup` has the history.
+- When two runs in a row have brought no good backup, the [platform watchdog](RECOVERY.md#platform-watchdog) reports it, and platform administrators see it in the app's banner. The limit follows your schedule: about two days for a daily one, two weeks for a weekly one, never less than six hours. `.venv/bin/dirigentenstab doctor` reports it too, and already a single failed run. On a host without the watchdog only `doctor` does.
 - CloudStack shows the state of the VM backups on each VM's *Backups* tab (`cmk list backups`). Dirigentenstab does not watch them, nor the upload tool: turn on that tool's own notification.
 
 **Test a restore**, at least once now and then a few times a year. A backup that was never restored is only a hope.

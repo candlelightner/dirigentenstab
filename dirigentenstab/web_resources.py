@@ -203,7 +203,7 @@ def build_resources(ctx):
                 'text-xs font-semibold break-words w-full')
             ui.label(f"{operation['phase']} for {duration(waited)}").classes('text-xs').style(f'color:{ATTENTION}')
             ui.label(('May still be running. ' if waited < GPU_OPERATION_SECONDS else '')
-                     + 'Blocks new GPU work and "dirigentenstab update" until it is closed.').classes('text-xs break-words w-full')
+                     + 'Blocks new GPU work and ".venv/bin/dirigentenstab update" until it is closed.').classes('text-xs break-words w-full')
             if not platform:
                 ui.label('A platform administrator can close it.').classes('text-xs')
                 return

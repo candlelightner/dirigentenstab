@@ -620,15 +620,16 @@ def remove_data(root, data):
 
 
 def own_environment(root):
-    """Give the checkout's .venv to the checkout's owner: setup up to 0.1.44 made it as root, closed to everyone else.
+    """Give the checkout's .venv and bytecode folders to the checkout's owner: setup up to 0.1.44 made them as root.
 
-    Never through a link: nothing if .venv is one, and of a link in it only the link itself.
+    Never through a link: nothing if one of these folders is a link, and of a link in them only the link itself.
     """
     owner = os.stat(root)
-    for _, folders, files, fd in os.fwalk(Path(root, '.venv')):
-        for name in ('.', *folders, *files):
-            if os.stat(name, dir_fd=fd, follow_symlinks=False).st_uid != owner.st_uid:
-                os.chown(name, owner.st_uid, owner.st_gid, dir_fd=fd, follow_symlinks=False)
+    for folder in (Path(root, name) for name in ('.venv', 'dirigentenstab/__pycache__', 'scripts/__pycache__')):
+        for _, folders, files, fd in os.fwalk(folder) if folder.is_dir() else ():
+            for name in ('.', *folders, *files):
+                if os.stat(name, dir_fd=fd, follow_symlinks=False).st_uid != owner.st_uid:
+                    os.chown(name, owner.st_uid, owner.st_gid, dir_fd=fd, follow_symlinks=False)
 
 
 def read_schedule():
@@ -676,7 +677,7 @@ def check_folder(folder, marker):
         good = False
     if not good:
         raise Problem(f'{folder} is not the folder this schedule was set up with, or no longer belongs to root alone. '
-                      'Is its drive mounted? After replacing the drive, run `dirigentenstab schedule TIME --to FOLDER`.')
+                      'Is its drive mounted? After replacing the drive, run `.venv/bin/dirigentenstab schedule TIME --to FOLDER`.')
 
 
 def mark_folder(folder):
@@ -990,14 +991,14 @@ def recovery(journal):
     if not journal:
         return 'Nothing was changed.'
     if journal['action'] == 'restore':
-        return (f"The restore of {journal['source']} is unfinished and the app may be stopped. Run `dirigentenstab "
+        return (f"The restore of {journal['source']} is unfinished and the app may be stopped. Run `.venv/bin/dirigentenstab "
                 f"restore {shlex.quote(journal['source'])}` again. Whatever it already replaced is kept in the "
                 f"replaced-* folders in {journal['holding']}.")
     if journal['phase'] == 'helpers':
         return (f"The app runs {journal['version']}; only the host tools (virtual environment, GPU helper, watchdog, "
-                'scheduled backup) are unfinished. Fix the cause and run `dirigentenstab update` again.')
+                'scheduled backup) are unfinished. Fix the cause and run `.venv/bin/dirigentenstab update` again.')
     backup = f" Backup made before the update: {journal['archive']}" if journal.get('archive') else ''
-    return (f"The update to {journal['version']} is unfinished and the app may be stopped. Run `dirigentenstab update` "
+    return (f"The update to {journal['version']} is unfinished and the app may be stopped. Run `.venv/bin/dirigentenstab update` "
             f"again: it finishes the update or returns to {journal['from_image']}.{backup}")
 
 
@@ -1388,7 +1389,7 @@ def restore(options):
     kept = f"The previous state is kept in {done['aside']}"
     if not good:
         raise Problem(f"The backup is in place, but the app is not healthy (see `docker compose logs app`). {kept}; "
-                      f"`dirigentenstab restore {done['aside']}` brings it back.")
+                      f"`.venv/bin/dirigentenstab restore {done['aside']}` brings it back.")
     say(f'Restored and healthy. {kept}; delete that folder once you no longer need it.')
 
 
@@ -1456,6 +1457,7 @@ def uninstall(options):
             run('docker', 'start', *containers, sudo=True)
         raise
     as_root(remove_helpers, units=units)
+    as_root(own_environment, root=str(ROOT))  # so that the checkout can be deleted without sudo
     if containers:
         run('docker', 'rm', *containers, sudo=True)
     for name in networks:
@@ -1466,7 +1468,8 @@ def uninstall(options):
             run('docker', 'volume', 'rm', VOLUME, sudo=True)
         as_root(remove_data, root=str(ROOT), data=data)
         clear_journal()
-        say('The app is uninstalled and its data is deleted. A new installation starts from the beginning, with a new '
+        say('The app is uninstalled and its data is deleted. secrets/ is gone with everything in it, also a CloudStack '
+            'API key file saved there. A new installation starts from the beginning, with a new '
             ".env: see docs/INSTALLATION.md. The old agents' accounts are still in CloudStack, and setup stops when it "
             'finds them: delete them there if you no longer need them (without an INSTANCE_NAME, the domain Agents and '
             'the account ds-global-admin), or set a new INSTANCE_NAME in .env.')
@@ -1570,11 +1573,11 @@ def doctor(options):
 
     def timer():
         if not schedule_installed():
-            yield 'ok', 'none set up; see `dirigentenstab schedule` and docs/BACKUP.md'
+            yield 'ok', 'none set up; see `.venv/bin/dirigentenstab schedule` and docs/BACKUP.md'
             return
         yield ('ok', 'timer active') if active(f'{BACKUP_UNIT}.timer') else ('fail', 'its timer is not active')
         if schedule_outdated():
-            yield 'warn', 'not the version of this checkout: run `dirigentenstab schedule TIME` again'
+            yield 'warn', 'not the version of this checkout: run `.venv/bin/dirigentenstab schedule TIME` again'
 
     if journal := read_journal():
         report('warn', recovery(journal))
@@ -1679,8 +1682,8 @@ def main():
                 'uninstall': uninstall}[options.command](options)
     except Interrupted:
         changed = options.command in ('update', 'restore')
-        say('\nInterrupted. ' + (recovery(read_journal()) if changed else '`dirigentenstab schedule` shows what is set.'
-                                 if options.command == 'schedule' else 'Run `dirigentenstab uninstall` again to see '
+        say('\nInterrupted. ' + (recovery(read_journal()) if changed else '`.venv/bin/dirigentenstab schedule` shows what is set.'
+                                 if options.command == 'schedule' else 'Run `.venv/bin/dirigentenstab uninstall` again to see '
                                  'what is left.' if options.command == 'uninstall' else 'Nothing was changed.'))
         return 130
     except (Problem, OSError) as exc:

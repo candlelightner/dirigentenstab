@@ -336,22 +336,6 @@ class Guest:
         row = self.service.store.one("SELECT value FROM platform_settings WHERE name='owner_ssh_public_key'")
         return [row['value']] if row and row['value'] else []
 
-    async def prepare_vm_access(self, agent_id: str, vm_id: str):
-        """Backend-only: inject the returned public-key cloud-init before the VM's first boot."""
-        await self.service.agent(agent_id)
-        key = asyncssh.generate_private_key('ssh-ed25519')
-        public_key = key.export_public_key().decode().strip()
-        self.service.store.execute(
-            'INSERT INTO vm_access(vm_id,owner_agent,username,private_key) VALUES(?,?,?,?)',
-            (vm_id, agent_id, 'dirigent', self.service.store.seal(key.export_private_key().decode())),
-        )
-        return '#cloud-config\n' + json.dumps({
-            'users': [{'name': 'dirigent', 'shell': '/bin/bash', 'lock_passwd': True,
-                       'ssh_authorized_keys': [public_key, *self._owner_keys()],
-                       'sudo': ['ALL=(ALL) NOPASSWD:ALL']}],
-            'ssh_pwauth': False, 'disable_root': True,
-        })
-
     async def prepare_vm_config(self, agent_id: str, *, workspace_disk=False, guest_admin=True):
         """Backend-only: user-data contains the generated guest host private key, never expose it."""
         await self.service.agent(agent_id)
@@ -379,10 +363,3 @@ class Guest:
             })
         cloud_init = '#cloud-config\n' + json.dumps(config)
         return cloud_init, record
-
-    def persist_vm_access(self, agent_id: str, vm_id: str, record):
-        """Backend-only: retain the identity before dispatch, then bind to the returned VM ID."""
-        self.service.store.execute(
-            'INSERT INTO vm_access(vm_id,owner_agent,username,private_key,host_key,port) VALUES(?,?,?,?,?,?)',
-            (vm_id, agent_id, record['username'], record['private_key'], record['host_key'], record['port']),
-        )

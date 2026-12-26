@@ -19,7 +19,7 @@ chmod 600 secrets/cloudstack-key.json
 nano .env
 ```
 
-The development on `main` can be ahead of the latest release, and the published image cannot open a database made by a newer checkout: setup refuses that combination. Stay on the branch `main`, as above, because `dirigentenstab update` needs it.
+The development on `main` can be ahead of the latest release, and the published image cannot open a database made by a newer checkout: setup refuses that combination. Stay on the branch `main`, as above, because `.venv/bin/dirigentenstab update` needs it.
 
 These lines are enough for `.env`; [.env.example](../.env.example) lists all settings:
 
@@ -168,7 +168,7 @@ From the checkout, as its owner:
 Without the virtual environment, use `python3 -m dirigentenstab.maintenance uninstall`. The command lists exactly what it will remove and starts only when you type `uninstall`:
 
 - **Removed:** the app's container and Docker network, the platform watchdog, the GPU controller and the backup schedule, each with its systemd units, its program in `/usr/local/libexec` and its settings, and the schedule's marker file `.dirigentenstab-backup-folder` in the folder with the archives.
-- **Kept:** the data volume, `secrets/`, `.env` and the backups. `uninstall --data` deletes these too, after a second question for which you type `delete data`. It can also be run later. The archives of a scheduled backup and secrets stored outside `secrets/` always stay.
+- **Kept:** the data volume, `secrets/`, `.env` and the backups. `uninstall --data` deletes these too (with `secrets/` also a CloudStack API key file saved there), after a second question for which you type `delete data`. It can also be run later. The archives of a scheduled backup and secrets stored outside `secrets/` always stay.
 - **Kept, because VMs can depend on them:** `dirigentenstab-guest-ssh` (the way of the VMs to the Internet after a full installation) and `dirigentenstab-console` (access to the VMs through Tailscale). `uninstall --vm-network` removes them and their firewall rules.
 - **Never touched:** CloudStack with its VMs, networks and the accounts made for the agents, `/var/lib/dirigentenstab/setup` with CloudStack's credentials, Docker, downloaded images, vGPU definitions, and the checkout.
 

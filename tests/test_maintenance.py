@@ -378,7 +378,7 @@ def test_interruption_after_the_image_switch_is_continued(host, call, good, migr
     host.releases[NEW] = SCHEMA + migrates, good
     host.interrupt = 'compose up'
     code, output = call('update')
-    assert code == 130 and 'Run `dirigentenstab update` again' in output and str(backup_file(host)) in output
+    assert code == 130 and 'Run `.venv/bin/dirigentenstab update` again' in output and str(backup_file(host)) in output
     assert host.journal()['phase'] == 'switch'
     code, output = call('update')
     if good:
@@ -555,7 +555,7 @@ def test_interrupted_restore_is_repeated(host, call):
     host.write('after')
     host.interrupt = 'compose stop'
     code, output = call('restore', target, '--yes')
-    assert code == 130 and f'dirigentenstab restore {target}' in output
+    assert code == 130 and f'.venv/bin/dirigentenstab restore {target}' in output
     assert 'restore has to be finished' in call('update')[1]
     assert call('restore', target, '--yes')[0] == 0
     assert host.written() == ['before', OLD] and host.journal() is None
@@ -729,7 +729,7 @@ def test_doctor_works_when_everything_is_missing(host, call, monkeypatch):
 def test_doctor_points_to_an_unfinished_update(host, call, network):
     host.interrupt = 'compose up'
     call('update')
-    assert 'Run `dirigentenstab update` again' in call('doctor')[1]
+    assert 'Run `.venv/bin/dirigentenstab update` again' in call('doctor')[1]
 
 
 def test_requests_say_nothing_about_the_installation(monkeypatch):

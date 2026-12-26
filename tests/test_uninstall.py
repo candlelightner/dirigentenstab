@@ -164,6 +164,7 @@ def test_data_goes_only_after_the_second_question(installed, call):  # noqa: F81
     assert str(maintenance.BACKUPS) in output and str(installed.root / 'secrets') in output
     assert '--existing' not in output  # cannot work without .env and the keys
     assert 'docs/INSTALLATION.md' in output and 'ds-global-admin' in output and 'INSTANCE_NAME' in output
+    assert 'also a CloudStack API key file saved there' in output.split('its data is deleted')[1]
     assert (installed.root / 'compose.yaml').exists() and all(path.exists() for path in installed.kept)
     assert call('uninstall', '--data')[0] == 0  # nothing left to ask about
 

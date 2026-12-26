@@ -245,7 +245,7 @@ def backup_issues(now):
         return []
     last = schedule.get('last')
     since = datetime.fromtimestamp(last['at']).strftime('last good one %Y-%m-%d %H:%M') if last else 'none has succeeded yet'
-    return [f'Scheduled backup overdue: {since}. Run `dirigentenstab schedule` on the host to see why.']
+    return [f'Scheduled backup overdue: {since}. Run `.venv/bin/dirigentenstab schedule` on the host to see why.']
 
 
 def add_resources(status, sample, hosts):
