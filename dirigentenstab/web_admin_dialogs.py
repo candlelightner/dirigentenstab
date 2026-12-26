@@ -24,6 +24,12 @@ PRESETS = {
     'OpenAI': ('responses', 'https://api.openai.com/v1'),
     'Claude': ('anthropic', 'https://api.anthropic.com/v1'),
     'OpenRouter': ('chat', 'https://openrouter.ai/api/v1'),
+    'DeepInfra': ('chat', 'https://api.deepinfra.com/v1/openai'),
+    'DeepSeek': ('chat', 'https://api.deepseek.com'),  # no /v1; thinking.py knows the host
+    'Groq': ('chat', 'https://api.groq.com/openai/v1'),
+    'NanoGPT': ('chat', 'https://api.nano-gpt.com/api/v1'),
+    'Together AI': ('chat', 'https://api.together.ai/v1'),
+    'xAI': ('chat', 'https://api.grok.com/v1'),
     'Ollama': ('chat', 'http://ollama:11434/v1'),
     'llama.cpp': ('chat', 'http://inference:8080/v1'),
 }

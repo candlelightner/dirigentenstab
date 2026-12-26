@@ -446,7 +446,8 @@ Each of those is refused for a domain administrator and for every agent identity
   peer-chat context summary, model discovery, and provider testing.
 - A provider uses one of three protocols: OpenAI-compatible Chat Completions, OpenAI
   Responses, or Anthropic Messages (Claude's own API). For a new provider, a preset
-  (OpenAI, Claude, OpenRouter, Ollama, llama.cpp, Other) fills in protocol and address
+  (OpenAI, Claude, OpenRouter, DeepInfra, DeepSeek, Groq, NanoGPT, Together AI,
+  xAI, Ollama, llama.cpp, Other) fills in protocol and address
   only; both stay editable and saved providers are never changed. No model list is
   built in: models, context window, output limit and thinking levels come from the
   provider's model list. An existing provider that reaches Claude through the
